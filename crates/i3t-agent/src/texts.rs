@@ -57,6 +57,43 @@ pub(crate) struct Texts {
     pub(crate) status_unreadable: &'static str,
     /// `i3t ping` 的节点写得不对。
     pub(crate) bad_peer: fn(&str) -> String,
+    /// `[local]` 里、`i3t local allow` 的账户写得不对。
+    pub(crate) bad_account: fn(&str) -> String,
+    pub(crate) rpc: Rpc,
+}
+
+/// 本机 RPC 的说明：Core 回给客户端的错误（按客户端握手时说的语言），和命令行连它时出的错。
+#[derive(Debug)]
+pub(crate) struct Rpc {
+    pub(crate) hello_first: &'static str,
+    pub(crate) hello_again: &'static str,
+    pub(crate) identity: &'static str,
+    pub(crate) unauthorized: fn(&str) -> String,
+    pub(crate) api_mismatch: fn(u32, u32) -> String,
+    pub(crate) busy: &'static str,
+    pub(crate) bad_frame: &'static str,
+    pub(crate) bad_request: fn(&str) -> String,
+    pub(crate) id_in_use: fn(u64) -> String,
+    pub(crate) unknown_message: fn(&str) -> String,
+    pub(crate) unknown_method: fn(&str) -> String,
+    pub(crate) unknown_topic: fn(&str) -> String,
+    pub(crate) forbidden: fn(&str) -> String,
+    pub(crate) ping_count: fn(u32) -> String,
+    pub(crate) interval: fn(u64, u64) -> String,
+    pub(crate) too_many_subscriptions: fn(usize) -> String,
+    pub(crate) internal: fn(&str) -> String,
+    /// 命令行：连不上端点（不是因为没有节点在运行）。
+    pub(crate) unreachable: fn(&str, &str) -> String,
+    /// 命令行：对面不是节点。
+    pub(crate) impostor: fn(&str, &str) -> String,
+    pub(crate) refused: fn(&str) -> String,
+    pub(crate) core_newer: fn(u32) -> String,
+    pub(crate) core_older: fn(u32) -> String,
+    pub(crate) failed: fn(&str, &str) -> String,
+    pub(crate) stopping: &'static str,
+    pub(crate) restarting: &'static str,
+    pub(crate) closed: &'static str,
+    pub(crate) timeout: &'static str,
 }
 
 /// 连 controller 时每一步出错的说明。`i3t run` 的长连接用中文的这一份（它出错只进日志），交互的命令用当前语言的。
@@ -134,6 +171,40 @@ static ZH: Texts = Texts {
     query_running: |error| format!("查询运行中节点状态失败：{error}"),
     status_unreadable: "无法解析运行中节点返回的状态数据",
     bad_peer: |peer| format!("{peer:?} 不是有效的节点名称或虚拟 IP"),
+    bad_account: |text| format!("{text:?} 不是有效的账户：请填写账户名，或者 \"group:组名\""),
+    rpc: Rpc {
+        hello_first: "连接后的第一条消息必须是 hello",
+        hello_again: "已经握过手了",
+        identity: "节点无法确认连接方的身份",
+        unauthorized: |who| {
+            format!(
+                "账户 {who} 没有获准使用节点的本机接口。管理员可以执行 i3t local allow <账户> 授权，然后重启节点；或者用 sudo（管理员）执行"
+            )
+        },
+        api_mismatch: |client, core| format!("接口版本不兼容：客户端是第 {client} 版，节点是第 {core} 版。请把两者更新到同一版本"),
+        busy: "连接数已到上限，请稍后再试",
+        bad_frame: "这一帧不是带 type 字段的 JSON 对象",
+        bad_request: |detail| format!("请求有误：{detail}"),
+        id_in_use: |id| format!("id {id} 还有一个请求没有结束"),
+        unknown_message: |kind| format!("不认识的消息类型 {kind:?}"),
+        unknown_method: |name| format!("不认识的方法 {name:?}"),
+        unknown_topic: |name| format!("不认识的订阅主题 {name:?}"),
+        forbidden: |name| format!("这个账户的角色不能使用 {name:?}"),
+        ping_count: |most| format!("count 必须在 1 至 {most} 之间"),
+        interval: |low, high| format!("interval_ms 必须在 {low} 至 {high} 之间"),
+        too_many_subscriptions: |most| format!("一条连接最多 {most} 个订阅"),
+        internal: |detail| format!("节点内部错误：{detail}"),
+        unreachable: |endpoint, error| format!("连不上节点的本机接口 {endpoint}：{error}"),
+        impostor: |endpoint, who| format!("本机接口 {endpoint} 的另一端不是节点（属于 {who}），没有向它发送任何内容"),
+        refused: |message| format!("节点拒绝了连接：{message}"),
+        core_newer: |api| format!("节点的本机接口是第 {api} 版，比这个 i3t 新：请更新 i3t"),
+        core_older: |api| format!("节点的本机接口是第 {api} 版，比这个 i3t 旧：请等节点更新，或者用同一版本的 i3t"),
+        failed: |code, message| format!("节点回答出错（{code}）：{message}"),
+        stopping: "节点正在停止",
+        restarting: "节点正在重启，请稍后再试",
+        closed: "节点断开了连接",
+        timeout: "等待节点回答超时",
+    },
 };
 
 /// 中文的连接说明。长连接的日志一直用这一份。
@@ -216,6 +287,49 @@ static EN: Texts = Texts {
     query_running: |error| format!("Couldn't ask the running node: {error}"),
     status_unreadable: "The running node's status is unreadable",
     bad_peer: |peer| format!("{peer:?} isn't a node name or virtual IP"),
+    bad_account: |text| format!("{text:?} isn't an account: write an account name, or \"group:<name>\""),
+    rpc: Rpc {
+        hello_first: "The first message must be hello",
+        hello_again: "Already said hello",
+        identity: "The node can't tell who is connecting",
+        unauthorized: |who| {
+            format!(
+                "The account {who} may not use the node's local interface. An admin can allow it with i3t local allow <account> \
+                 and restart the node; or run this with sudo (as administrator)"
+            )
+        },
+        api_mismatch: |client, core| {
+            format!(
+                "Incompatible interface versions: the client speaks version {client}, the node version {core}. Update both to the same release"
+            )
+        },
+        busy: "Too many connections; try again later",
+        bad_frame: "This frame isn't a JSON object with a type field",
+        bad_request: |detail| format!("Bad request: {detail}"),
+        id_in_use: |id| format!("A request with id {id} hasn't finished yet"),
+        unknown_message: |kind| format!("Unknown message type {kind:?}"),
+        unknown_method: |name| format!("Unknown method {name:?}"),
+        unknown_topic: |name| format!("Unknown topic {name:?}"),
+        forbidden: |name| format!("This account's role may not use {name:?}"),
+        ping_count: |most| format!("count must be between 1 and {most}"),
+        interval: |low, high| format!("interval_ms must be between {low} and {high}"),
+        too_many_subscriptions: |most| format!("At most {most} subscriptions per connection"),
+        internal: |detail| format!("The node failed: {detail}"),
+        unreachable: |endpoint, error| format!("Can't reach the node's local interface at {endpoint}: {error}"),
+        impostor: |endpoint, who| format!("The other end of {endpoint} isn't the node (it belongs to {who}); sent it nothing"),
+        refused: |message| format!("The node refused the connection: {message}"),
+        core_newer: |api| format!("The node's local interface is version {api}, newer than this i3t: update i3t"),
+        core_older: |api| {
+            format!(
+                "The node's local interface is version {api}, older than this i3t: wait for the node to update, or use the same i3t release"
+            )
+        },
+        failed: |code, message| format!("The node answered with an error ({code}): {message}"),
+        stopping: "The node is stopping",
+        restarting: "The node is restarting; try again shortly",
+        closed: "The node closed the connection",
+        timeout: "The node didn't answer in time",
+    },
 };
 
 const TEMPLATE_ZH: &str = r#"# ice3tier 节点配置文件。修改后重启 i3t 生效，`i3t set …` 也会修改此文件。
@@ -281,6 +395,16 @@ offload = true
 [log]
 # 日志级别：error、warn、info、debug、trace。
 level = "info"
+
+# 本机接口：哪些账户不提权就能查看节点状态（i3t status、i3t routes、i3t ping、桌面程序）。
+# root 与运行节点的账户（Windows 上还有 SYSTEM 和以管理员身份运行的程序）总是可以，不用列。
+# 每一项写账户名，或者 "group:组名"（该组的成员）；Windows 上也可以写 SID。修改后重启 i3t 生效。
+# 用 i3t local allow <账户>、i3t local deny <账户>、i3t local list 修改和查看。
+[local]
+# 能查看状态。
+readers = []
+# 能查看状态，以后还能修改设置、重启节点。
+operators = []
 "#;
 
 const TEMPLATE_EN: &str = r#"# ice3tier node configuration. Restart i3t after editing. `i3t set …` edits this file too.
@@ -350,6 +474,16 @@ offload = true
 [log]
 # Log level: error, warn, info, debug, trace.
 level = "info"
+
+# Local interface: accounts that see the node's status without admin rights (i3t status, i3t routes, i3t ping, the desktop app).
+# root and the account that runs the node (on Windows also SYSTEM and programs run as administrator) always can; don't list them.
+# Write an account name, or "group:<name>" for the members of a group; on Windows a SID works too. Restart i3t after editing.
+# i3t local allow <account>, i3t local deny <account> and i3t local list edit and show this.
+[local]
+# See the status.
+readers = []
+# See the status, and later also change settings and restart the node.
+operators = []
 "#;
 
 #[cfg(test)]

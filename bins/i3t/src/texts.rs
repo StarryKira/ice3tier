@@ -8,6 +8,7 @@ pub struct Texts {
     pub help: Help,
     pub values: Values,
     pub ui: Ui,
+    pub local: Local,
     pub network: Net,
     #[cfg(target_os = "linux")]
     pub linux: Linux,
@@ -51,6 +52,12 @@ pub struct Help {
     pub hosts_apply: &'static str,
     pub hosts_remove: &'static str,
     pub self_check: &'static str,
+    pub local: &'static str,
+    pub local_allow: &'static str,
+    pub local_account: &'static str,
+    pub local_operator: &'static str,
+    pub local_deny: &'static str,
+    pub local_list: &'static str,
 }
 
 #[derive(Debug)]
@@ -59,6 +66,26 @@ pub struct Values {
     pub file: &'static str,
     pub node: &'static str,
     pub count: &'static str,
+    pub account: &'static str,
+}
+
+/// `i3t local`：哪些账户能用节点的本机接口。
+#[derive(Debug)]
+pub struct Local {
+    /// 允许了：账户、角色。
+    pub allowed: fn(&str, &str) -> String,
+    pub denied: fn(&str) -> String,
+    pub not_listed: fn(&str) -> String,
+    pub restart: &'static str,
+    /// `allow` 的账户在这台机器上找不到。
+    pub unresolved: fn(&str) -> String,
+    /// 不用列、总是能用的账户。
+    pub always: &'static str,
+    pub empty: &'static str,
+    pub header: [&'static str; 3],
+    /// 列出的一项现在解析不了。
+    pub unresolvable: &'static str,
+    pub endpoint: &'static str,
 }
 
 #[derive(Debug)]
@@ -85,6 +112,10 @@ pub struct Ui {
     /// 执行 `i3t set profile` 后的提示：controller 已为该节点指定其他性能档位，本地配置项当前不会生效。
     pub profile_chosen: fn(&str) -> String,
     pub not_running: &'static str,
+    /// 读不了本机配置（没有权限），本机接口上也没有节点。
+    pub not_running_here: &'static str,
+    /// 读不了本机配置（没有权限），只显示正在运行的节点报的。
+    pub from_running_node: &'static str,
     pub routes_not_running: &'static str,
     /// `i3t ping` 的结果：发了几个、回来几个、最短、平均、最长（毫秒，已经写好）。
     pub ping_summary: fn(u32, u32, &str, &str, &str) -> String,
@@ -273,8 +304,14 @@ static ZH: Texts = Texts {
         hosts_apply: "将条目区块写入 hosts 文件（仅替换上次写入的完整区块），需要 root 或管理员权限",
         hosts_remove: "从 hosts 文件移除写入的条目区块，需要 root 或管理员权限",
         self_check: "自检：加载配置和状态，并与 controller 完成握手",
+        local: "本机接口：哪些账户不用提权就能查看节点状态（i3t status、i3t routes、i3t ping、桌面程序）",
+        local_allow: "允许一个账户（或者一个组的成员）使用本机接口，重启节点后生效",
+        local_account: "账户名，或者 group:组名；Windows 上也可以写 SID",
+        local_operator: "以 operator 身份：以后还能修改设置、重启节点（默认 reader，只能查看）",
+        local_deny: "不再允许这个账户使用本机接口，重启节点后生效",
+        local_list: "列出获准使用本机接口的账户",
     },
-    values: Values { dir: "目录", file: "文件", node: "节点", count: "次数" },
+    values: Values { dir: "目录", file: "文件", node: "节点", count: "次数", account: "账户" },
     ui: Ui {
         none: "没有",
         unknown: "未知",
@@ -294,6 +331,8 @@ static ZH: Texts = Texts {
         forward_by_admin: "端口转发目标无需在本机声明，由管理员启用（i3tctl node set <节点> --forward-target on）。此项未作修改。",
         profile_chosen: |profile| format!("controller 已为本节点指定性能档位 {profile}，将以该档位为准。"),
         not_running: "节点未在运行（以上为本机配置）",
+        not_running_here: "没有正在运行的节点（旧版本的节点只能用 sudo 或管理员身份查询）",
+        from_running_node: "（这个账户读不了本机配置，以下是正在运行的节点报告的）",
         routes_not_running: "节点未在运行，请先执行 i3t run",
         ping_summary: |sent, received, min, avg, max| {
             format!("{sent} 个往返，回来 {received} 个，丢 {}：最短 {min}，平均 {avg}，最长 {max}", sent.saturating_sub(received))
@@ -373,6 +412,18 @@ static ZH: Texts = Texts {
 
         vnet: "虚拟网卡",
         vnet_traffic: |sent, received, traffic, dropped| format!("发 {sent} 包，收 {received} 包，{traffic}，丢 {dropped} 包"),
+    },
+    local: Local {
+        allowed: |account, role| format!("已允许 {account} 以 {role} 身份使用本机接口"),
+        denied: |account| format!("已不再允许 {account} 使用本机接口"),
+        not_listed: |account| format!("{account} 本来就不在 [local] 里，没有修改"),
+        restart: "重启节点后生效。",
+        unresolved: |account| format!("这台机器上找不到账户或组 {account}"),
+        always: "root 和运行节点的账户（Windows 上还有 SYSTEM 和以管理员身份运行的程序）总是可以使用，不用列出。",
+        empty: "[local] 里还没有列出其他账户。",
+        header: ["账户", "角色", "对应"],
+        unresolvable: "找不到",
+        endpoint: "本机接口",
     },
     network: Net {
         device: "网卡",
@@ -465,8 +516,14 @@ static EN: Texts = Texts {
         hosts_apply: "Write them into the hosts file, replacing only the block written last time; needs root or administrator",
         hosts_remove: "Remove that block from the hosts file; needs root or administrator",
         self_check: "Self-check: read configuration and state, handshake with the controller",
+        local: "Local interface: accounts that see the node's status without admin rights (i3t status, i3t routes, i3t ping, the desktop app)",
+        local_allow: "Let an account (or the members of a group) use the local interface; takes effect after the node restarts",
+        local_account: "Account name, or group:<name>; on Windows a SID works too",
+        local_operator: "As operator: later also change settings and restart the node (default: reader, look only)",
+        local_deny: "Stop letting this account use the local interface; takes effect after the node restarts",
+        local_list: "List the accounts allowed to use the local interface",
     },
-    values: Values { dir: "DIR", file: "FILE", node: "NODE", count: "COUNT" },
+    values: Values { dir: "DIR", file: "FILE", node: "NODE", count: "COUNT", account: "ACCOUNT" },
     ui: Ui {
         none: "None",
         unknown: "unknown",
@@ -486,6 +543,8 @@ static EN: Texts = Texts {
         forward_by_admin: "A port forward target isn't declared here: an admin switches it on (i3tctl node set <node> --forward-target on). Nothing changed.",
         profile_chosen: |profile| format!("The controller chose {profile} for this node; that one applies."),
         not_running: "Node not running (above: local configuration)",
+        not_running_here: "No node running (older nodes can only be asked with sudo or as administrator)",
+        from_running_node: "(This account can't read the local configuration; below is what the running node reports)",
         routes_not_running: "Node not running: start it with i3t run",
         ping_summary: |sent, received, min, avg, max| {
             format!("{sent} round trips, {received} back, {} lost: min {min}, avg {avg}, max {max}", sent.saturating_sub(received))
@@ -571,6 +630,18 @@ static EN: Texts = Texts {
 
         vnet: "Virtual network",
         vnet_traffic: |sent, received, traffic, dropped| format!("packets sent {sent}, received {received}, {traffic}, dropped {dropped}"),
+    },
+    local: Local {
+        allowed: |account, role| format!("{account} may now use the local interface as {role}"),
+        denied: |account| format!("{account} may no longer use the local interface"),
+        not_listed: |account| format!("{account} isn't listed in [local]; nothing changed"),
+        restart: "Takes effect after the node restarts.",
+        unresolved: |account| format!("No account or group {account} on this machine"),
+        always: "root and the account that runs the node (on Windows also SYSTEM and programs run as administrator) always can; they aren't listed.",
+        empty: "No other accounts listed in [local].",
+        header: ["ACCOUNT", "ROLE", "RESOLVES TO"],
+        unresolvable: "not found",
+        endpoint: "Local interface",
     },
     network: Net {
         device: "Adapter",

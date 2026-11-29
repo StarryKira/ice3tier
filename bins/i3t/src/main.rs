@@ -13,19 +13,20 @@ mod texts;
 mod tune;
 
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use clap::{CommandFactory, Parser, Subcommand};
 use i3t_agent::config::{Change, Config, InvalidConfig, Setting};
 use i3t_agent::join::{JoinOptions, join};
+use i3t_agent::local::{Account, Endpoint, Role, Supervisor, Target};
 use i3t_agent::node::{self, Outcome, Source, StopError};
 use i3t_agent::program::Program;
 use i3t_agent::state::StateDir;
 use i3t_agent::{NO_RESTART_EXIT_CODE, RESTART_EXIT_CODE, Version, local, selfcheck};
 use i3t_lang::Lang;
-use i3t_lang::table::Fields;
+use i3t_lang::table::{Fields, Table};
 use i3t_update::SelfCheckFailure;
 
 use crate::texts::texts;
@@ -105,6 +106,25 @@ enum Command {
         remove: bool,
     },
     SelfCheck,
+    Local {
+        #[command(subcommand)]
+        command: LocalCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum LocalCommand {
+    Allow {
+        #[arg(value_parser = parse_account)]
+        account: Account,
+        #[arg(long)]
+        operator: bool,
+    },
+    Deny {
+        #[arg(value_parser = parse_account)]
+        account: Account,
+    },
+    List,
 }
 
 #[derive(Subcommand)]
@@ -130,6 +150,11 @@ enum HostsAction {
 
 /// `i3t set` 的设置项。解析的错误由节点的文字目录按语言写。
 fn parse_setting(text: &str) -> Result<Setting, String> {
+    text.parse().map_err(|error: anyhow::Error| error.to_string())
+}
+
+/// `i3t local allow`、`deny` 的账户。
+fn parse_account(text: &str) -> Result<Account, String> {
     text.parse().map_err(|error: anyhow::Error| error.to_string())
 }
 
@@ -168,6 +193,18 @@ fn command(lang: Lang) -> clap::Command {
             sub.about(h.hosts).mut_arg("apply", |arg| arg.help(h.hosts_apply)).mut_arg("remove", |arg| arg.help(h.hosts_remove))
         })
         .mut_subcommand("self-check", |sub| sub.about(h.self_check))
+        .mut_subcommand("local", |sub| {
+            sub.about(h.local)
+                .mut_subcommand("allow", |sub| {
+                    sub.about(h.local_allow)
+                        .mut_arg("account", |arg| arg.help(h.local_account).value_name(v.account))
+                        .mut_arg("operator", |arg| arg.help(h.local_operator))
+                })
+                .mut_subcommand("deny", |sub| {
+                    sub.about(h.local_deny).mut_arg("account", |arg| arg.help(h.local_account).value_name(v.account))
+                })
+                .mut_subcommand("list", |sub| sub.about(h.local_list))
+        })
 }
 
 fn main() -> ExitCode {
@@ -195,10 +232,15 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
     let t = &texts().ui;
     let version: Version = VERSION.parse().context(t.bad_version)?;
-    let state = StateDir::open(match cli.state_dir {
+    let dir = match cli.state_dir {
         Some(dir) => dir,
         None => default_state_dir()?,
-    })?;
+    };
+    // 问正在运行的节点的几个命令经本机接口问，普通用户打不开状态目录也行。
+    if let Command::Status | Command::Routes | Command::Ping { .. } = cli.command {
+        return ask_running_node(&dir, cli.command);
+    }
+    let state = StateDir::open(dir)?;
     match cli.command {
         Command::Join { can_exit, can_relay, can_forward } => {
             let mut token = String::new();
@@ -240,7 +282,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             if runs_as_service(&state) {
                 bail!((texts().service.run_is_service)(service::NAME));
             }
-            match run_node(&state, &version, r#static, &LogTo::Stderr, shutdown_signal()) {
+            match run_node(&state, &version, r#static, &LogTo::Stderr, local::detect_supervisor(), shutdown_signal()) {
                 Ok(Outcome::Stopped) => {}
                 // 程序文件换过了：请看护程序（systemd 之类）把进程重新拉起来。
                 Ok(Outcome::Restart) => return Ok(ExitCode::from(RESTART_EXIT_CODE)),
@@ -270,7 +312,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
                 Change::Network(false) | Change::Firewall(false) => {
                     // 查询失败时按节点仍在运行处理：仅在确认无运行中节点时才清理残留规则。
-                    let running = current_thread()?.block_on(local::query(&state)).map_or(true, |live| live.is_some());
+                    let running = current_thread()?.block_on(local::query(&Target::of(&state))).map_or(true, |live| live.is_some());
                     network::after_switch_off(running);
                 }
                 Change::Declare(_, false)
@@ -283,32 +325,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 | Change::Offload(_) => {}
             }
         }
-        Command::Status => {
-            show::local(&state)?;
-            match current_thread()?.block_on(local::query(&state))? {
-                Some(live) => show::status(&live),
-                None => println!("\n{}", t.not_running),
-            }
-        }
-        Command::Routes => match current_thread()?.block_on(local::query(&state))? {
-            Some(live) => show::routes(&live),
-            None => bail!(t.routes_not_running),
-        },
-        Command::Ping { node, count } => match current_thread()?.block_on(local::ping(&state, &node, count))? {
-            Some(report) => {
-                if !show::ping(&node, &report) {
-                    return Ok(ExitCode::FAILURE);
-                }
-            }
-            None => bail!(t.routes_not_running),
-        },
+        Command::Status | Command::Routes | Command::Ping { .. } => unreachable!("已在打开状态目录之前处理"),
         Command::Key => println!("{}", state.key_or_generate()?.public()),
         Command::Tune { apply } => {
             let config = Config::load(&state.config_path())?;
             tune(config.port, apply)?;
         }
         Command::Network { command: NetworkCommand::Status } => {
-            let live = current_thread()?.block_on(local::query(&state))?;
+            let live = current_thread()?.block_on(local::query(&Target::of(&state)))?;
             network::status(&state, live.as_ref());
         }
         Command::Network { command: NetworkCommand::Cleanup } => unreachable!("Cleanup 已在打开状态目录之前处理"),
@@ -330,8 +354,105 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             println!("{}", (t.self_check_passed)(&version.to_string()));
         }
+        Command::Local { command } => change_local_access(&state, command)?,
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `i3t status`、`i3t routes`、`i3t ping`：问正在运行的节点。
+///
+/// 经本机接口问，不需要能打开状态目录：普通用户列在 `[local]` 里就行。能打开时（root、运行节点的账户）照旧先显示本机的
+/// 配置，本机接口连不上时（问的是老的节点）还退回老的接口。
+fn ask_running_node(dir: &Path, command: Command) -> anyhow::Result<ExitCode> {
+    let t = &texts().ui;
+    let opened = StateDir::open(dir);
+    let state = opened.as_ref().ok();
+    let target = Target::new(dir, state);
+    let runtime = current_thread()?;
+    match command {
+        Command::Status => {
+            if let Some(state) = state {
+                show::local(state)?;
+            }
+            match (runtime.block_on(local::query(&target))?, state) {
+                (Some(live), Some(_)) => show::status(&live),
+                (Some(live), None) => {
+                    show::from_running_node(dir, &live);
+                    show::status(&live);
+                }
+                (None, Some(_)) => println!("\n{}", t.not_running),
+                (None, None) => println!("{}", t.not_running_here),
+            }
+        }
+        Command::Routes => match runtime.block_on(local::query(&target))? {
+            Some(live) => show::routes(&live),
+            None => bail!(t.routes_not_running),
+        },
+        Command::Ping { node, count } => match runtime.block_on(local::ping(&target, &node, count))? {
+            Some(report) => {
+                if !show::ping(&node, &report) {
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+            None => bail!(t.routes_not_running),
+        },
+        _ => unreachable!("只处理问正在运行的节点的命令"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `i3t local allow`、`deny`、`list`：改、看 `config.toml` 的 `[local]`。
+fn change_local_access(state: &StateDir, command: LocalCommand) -> anyhow::Result<()> {
+    let t = &texts().local;
+    let path = state.config_path();
+    match command {
+        LocalCommand::Allow { account, operator } => {
+            // 写错的名字不写进去：写进去了也不起作用，还不容易看出来。
+            if local::resolve(&account)?.is_none() {
+                bail!((t.unresolved)(&account.to_string()));
+            }
+            let role = if operator { Role::Operator } else { Role::Reader };
+            Config::allow_local(&path, &account, role)?;
+            println!("{}", (t.allowed)(&account.to_string(), role_name(role)));
+            println!("{}", t.restart);
+        }
+        LocalCommand::Deny { account } => {
+            if Config::deny_local(&path, &account)? {
+                println!("{}", (t.denied)(&account.to_string()));
+                println!("{}", t.restart);
+            } else {
+                println!("{}", (t.not_listed)(&account.to_string()));
+            }
+        }
+        LocalCommand::List => {
+            let config = Config::load(&path)?;
+            let mut table = Table::new(&t.header);
+            for (role, entries) in [(Role::Operator, &config.local.operators), (Role::Reader, &config.local.readers)] {
+                for entry in entries {
+                    let resolved = entry.parse().ok().and_then(|account| local::resolve(&account).ok().flatten());
+                    table.row(vec![entry.clone(), role_name(role).to_owned(), resolved.unwrap_or_else(|| t.unresolvable.to_owned())]);
+                }
+            }
+            println!("{}", t.always);
+            if table.is_empty() {
+                println!("{}", t.empty)
+            } else {
+                table.print()
+            }
+            println!("{}: {}", t.endpoint, Endpoint::of(state.path()));
+        }
+    }
+    Ok(())
+}
+
+/// 角色在配置文件和命令行上的写法。
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Reader => "reader",
+        Role::Operator => "operator",
+        Role::Admin => "admin",
+        Role::Unknown => "unknown",
+    }
 }
 
 /// 启动并运行节点，直到 `shutdown` 完成，或者节点自己要求重新启动。日志写到 `log`。
@@ -340,6 +461,7 @@ fn run_node(
     version: &Version,
     r#static: Option<PathBuf>,
     log: &LogTo,
+    supervisor: Option<Supervisor>,
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<Outcome> {
     let t = &texts().ui;
@@ -352,7 +474,7 @@ fn run_node(
     let source = r#static.map_or(Source::Controller, Source::Static);
     let threads = node::starting_performance(state, &source)?.threads;
     let runtime = runtime(threads).context(t.start_runtime)?;
-    runtime.block_on(node::run(state.clone(), source, program, threads, shutdown))
+    runtime.block_on(node::run(state.clone(), source, program, threads, supervisor, shutdown))
 }
 
 /// 这个状态目录里的节点是不是由系统服务运行的：服务登记着，目录就是服务用的那一个。
@@ -369,7 +491,7 @@ fn run_as_service(state: StateDir, version: Version, r#static: Option<PathBuf>) 
         // 到此处再打开日志文件：此时已确认由服务控制管理器启动（终端直接执行 `i3t run --service` 不会到达此处，
         // 不会影响运行中服务的日志），且已上报"运行中"状态，旧版本遗留的大日志文件截断耗时不会阻塞服务启动。
         let log = service_log(&state);
-        match run_node(&state, &version, r#static, &LogTo::File(std::sync::Arc::clone(&log)), stop) {
+        match run_node(&state, &version, r#static, &LogTo::File(std::sync::Arc::clone(&log)), Some(Supervisor::Scm), stop) {
             Ok(Outcome::Stopped) => 0,
             Ok(Outcome::Restart) => u32::from(RESTART_EXIT_CODE),
             Err(error) => {
@@ -553,11 +675,7 @@ async fn interrupted(ctrl_c: impl Future<Output = std::io::Result<()>>) {
 
 /// 装成系统服务时的状态目录：Unix 上是 `/var/lib/i3t`，Windows 上是 `%ProgramData%\i3t`。安装脚本建它。
 fn system_state_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        std::env::var_os("ProgramData").filter(|value| !value.is_empty()).map(|base| PathBuf::from(base).join("i3t"))
-    } else {
-        Some(PathBuf::from("/var/lib/i3t"))
-    }
+    local::system_state_dir()
 }
 
 /// 没有用 `--state-dir` 指定时状态目录放在哪里。

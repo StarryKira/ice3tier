@@ -25,7 +25,7 @@ use std::ptr;
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WIN32_ERROR};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1,
-    SE_FILE_OBJECT, SetSecurityInfo,
+    SE_FILE_OBJECT, SE_KERNEL_OBJECT, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
     ACE_HEADER, ACE_INHERITED_OBJECT_TYPE_PRESENT, ACE_OBJECT_TYPE_PRESENT, ACL, CheckTokenMembership, DACL_SECURITY_INFORMATION, GetAce,
@@ -46,8 +46,8 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 use crate::texts::texts;
 
-const SYSTEM: &str = "S-1-5-18";
-const ADMINISTRATORS: &str = "S-1-5-32-544";
+pub(crate) const SYSTEM: &str = "S-1-5-18";
+pub(crate) const ADMINISTRATORS: &str = "S-1-5-32-544";
 /// 继承时换成新建那一项的账户，它本身不给谁权限。
 const CREATOR_OWNER: &str = "S-1-3-0";
 /// 给属主的权限，属主已经查过了。
@@ -138,12 +138,12 @@ pub(super) fn create_private_file(path: &Path) -> io::Result<File> {
 
 /// 运行这个进程的账户。
 #[derive(Debug)]
-struct Account {
+pub(crate) struct Account {
     /// 当前用户的 SID，写成 `S-1-5-…`。
-    user: String,
+    pub(crate) user: String,
     /// 令牌中 Administrators 组已启用（已提权的管理员、SYSTEM）：新建的项属主为 Administrators；是否另给这个账户
     /// 见 [`Account::grantees_in`]。
-    privileged: bool,
+    pub(crate) privileged: bool,
 }
 
 /// 访问控制中给哪些账户。
@@ -156,7 +156,7 @@ enum Grantees {
 }
 
 impl Account {
-    fn current() -> io::Result<Self> {
+    pub(crate) fn current() -> io::Result<Self> {
         let mut token: HANDLE = ptr::null_mut();
         // SAFETY: GetCurrentProcess 返回的伪句柄不用关闭；成功时系统把打开的令牌句柄写进局部变量 `token`。
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
@@ -224,7 +224,7 @@ fn administrators_enabled() -> io::Result<bool> {
 }
 
 /// 令牌里的一项信息，放在按 8 字节对齐的缓冲区里。
-fn token_information(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
+pub(crate) fn token_information(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
     let mut needed = 0u32;
     // SAFETY: 不给缓冲区，只问要多大；系统只往局部变量 `needed` 里写。
     unsafe { GetTokenInformation(token.as_raw_handle(), class, ptr::null_mut(), 0, &raw mut needed) };
@@ -334,11 +334,11 @@ fn set_dacl(file: &File, descriptor: &Descriptor) -> io::Result<()> {
     })
 }
 
-fn check(status: WIN32_ERROR) -> io::Result<()> {
+pub(crate) fn check(status: WIN32_ERROR) -> io::Result<()> {
     if status == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(status.cast_signed())) }
 }
 
-fn security_attributes(descriptor: &Descriptor) -> SECURITY_ATTRIBUTES {
+pub(crate) fn security_attributes(descriptor: &Descriptor) -> SECURITY_ATTRIBUTES {
     SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("SECURITY_ATTRIBUTES 只有几十个字节"),
         lpSecurityDescriptor: descriptor.as_ptr(),
@@ -368,7 +368,7 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
 }
 
 /// 以 0 结尾的 UTF-16，给 Win32 函数用。中间有 0 时报错，免得被截成另一个路径。
-fn wide(text: &OsStr) -> io::Result<Vec<u16>> {
+pub(crate) fn wide(text: &OsStr) -> io::Result<Vec<u16>> {
     terminated(text.encode_wide().collect())
 }
 
@@ -381,7 +381,7 @@ fn terminated(mut wide: Vec<u16>) -> io::Result<Vec<u16>> {
 }
 
 /// 系统分配、要由调用者用 LocalFree 释放的内存。
-struct Local(*mut c_void);
+pub(crate) struct Local(pub(crate) *mut c_void);
 
 impl Drop for Local {
     fn drop(&mut self) {
@@ -391,7 +391,7 @@ impl Drop for Local {
 }
 
 /// SID 写成 `S-1-5-…`。
-fn sid_string(sid: PSID) -> io::Result<String> {
+pub(crate) fn sid_string(sid: PSID) -> io::Result<String> {
     let mut text: *mut u16 = ptr::null_mut();
     // SAFETY: `sid` 指向一个 SID，系统会先检查它；成功时系统分配一段以 0 结尾的字符串，地址写进 `text`。
     if unsafe { ConvertSidToStringSidW(sid, &raw mut text) } == 0 {
@@ -408,11 +408,11 @@ fn sid_string(sid: PSID) -> io::Result<String> {
 }
 
 /// 一个安全描述符：属主和访问控制列表。
-struct Descriptor(Local);
+pub(crate) struct Descriptor(Local);
 
 impl Descriptor {
     /// 按 SDDL 的写法建一个。
-    fn from_sddl(sddl: &str) -> io::Result<Self> {
+    pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
         let sddl = wide(OsStr::new(sddl))?;
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
         // SAFETY: `sddl` 以 0 结尾；成功时系统分配描述符，地址写进 `descriptor`；不要它的长度。
@@ -445,12 +445,32 @@ impl Descriptor {
         Ok(Self(Local(descriptor)))
     }
 
-    fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+    /// 打开着的内核对象（比如命名管道）现在的属主。句柄要带 READ_CONTROL。
+    pub(crate) fn owner_of(handle: HANDLE) -> io::Result<Self> {
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: 调用方保证句柄有效、带 READ_CONTROL；属主从整个描述符里取，不单独要它的指针。成功时系统分配描述符，
+        // 地址写进 `descriptor`。
+        check(unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut descriptor,
+            )
+        })?;
+        Ok(Self(Local(descriptor)))
+    }
+
+    pub(crate) fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
         self.0.0
     }
 
     /// 属主的 SID。
-    fn owner(&self) -> io::Result<String> {
+    pub(crate) fn owner(&self) -> io::Result<String> {
         let mut owner: PSID = ptr::null_mut();
         let mut defaulted = 0;
         // SAFETY: 描述符有效；系统只往两个局部变量里写，`owner` 指向描述符里面。

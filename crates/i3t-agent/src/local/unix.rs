@@ -1,0 +1,367 @@
+//! Unix 上的本机 RPC：Unix 域套接字。
+//!
+//! - 系统服务的套接字在 `/run/i3t`（Linux，systemd 单元的 `RuntimeDirectory=i3t` 建它，属主是服务账户）或者
+//!   `/var/run/i3t`（其它系统，Core 自己建，0755）。这个目录只有 Core 的账户（或者 root）能写，别人放不进同名的文件；
+//!   目录不是这样的就不用它，记一条错误。
+//! - 套接字文件本身 0666：谁能连由 Core 在握手时按对端身份决定。
+//! - 对端身份：`peer_cred`（Linux 是 `SO_PEERCRED`，macOS 是 `getpeereid`）得到 uid 和主组，附加组按用户名用
+//!   `getgrouplist` 查。只有 `[local]` 里写了组时才查组：查组可能要问目录服务，慢。
+//! - 客户端连上之后先看对面的 uid：要是 root、自己，或者状态目录的属主，否则就是别人冒充的，不发任何东西。
+
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::future::Future;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, bail, ensure};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::task::JoinSet;
+
+use super::access::{Account, Identity};
+use super::client::ConnectError;
+use super::endpoint::Endpoint;
+use super::server::{self, Backend, Server};
+
+/// 套接字文件的名字。
+const SOCKET: &str = "local.sock";
+
+/// 系统服务的套接字所在的目录。
+const SYSTEM_RUN_DIR: &str = if cfg!(target_os = "linux") { "/run/i3t" } else { "/var/run/i3t" };
+
+/// 套接字路径最多这么多字节（`sockaddr_un` 的 `sun_path`，含结尾的 0）。
+const SUN_PATH: usize = if cfg!(any(target_os = "linux", target_os = "android")) { 108 } else { 104 };
+
+pub(crate) type Stream = UnixStream;
+
+pub(crate) fn endpoint_path(state_dir: &Path, system: bool) -> PathBuf {
+    if system { Path::new(SYSTEM_RUN_DIR).join(SOCKET) } else { state_dir.join(SOCKET) }
+}
+
+fn too_long(path: &Path) -> bool {
+    path.as_os_str().len() >= SUN_PATH
+}
+
+/// 监听着的套接字。丢弃时删掉套接字文件（还是自己建的那一个的话）。
+pub(crate) struct Listener {
+    listener: UnixListener,
+    path: PathBuf,
+    /// 套接字文件的设备号和 inode：删之前确认它没有被换掉。
+    file: (u64, u64),
+}
+
+impl Listener {
+    /// 在 `endpoint` 上监听。残留的套接字文件（上一个 Core 被杀掉时留下的）确认没有人在听之后删掉重建。
+    ///
+    /// # Errors
+    ///
+    /// 系统服务的目录不能用、路径太长、已经有另一个 Core 在听，或者绑定失败。
+    pub(crate) fn bind(endpoint: &Endpoint) -> anyhow::Result<Self> {
+        let path = &endpoint.path;
+        ensure!(!too_long(path), "本机接口的套接字路径 {} 超过系统允许的 {} 字节，请换一个短一些的状态目录", path.display(), SUN_PATH - 1);
+        if endpoint.system
+            && let Some(dir) = path.parent()
+        {
+            ensure_run_dir(dir)?;
+        }
+        remove_stale(path)?;
+        let listener = UnixListener::bind(path).with_context(|| format!("在 {} 上监听", path.display()))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o666)).with_context(|| format!("设置 {} 的权限", path.display()))?;
+        let meta = fs::symlink_metadata(path).with_context(|| format!("查看 {}", path.display()))?;
+        Ok(Self { listener, path: path.clone(), file: (meta.dev(), meta.ino()) })
+    }
+
+    pub(crate) async fn accept(&self) -> io::Result<Stream> {
+        self.listener.accept().await.map(|(stream, _)| stream)
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let ours = fs::symlink_metadata(&self.path).is_ok_and(|meta| (meta.dev(), meta.ino()) == self.file);
+        if ours && let Err(error) = fs::remove_file(&self.path) {
+            tracing::debug!(path = %self.path.display(), %error, "删除本机接口的套接字文件失败");
+        }
+    }
+}
+
+/// 接受连接，每条交给 [`server::serve`]，直到这个 future 被丢弃（连同所有连接）。
+pub(crate) async fn accept<B: Backend>(listener: Listener, server: Arc<Server<B>>) {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(stream) => {
+                    let slot = server.admit();
+                    connections.spawn(server::serve(Arc::clone(&server), stream, slot, Box::new(identify)));
+                }
+                Err(error) => {
+                    // 比如打开的文件数到了上限：等一下再接，不要空转。
+                    tracing::warn!(%error, "本机接口：接受连接失败");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            },
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+}
+
+/// 握手时取对端身份：uid 和主组当场取，查组（可能要问目录服务）放到阻塞线程上做。
+fn identify(stream: &Stream, groups: bool) -> Pin<Box<dyn Future<Output = io::Result<Identity>> + Send>> {
+    let peer = peer(stream);
+    Box::pin(async move {
+        let (uid, gid) = peer?;
+        if !groups {
+            return Ok(identity(uid, gid, false));
+        }
+        tokio::task::spawn_blocking(move || identity(uid, gid, true)).await.map_err(io::Error::other)
+    })
+}
+
+/// 系统服务的套接字目录：没有就建（0755），有的话要是目录、不是链接，属主是 root 或者自己，别人不能写。
+fn ensure_run_dir(dir: &Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match fs::DirBuilder::new().mode(0o755).create(dir) {
+                // umask 可能去掉了别人的读和进入：放套接字的目录别人要能进。
+                Ok(()) => {
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).with_context(|| format!("设置 {} 的权限", dir.display()))?
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error).with_context(|| format!("创建 {}", dir.display())),
+            }
+        }
+        Err(error) => return Err(error).with_context(|| format!("查看 {}", dir.display())),
+        Ok(_) => {}
+    }
+    let meta = fs::symlink_metadata(dir).with_context(|| format!("查看 {}", dir.display()))?;
+    ensure!(meta.file_type().is_dir(), "{} 不是目录（或者是链接），不在这里放本机接口的套接字", dir.display());
+    let me = effective_uid();
+    ensure!(
+        meta.uid() == 0 || meta.uid() == me,
+        "{} 的属主（uid {}）不是 root 或本账户，不在这里放本机接口的套接字",
+        dir.display(),
+        meta.uid()
+    );
+    ensure!(meta.mode() & 0o022 == 0, "{} 别的账户能写（权限 {:o}），不在这里放本机接口的套接字", dir.display(), meta.mode() & 0o7777);
+    Ok(())
+}
+
+/// 删掉残留的套接字文件：确认它是套接字、没有人在听。
+fn remove_stale(path: &Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("查看 {}", path.display())),
+        Ok(meta) if !meta.file_type().is_socket() => bail!("{} 已经存在、不是套接字，不删除它", path.display()),
+        Ok(_) => match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => bail!("{} 上已经有另一个节点在听：同一个状态目录只能运行一个节点", path.display()),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                fs::remove_file(path).with_context(|| format!("删除残留的 {}", path.display()))
+            }
+            Err(error) => Err(error).with_context(|| format!("确认 {} 上有没有人在听", path.display())),
+        },
+    }
+}
+
+/// 对端的 uid 和主组。
+pub(crate) fn peer(stream: &Stream) -> io::Result<(u32, u32)> {
+    let cred = stream.peer_cred()?;
+    Ok((cred.uid(), cred.gid()))
+}
+
+/// uid 为 `uid`、主组为 `gid` 的对端是谁。`groups` 为真时查它所在的附加组（可能要问目录服务）。
+pub(crate) fn identity(uid: u32, gid: u32, groups: bool) -> Identity {
+    let name = if groups { user_name(uid).ok().flatten() } else { None };
+    let mut principals = vec![format!("u:{uid}"), format!("g:{gid}")];
+    if let Some(name) = &name {
+        match groups_of(name, gid) {
+            Ok(list) => principals.extend(list.into_iter().filter(|&group| group != gid).map(|group| format!("g:{group}"))),
+            Err(error) => tracing::debug!(uid, %error, "查询账户所在的组失败"),
+        }
+    }
+    let display = name.map_or_else(|| format!("uid {uid}"), |name| format!("{name} (uid {uid})"));
+    Identity { key: format!("u:{uid}"), display, principals, admin: uid == 0 || uid == effective_uid() }
+}
+
+/// 连上 `endpoint`，确认对面是 Core：root、自己，或者状态目录的属主。
+pub(crate) async fn connect(endpoint: &Endpoint) -> Result<Stream, ConnectError> {
+    if too_long(&endpoint.path) {
+        // Core 也绑不上这样的路径（它会记一条错误）：当作没有在运行，退回老的接口。
+        return Err(ConnectError::NotRunning);
+    }
+    let stream = match UnixStream::connect(&endpoint.path).await {
+        Ok(stream) => stream,
+        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+            return Err(ConnectError::NotRunning);
+        }
+        Err(error) => return Err(ConnectError::Io(error)),
+    };
+    let (uid, _) = peer(&stream).map_err(ConnectError::Io)?;
+    let owner = fs::metadata(&endpoint.state_dir).ok().map(|meta| meta.uid());
+    if uid != 0 && uid != effective_uid() && owner != Some(uid) {
+        return Err(ConnectError::Impostor(format!("uid {uid}")));
+    }
+    Ok(stream)
+}
+
+/// `[local]` 里的一项解析成 `u:<uid>` 或者 `g:<gid>`。
+pub(crate) fn principal(account: &Account) -> io::Result<Option<String>> {
+    match account {
+        Account::User(name) => Ok(uid_of(name)?.map(|uid| format!("u:{uid}"))),
+        Account::Group(name) => Ok(gid_of(name)?.map(|gid| format!("g:{gid}"))),
+    }
+}
+
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid 不会失败，不碰内存。
+    unsafe { libc::geteuid() }
+}
+
+/// 名字写成 C 字符串；中间有 0 的名字不可能是账户。
+fn c_name(name: &str) -> Option<CString> {
+    CString::new(name).ok()
+}
+
+/// 反复调用一个 `get…_r` 函数，缓冲区不够时加大。返回 `Ok(None)` 表示没有这一项。
+fn lookup<T>(mut call: impl FnMut(&mut [libc::c_char]) -> (libc::c_int, Option<T>)) -> io::Result<Option<T>> {
+    let mut size = 1024;
+    loop {
+        let mut buffer = vec![0 as libc::c_char; size];
+        match call(&mut buffer) {
+            (0, found) => return Ok(found),
+            (libc::ERANGE, _) if size < 1 << 20 => size *= 4,
+            // 有的系统找不到时报这几个，不算出错。
+            (libc::ENOENT | libc::ESRCH | libc::EBADF | libc::EPERM, _) => return Ok(None),
+            (code, _) => return Err(io::Error::from_raw_os_error(code)),
+        }
+    }
+}
+
+fn uid_of(name: &str) -> io::Result<Option<u32>> {
+    let Some(name) = c_name(name) else { return Ok(None) };
+    lookup(|buffer| {
+        // SAFETY: passwd 是普通的 C 结构体，全零是合法的值；系统只往里面和 `buffer` 里写。
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `name` 以 0 结尾；`entry`、`buffer`、`result` 都可写，`buffer.len()` 是它的真实长度。
+        let code = unsafe { libc::getpwnam_r(name.as_ptr(), &raw mut entry, buffer.as_mut_ptr(), buffer.len(), &raw mut result) };
+        (code, (!result.is_null()).then_some(entry.pw_uid))
+    })
+}
+
+fn user_name(uid: u32) -> io::Result<Option<String>> {
+    lookup(|buffer| {
+        // SAFETY: 同 `uid_of`。
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `entry`、`buffer`、`result` 都可写，`buffer.len()` 是它的真实长度。
+        let code = unsafe { libc::getpwuid_r(uid, &raw mut entry, buffer.as_mut_ptr(), buffer.len(), &raw mut result) };
+        // SAFETY: 找到时 `pw_name` 指向 `buffer` 里一个以 0 结尾的字符串，`buffer` 这时还在。
+        let name = (!result.is_null() && !entry.pw_name.is_null())
+            .then(|| unsafe { CStr::from_ptr(entry.pw_name) }.to_string_lossy().into_owned());
+        (code, name)
+    })
+}
+
+fn gid_of(name: &str) -> io::Result<Option<u32>> {
+    let Some(name) = c_name(name) else { return Ok(None) };
+    lookup(|buffer| {
+        // SAFETY: group 是普通的 C 结构体，全零是合法的值；系统只往里面和 `buffer` 里写。
+        let mut entry: libc::group = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: `name` 以 0 结尾；`entry`、`buffer`、`result` 都可写，`buffer.len()` 是它的真实长度。
+        let code = unsafe { libc::getgrnam_r(name.as_ptr(), &raw mut entry, buffer.as_mut_ptr(), buffer.len(), &raw mut result) };
+        (code, (!result.is_null()).then_some(entry.gr_gid))
+    })
+}
+
+/// 账户 `name`（主组 `gid`）所在的组，包括主组。
+fn groups_of(name: &str, gid: u32) -> io::Result<Vec<u32>> {
+    const MOST: usize = 1024;
+    let Some(name) = c_name(name) else { return Ok(vec![gid]) };
+    let mut groups = vec![0; MOST];
+    let mut count = libc::c_int::try_from(MOST).unwrap_or(libc::c_int::MAX);
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: `name` 以 0 结尾；`groups` 有 `count` 项可写；系统只往 `groups` 和 `count` 里写。
+    let code = unsafe { libc::getgrouplist(name.as_ptr(), gid.cast_signed(), groups.as_mut_ptr(), &raw mut count) };
+    #[cfg(not(target_vendor = "apple"))]
+    // SAFETY: 同上。
+    let code = unsafe { libc::getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &raw mut count) };
+    if code < 0 {
+        // 超过上限：用查到的这些。
+        tracing::debug!(name = %name.to_string_lossy(), "账户所在的组超过 {MOST} 个，只看前 {MOST} 个");
+        count = libc::c_int::try_from(MOST).unwrap_or(libc::c_int::MAX);
+    }
+    groups.truncate(usize::try_from(count).unwrap_or(0).min(MOST));
+    #[cfg(target_vendor = "apple")]
+    let groups = groups.into_iter().map(i32::cast_unsigned).collect();
+    Ok(groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn this_account_and_its_groups_resolve_and_a_made_up_one_does_not() {
+        let me = effective_uid();
+        let name = user_name(me).unwrap().expect("跑测试的账户有名字");
+        assert_eq!(principal(&Account::User(name.clone())).unwrap(), Some(format!("u:{me}")));
+        assert_eq!(principal(&Account::User("i3t-no-such-user-0xdead".into())).unwrap(), None);
+        assert_eq!(principal(&Account::Group("i3t-no-such-group-0xdead".into())).unwrap(), None);
+        // SAFETY: getegid 不会失败，不碰内存。
+        let gid = unsafe { libc::getegid() };
+        let who = identity(me, gid, true);
+        assert!(who.admin, "Core 自己的账户");
+        assert!(who.display.contains(&name));
+        assert!(who.principals.contains(&format!("g:{gid}")));
+        assert!(!identity(me, gid, false).display.contains(&name), "不查组时也不查名字");
+    }
+
+    #[tokio::test]
+    async fn the_socket_is_open_to_everyone_goes_away_on_drop_and_a_stale_one_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::of(dir.path());
+        let listener = Listener::bind(&endpoint).unwrap();
+        let mode = fs::metadata(&endpoint.path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o666);
+        let client = connect(&endpoint).await.expect("自己连自己");
+        let server = listener.accept().await.unwrap();
+        assert_eq!(peer(&server).unwrap().0, effective_uid());
+        drop((client, server));
+        assert!(Listener::bind(&endpoint).is_err(), "已经有人在听");
+        assert!(endpoint.path.exists(), "别人的不删");
+        drop(listener);
+        assert!(!endpoint.path.exists(), "丢弃时删掉");
+        assert!(matches!(connect(&endpoint).await, Err(ConnectError::NotRunning)));
+
+        // 被杀掉的 Core 留下的文件：没有人在听。
+        let stale = std::os::unix::net::UnixListener::bind(&endpoint.path).unwrap();
+        drop(stale);
+        assert!(matches!(connect(&endpoint).await, Err(ConnectError::NotRunning)), "残留的文件当作没有在运行");
+        let _listener = Listener::bind(&endpoint).expect("删掉残留的重建");
+
+        let other = tempfile::tempdir().unwrap();
+        let file = Endpoint::of(other.path());
+        fs::write(&file.path, b"not a socket").unwrap();
+        assert!(Listener::bind(&file).is_err(), "不是套接字的不删");
+        assert!(file.path.exists());
+    }
+
+    #[test]
+    fn a_run_dir_others_can_write_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        ensure_run_dir(&run).unwrap();
+        assert_eq!(fs::metadata(&run).unwrap().mode() & 0o777, 0o755);
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(ensure_run_dir(&run).is_err());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        assert!(ensure_run_dir(&link).is_err(), "链接不用");
+    }
+}

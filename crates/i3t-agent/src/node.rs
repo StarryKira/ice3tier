@@ -42,7 +42,7 @@ use crate::exit_test::ExitTests;
 use crate::flows;
 use crate::join::hello;
 use crate::lanes::NodeLanes;
-use crate::local::LocalServers;
+use crate::local::{CoreState, LocalServers, RestartReason, RpcSetup, Supervisor};
 use crate::memory;
 use crate::performance::Performance;
 use crate::persist::{self, StatePorts};
@@ -117,6 +117,7 @@ fn read_static(path: &Path) -> anyhow::Result<Netmap> {
 /// 运行节点，直到 `shutdown` 完成、controller 吊销了这个节点，或者程序文件换过了需要重启。
 ///
 /// `threads` 是运行时实际的工作线程数（见 [`starting_performance`]）：档位换了、要的线程数和它不同时，上报里说要重启。
+/// `supervisor` 是谁在看护这个进程（退出之后谁把它拉起来），本机接口告诉客户端；终端里运行时没有。
 ///
 /// # Errors
 ///
@@ -126,6 +127,7 @@ pub async fn run(
     source: Source,
     program: Program,
     threads: usize,
+    supervisor: Option<Supervisor>,
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<Outcome> {
     let config = Config::load(&state.config_path())?;
@@ -294,7 +296,8 @@ pub async fn run(
         flows::publish(move || runtime.sample_flows(), flows_tx)
     });
     let follow_routes = tokio::spawn(runtime.history.clone().follow(endpoint.route_changes()));
-    let local_servers = LocalServers::start(&runtime, &state, config.metrics.listen.addr()).await;
+    let rpc = RpcSetup { access: &config.local, supervisor };
+    let local_servers = LocalServers::start(&runtime, &state, config.metrics.listen.addr(), &rpc).await;
 
     let outcome = match controller {
         Some(controller) => {
@@ -375,8 +378,13 @@ pub async fn run(
     };
 
     tracing::info!("节点停止");
+    // 先告诉本机的客户端（GUI 据此显示"正在重启"而不是"没有在运行"），再拆虚拟网卡。
+    let farewell = match &outcome {
+        Ok(Outcome::Restart) => CoreState::Restarting { reason: RestartReason::Update },
+        Ok(Outcome::Stopped) | Err(_) => CoreState::Stopping,
+    };
+    local_servers.stop(farewell).await;
     vnet.stop().await;
-    drop(local_servers);
     save_quota.abort();
     persist::save_quota_now(&state_for_quota, &exit);
     count_flows.abort();
@@ -690,7 +698,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = StateDir::open(dir.path()).unwrap();
         let program = Program { version: crate::Version::new(0, 1, 0), path: PathBuf::from("/usr/local/bin/i3t"), blocker: None };
-        let error = run(state, Source::Controller, program, 1, std::future::pending()).await.unwrap_err();
+        let error = run(state, Source::Controller, program, 1, None, std::future::pending()).await.unwrap_err();
         assert_eq!(error.downcast_ref::<StopError>(), Some(&StopError::NotJoined), "{error:#}");
     }
 }

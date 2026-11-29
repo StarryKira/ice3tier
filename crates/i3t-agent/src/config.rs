@@ -17,6 +17,7 @@ use i3t_model::control::Declared;
 use i3t_model::netmap::Profile;
 use serde::Deserialize;
 
+use crate::local::{Account, Role};
 use crate::texts::texts;
 
 /// 配置文件内容有误（语法错误、存在未识别的配置项或取值无效）。与读取文件失败区分处理：内容有误时重复重启也无法恢复。
@@ -46,6 +47,9 @@ pub struct Config {
     retired_intercept: Option<Retired>,
     #[serde(default)]
     pub log: Log,
+    /// 本机 RPC 给哪些账户什么角色（`[local]`）。经 RPC 改不了这一节：RPC 不能改它自己的权限。
+    #[serde(default)]
+    pub local: LocalAccess,
 }
 
 impl Config {
@@ -136,6 +140,72 @@ impl Config {
         fs::write(path, updated).with_context(|| (texts().write_config)(path))
     }
 
+    /// 让 `account` 以 `role`（[`Role::Reader`] 或 [`Role::Operator`]）使用本机 RPC：写进 `[local]` 对应的那一列，
+    /// 从另一列里去掉。保留原有注释和排版，文件不存在时先写出模板。重启之后生效。
+    ///
+    /// # Errors
+    ///
+    /// `role` 不是这两种，文件读写失败，或现有内容无法解析。
+    pub fn allow_local(path: &Path, account: &Account, role: Role) -> anyhow::Result<()> {
+        let list = match role {
+            Role::Reader => LocalAccess::READERS,
+            Role::Operator => LocalAccess::OPERATORS,
+            Role::Admin | Role::Unknown => bail!("[local] 只能列出 reader 和 operator"),
+        };
+        Self::edit_local(path, |local| {
+            Self::remove_from(local, account);
+            let entries = local.entry(list).or_insert_with(|| toml_edit::value(toml_edit::Array::new()));
+            if let Some(array) = entries.as_array_mut() {
+                array.push(account.to_string());
+            }
+            true
+        })
+        .map(|_| ())
+    }
+
+    /// 不再让 `account` 使用本机 RPC：从 `[local]` 的两列里去掉。返回它原来在不在里面。重启之后生效。
+    ///
+    /// # Errors
+    ///
+    /// 文件读写失败，或现有内容无法解析。
+    pub fn deny_local(path: &Path, account: &Account) -> anyhow::Result<bool> {
+        Self::edit_local(path, |local| Self::remove_from(local, account))
+    }
+
+    /// 从 `[local]` 的两列里去掉 `account`，返回去掉了没有。比较的是写法，不是解析出的账户。
+    fn remove_from(local: &mut dyn toml_edit::TableLike, account: &Account) -> bool {
+        let spelling = account.to_string();
+        let mut removed = false;
+        for list in [LocalAccess::READERS, LocalAccess::OPERATORS] {
+            if let Some(array) = local.get_mut(list).and_then(toml_edit::Item::as_array_mut) {
+                let before = array.len();
+                array.retain(|entry| entry.as_str() != Some(spelling.as_str()));
+                removed |= array.len() != before;
+            }
+        }
+        removed
+    }
+
+    /// 改 `[local]` 这一节（没有就加上），`change` 返回它改了没有；没改时不写文件。
+    fn edit_local(path: &Path, change: impl FnOnce(&mut dyn toml_edit::TableLike) -> bool) -> anyhow::Result<bool> {
+        crate::state::ensure_not_reparse_or_symlink(path).with_context(|| (texts().read_config)(path))?;
+        Self::write_template_if_missing(path)?;
+        let text = fs::read_to_string(path).with_context(|| (texts().read_config)(path))?;
+        let mut document: toml_edit::DocumentMut =
+            text.parse().map_err(|err| anyhow::anyhow!("{err}")).with_context(|| (texts().config_error)(path))?;
+        if document.get(LocalAccess::SECTION).is_none() {
+            document[LocalAccess::SECTION] = toml_edit::table();
+        }
+        let local = document[LocalAccess::SECTION].as_table_like_mut().with_context(|| (texts().config_error)(path))?;
+        if !change(local) {
+            return Ok(false);
+        }
+        let updated = document.to_string();
+        Self::parse(&updated).with_context(|| (texts().config_error)(path))?;
+        fs::write(path, updated).with_context(|| (texts().write_config)(path))?;
+        Ok(true)
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
         if self.port == 0 {
             bail!(texts().port_zero);
@@ -165,6 +235,9 @@ impl Config {
         if !i3t_vnet::MTU_RANGE.contains(&self.network.mtu) {
             bail!((texts().bad_mtu)(&self.network.mtu.to_string()));
         }
+        for entry in self.local.readers.iter().chain(&self.local.operators) {
+            entry.parse::<Account>()?;
+        }
         self.performance.validate()
     }
 
@@ -187,6 +260,7 @@ impl Default for Config {
             network: Network::default(),
             retired_intercept: None,
             log: Log::default(),
+            local: LocalAccess::default(),
         }
     }
 }
@@ -435,6 +509,25 @@ impl fmt::Display for Capability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "can-{}", self.key())
     }
+}
+
+/// 本机 RPC 给哪些账户什么角色（`[local]`）。root、节点自己的账户（Windows 上还有 SYSTEM 和提权的管理员）不用列，
+/// 总是 admin。每一项是账户名，或者 `group:组名`；Windows 上也可以直接写 SID。写法见 [`Account`]。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalAccess {
+    /// 能看状态、`ping`、订阅状态。
+    #[serde(default)]
+    pub readers: Vec<String>,
+    /// reader 能做的，加上以后的设置、重启、加入网络、日志。
+    #[serde(default)]
+    pub operators: Vec<String>,
+}
+
+impl LocalAccess {
+    const SECTION: &'static str = "local";
+    const READERS: &'static str = "readers";
+    const OPERATORS: &'static str = "operators";
 }
 
 /// 本机组网入口（`[proxy]`）：仅通往组网内节点，不经出口、不鉴权，仅允许绑定回环地址。默认全部关闭：
