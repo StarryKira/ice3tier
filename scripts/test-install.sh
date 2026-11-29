@@ -183,6 +183,28 @@ if [ "$os" = "Linux" ]; then
     [ "$(ps -o user= -p "$pid" | tr -d ' ')" = "i3t" ] || fail "the node does not run as user i3t"
 fi
 
+step "an account not listed in [local] is refused; once listed it sees the status without sudo"
+if i3t status >"$work/local.out" 2>&1; then fail "an unlisted account got the status: $(cat "$work/local.out")"; fi
+grep -q 'local allow' "$work/local.out" || fail "the refusal does not say how to allow the account: $(cat "$work/local.out")"
+sudo i3t local allow "$(id -un)"
+sudo i3t local list
+if [ "$os" = "Linux" ]; then
+    sudo systemctl restart i3t
+else
+    sudo launchctl kickstart -k "system/$label"
+fi
+# `i3t routes` fails while no node answers (`i3t status` then only says so); wait for the restarted node with it.
+i=0
+until i3t routes >"$work/local.out" 2>&1; do
+    i=$((i + 1))
+    [ "$i" -lt 30 ] || fail "a listed reader still cannot see the routes: $(cat "$work/local.out")"
+    sleep 1
+done
+i3t status >"$work/local.out" 2>&1 || fail "a listed reader cannot see the status: $(cat "$work/local.out")"
+grep -q '^controller ' "$work/local.out" || fail "i3t status did not show the running node: $(cat "$work/local.out")"
+sudo i3t local deny "$(id -un)"
+wait_online
+
 step "asking for help leaves the service alone"
 before=$(pgrep -x i3t) || fail "no node process"
 sudo i3t join --help >/dev/null
