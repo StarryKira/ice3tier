@@ -12,6 +12,18 @@ ping <虚拟 IP>               # 经虚拟网卡
 ssh <节点>.<网络>.i3t        # 按名字，比如 nas.home.i3t
 ```
 
+## 不用 sudo 查看
+
+`i3t status`、`i3t routes`、`i3t ping` 经节点的本机接口问正在运行的节点。root 和运行节点的账户总是可以，别的账户要由管理员先允许，节点重启之后生效：
+
+```sh
+sudo i3t local allow alice       # 或者 group:staff：这个组的成员
+sudo systemctl restart i3t       # macOS：sudo launchctl kickstart -k system/com.github.fuqiuluo.ice3tier
+i3t status                       # alice 不用 sudo
+```
+
+`sudo i3t local list` 列出允许了谁，`sudo i3t local deny alice` 撤销。名单在状态目录的 `config.toml` 的 `[local]` 里。Windows 上在管理员终端里执行 `i3t local allow <账户>`，再 `Restart-Service i3t`。
+
 ## 名字
 
 有 `systemd-resolved` 的 Linux 上名字直接能用。别的机器上把名字写进 hosts 文件，或者直接用虚拟 IP：

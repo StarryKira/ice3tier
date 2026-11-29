@@ -297,3 +297,58 @@ pub(crate) fn principal(account: &Account) -> io::Result<Option<String>> {
     }
     sid_string(sid.as_mut_ptr().cast()).map(Some)
 }
+
+#[cfg(test)]
+mod tests {
+    use i3t_model::local::{CoreState, LiveStatus, PingReport, Role};
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::local::access::Access;
+    use crate::local::client::Client;
+
+    struct Quiet;
+
+    impl Backend for Quiet {
+        fn status(&self) -> LiveStatus {
+            LiveStatus { version: "windows-test".into(), ..LiveStatus::default() }
+        }
+
+        fn ping(&self, _peer: String, _count: u32) -> impl Future<Output = PingReport> + Send + 'static {
+            std::future::ready(PingReport::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_pipe_serves_its_own_account_and_nobody_can_open_a_second_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::of(dir.path());
+        assert!(endpoint.path.to_string_lossy().starts_with(r"\\.\pipe\i3t-"), "{}", endpoint.path.display());
+        let listener = Listener::bind(&endpoint).unwrap();
+        assert!(Listener::bind(&endpoint).is_err(), "第一个实例已经有了");
+        let (_state, states) = watch::channel(CoreState::Running);
+        let server = Arc::new(Server::new(Quiet, Access::default(), "t".into(), None, states));
+        let serving = tokio::spawn(accept(listener, server));
+        for _ in 0..3 {
+            let stream = connect(&endpoint).await.expect("连得上自己的管道");
+            let mut client = Client::handshake(stream).await.unwrap();
+            assert_eq!(client.welcome().role, Role::Admin, "Core 自己的账户");
+            let status: LiveStatus = client.call("status", serde_json::Value::Null, Duration::from_secs(5)).await.unwrap();
+            assert_eq!(status.version, "windows-test");
+        }
+        serving.abort();
+        let _ = serving.await;
+        assert!(matches!(connect(&endpoint).await, Err(ConnectError::NotRunning)), "关掉之后就没有了");
+    }
+
+    #[test]
+    fn accounts_resolve_to_sids() {
+        let me = me().unwrap();
+        let name = std::env::var("USERNAME").unwrap();
+        assert_eq!(principal(&Account::User(name)).unwrap().as_deref(), Some(me.user.as_str()));
+        assert_eq!(principal(&Account::User(SYSTEM.into())).unwrap().as_deref(), Some(SYSTEM));
+        assert_eq!(principal(&Account::Group("Administrators".into())).unwrap().as_deref(), Some(ADMINISTRATORS));
+        assert_eq!(principal(&Account::User("S-1-not-a-sid".into())).unwrap(), None);
+        assert_eq!(principal(&Account::User("i3t-no-such-user-0xdead".into())).unwrap(), None);
+    }
+}

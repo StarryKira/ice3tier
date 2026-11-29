@@ -826,8 +826,11 @@ LimitNOFILE=1048576
 # 只有这几项能力：节点进程不是 root，碰不了别的。
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
-# 老的 xtables 后端的 iptables 要一个锁文件，默认在 /run 下，ProtectSystem=strict 时 /run 不能写：放到服务自己的运行目录里。
+# 服务自己的运行目录 /run/i3t：节点的本机接口（local.sock，i3t status 和桌面程序连它）在这里，别的账户要能进，所以是 0755；
+# 谁能用由节点按 config.toml 的 [local] 决定。老的 xtables 后端的 iptables 要一个锁文件，默认在 /run 下，
+# ProtectSystem=strict 时 /run 不能写，也放在这里。
 RuntimeDirectory=i3t
+RuntimeDirectoryMode=0755
 Environment=XTABLES_LOCKFILE=/run/i3t/xtables.lock
 
 NoNewPrivileges=yes
@@ -957,6 +960,8 @@ EOF
 
 # The `i3t` command for service installs (systemd or launchd): runs the self-updating program in the state directory
 # as the unprivileged service user, while privileged / custom-state-dir commands run the root-owned immutable binary.
+# Users other than root run `status`, `routes` and `ping` with the root-owned binary too: it asks the running node over
+# its local interface (a Unix socket), which lets in the accounts listed with `i3t local allow`.
 write_cli_wrapper() {
     dest="$1"
     service="$2"
@@ -1042,9 +1047,11 @@ if [ "$SERVICE" = "systemd" ]; then
         exec_root_bin "$@"
     fi
     if [ "$(id -u)" -ne 0 ] && [ ! -x "$BIN" ]; then
-        if [ -z "$sub" ]; then
-            exec_root_bin "$@"
-        fi
+        case "$sub" in
+            "" | status | routes | ping)
+                exec_root_bin "$@"
+                ;;
+        esac
         printf 'i3t: cannot run %s as this user (try: sudo i3t ...)\n' "$BIN" >&2
         exit 1
     fi
@@ -1055,6 +1062,11 @@ if [ "$SERVICE" = "systemd" ]; then
 else
     if [ ! -x "$BIN" ]; then
         if [ "$(id -u)" -ne 0 ]; then
+            case "$sub" in
+                "" | status | routes | ping)
+                    exec_root_bin "$@"
+                    ;;
+            esac
             printf 'i3t: cannot run %s as this user (try: sudo i3t ...)\n' "$BIN" >&2
             exit 1
         fi
@@ -1221,8 +1233,12 @@ install_node_launchd() {
     log "Installing i3t to ${NODE_BIN_DIR}/i3t (root, self-updating)"
     $SUDO install -d -o 0 -g 0 -m 0700 "$STATE_DIR" "$NODE_BIN_DIR"
     install_binary_atomic "${WORK}/i3t" "${NODE_BIN_DIR}/i3t" 0 0
+    # The copy above is in the state directory, which only root can enter. Other users ask the node with this one.
+    log "Installing a root-owned copy for other users to ${ROOT_BIN}"
+    $SUDO install -d -o 0 -g 0 -m 0755 "$ROOT_BIN_DIR"
+    install_binary_atomic "${WORK}/i3t" "$ROOT_BIN" 0 0
 
-    write_cli_wrapper "${WORK}/i3t-wrapper" launchd "$NODE_BIN_DIR" "${NODE_BIN_DIR}/i3t"
+    write_cli_wrapper "${WORK}/i3t-wrapper" launchd "$NODE_BIN_DIR" "$ROOT_BIN"
     $SUDO install -d -m 0755 /usr/local/bin
     install_binary_atomic "${WORK}/i3t-wrapper" /usr/local/bin/i3t 0 0
 

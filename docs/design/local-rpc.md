@@ -1,6 +1,6 @@
 # 节点本机 RPC（SPEC 草案）
 
-状态：草案，待讨论。实现之前以 issue 里的结论为准。
+状态：草案，待讨论。第一阶段已按本文实现（分支 `feat/local-rpc-issue-102`），实现时定下的细节和与初稿不同的地方见第 13 节。合并之前以 issue 里的结论为准。
 
 下文的 **Core** 指正在运行的节点进程（`i3t run`，通常由系统服务拉起）；**客户端**指连上来的程序：以后的桌面 GUI，以及 `i3t status`、`i3t routes`、`i3t ping` 这些命令。
 
@@ -75,8 +75,8 @@ ice3tier 的节点已经能装成系统服务（Linux 上是 systemd，macOS 上
 
 第三阶段会经这条连接传入网令牌，客户端在发任何东西之前都要先确认对面是 Core：
 
-- **Unix**：客户端一侧取对端身份（Linux `SO_PEERCRED`，macOS `getpeereid`）。系统服务的端点要求对面是 root 或者服务账户（`/var/lib/i3t` 的属主）；其它状态目录要求是自己。
-- **Windows**：用 `GetNamedPipeServerProcessId` 取对面的进程，看它的账户。系统服务的端点要求是 SYSTEM；其它状态目录要求是自己。客户端打开管道时只给"识别"级别的模拟权限（`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`，tokio 的 `ClientOptions::security_qos_flags`），冒充的服务端拿不到客户端的身份去做别的事。
+- **Unix**：客户端一侧取对端身份（Linux `SO_PEERCRED`，macOS `getpeereid`）。对面要是 root、自己，或者状态目录的属主（系统服务是 `/var/lib/i3t` 的属主，也就是服务账户）。
+- **Windows**：看管道的属主（`GetSecurityInfo`）。Core 建管道时明确写上属主：以 SYSTEM 运行时是 SYSTEM，提权的管理员是 Administrators，否则是当前账户。系统服务的管道要求属主是 SYSTEM 或 Administrators；其它状态目录还可以是自己。普通用户建不出属主是这两者的对象，所以抢先建了同名管道的冒充不了 Core。不用 `GetNamedPipeServerProcessId` 去开服务端进程的令牌：普通用户一般打不开 SYSTEM 进程的令牌。客户端打开管道时只给"识别"级别的模拟权限（`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`），冒充的服务端拿不到客户端的身份去做别的事；要的权限是 `GENERIC_READ | FILE_WRITE_DATA`，不要 `GENERIC_WRITE`：它含 `FILE_APPEND_DATA`，对管道来说就是 Core 不给普通用户的"新建实例"。
 
 ## 6. 协议
 
@@ -89,7 +89,7 @@ ice3tier 的节点已经能装成系统服务（Linux 上是 systemd，macOS 上
 
 ### 6.2 一条连接的过程
 
-1. 客户端连上之后 5 秒内发 `hello`，否则 Core 断开。
+1. 客户端连上之后 5 秒内发 `hello`，否则 Core 断开。第一条不是 `hello` 的，回 `refused`（`bad_request`）后断开。
 2. Core 回 `welcome`，或者回 `refused` 后断开（没有权限、接口版本不兼容）。
 3. 之后客户端可以连着发多个 `call`、`subscribe`，不用等前一个的应答。Core 的应答可以不按顺序到，客户端按 `id` 对上。
 4. Core 正常停止或者要重启时（停服务、更新完、`restart`），先给每条连接发 `bye`，再断开。
@@ -121,7 +121,7 @@ Core 发给客户端的：
  "state": {"state": "running"}, "supervisor": "systemd"}            // supervisor：systemd、launchd、scm，或 null（终端里运行）
 {"type": "refused", "code": "unauthorized", "message": "……"}
 {"type": "result", "id": 1, "value": { /* LiveStatus */ }}
-{"type": "error", "id": 2, "code": "unknown_peer", "message": "……"}
+{"type": "error", "id": 2, "code": "bad_request", "message": "……"}
 {"type": "event", "id": 3, "topic": "status", "value": { /* LiveStatus */ }}
 {"type": "bye", "reason": "restarting"}                             // stopping、restarting
 ```
@@ -134,7 +134,7 @@ Core 发给客户端的：
 | 方法 | 需要的角色 | 参数 | 结果 | 阶段 |
 |---|---|---|---|---|
 | `status` | reader | 无 | `LiveStatus`，JSON 和现在 `/status` 的一样 | 一 |
-| `ping` | reader | `peer`，`count`（1 到 `ping::MAX_COUNT`） | `PingReport`，和现在 `/ping` 的一样 | 一 |
+| `ping` | reader | `peer`，`count`（1 到 `ping::MAX_COUNT`，默认 5） | `PingReport`，和现在 `/ping` 的一样：找不到对端、是自己、访问规则不允许都写在它的 `outcome` 里，不回 `error` | 一 |
 | `state` | reader | 无 | `CoreState`（6.7） | 一 |
 | `settings` | reader | 无 | `i3t set` 能改的每一项现在的值 | 二 |
 | `set` | operator | `setting`，`value`，和 `i3t set` 的写法、校验相同 | `{"restart_required": true}` | 二 |
@@ -185,7 +185,6 @@ Core 发给客户端的：
 | `not_running` | 节点不在 `running` 状态，这个方法用不了（比如 `unjoined` 时调 `status`） |
 | `already_joined` | 已经加入了网络 |
 | `unsupervised` | 没有服务管理器，`restart` 用不了 |
-| `unknown_peer` | `ping` 的对端找不到 |
 | `invalid_token` / `enroll_failed` | 入网令牌不对 / controller 拒绝或连不上 |
 | `internal` | Core 自己出错 |
 
@@ -234,14 +233,16 @@ operators = []
 ```
 
 - 启动时把名字解析成 uid、gid 或 SID，解析不了的记一条警告、忽略。改了之后重启生效，和其它设置一样。
-- 用 `i3t local allow <账户> [--operator]`、`i3t local deny <账户>`、`i3t local list` 来改。要管理员，因为改的是状态目录里的 `config.toml`。
+- 用 `i3t local allow <账户> [--operator]`、`i3t local deny <账户>`、`i3t local list` 来改。要管理员，因为改的是状态目录里的 `config.toml`。`allow` 在这台机器上解析不了的名字不写进去（写进去也不起作用，还不容易看出来）；`list` 列出每一项现在解析成什么。
 - 安装脚本可以顺手把执行安装的人加进 `operators`（`install.sh` 用 `$SUDO_USER`，`install.ps1` 用当前登录的账户）。默认加不加见第 11 节。
 - 经 RPC 的 `set` 不能改这一节。
 
 ### 7.4 限制
 
-- 同时最多 64 条连接；同一个身份最多 16 条。超了回 `refused`（`busy`）。
+- 同时最多 64 条连接（含还在握手的，超了不等 `hello` 就回 `refused`）；同一个身份最多 16 条。超了回 `refused`（`busy`）。
 - 握手 5 秒超时。
+- 一条连接上还没写出去的应答（含正在做的调用）最多 32 个，到了就先不读新的请求：只发不读的客户端撑不大 Core 的内存。
+- 一条连接最多 16 个订阅，超了回 `error`（`bad_request`）。
 - 订阅的连接没有空闲超时。
 
 ## 8. "等待加入"状态（第三阶段）
@@ -260,7 +261,7 @@ operators = []
 
 - 现在的回环 HTTP 状态接口（`local.json`、`/status`、`/ping`）在本机 RPC 发布后再保留两个小版本，然后删掉。这期间新的 `i3t status` 先连 RPC，连不上再退回去用 `local.json`，这样新命令行问老 Core 也能用。
 - `LiveStatus`、`PingReport` 和它们用到的类型从 `i3t-agent` 挪到 `i3t-model::local`，JSON 的样子不变。`i3t-access` 依赖 `i3t-model`，所以 `LiveStatus` 现在引用的 `i3t_access::{ListenCause, ListenState, TargetCause, TargetFailure}` 要换成 `i3t-model` 里已有的对应类型，或者一起挪过去。GUI 只依赖 `i3t-model`，不把 tokio、quinn、虚拟网卡这些带进来。
-- `install.sh` 装的 `i3t` 包装脚本现在让非 root 用户执行 `status` 时提示"try: sudo"（服务用户的程序目录别人进不去）。改为普通用户也能执行 `status`、`routes`、`ping`，它们不用再读状态目录。这需要一份普通用户能执行的程序：Linux 上有 root 所有的那份（`ROOT_BIN`），macOS 上现在只有状态目录里那一份，要另外放一份。
+- `install.sh` 装的 `i3t` 包装脚本现在让非 root 用户执行 `status` 时提示"try: sudo"（服务用户的程序目录别人进不去）。改为普通用户也能执行 `status`、`routes`、`ping`，它们不用再读状态目录。这需要一份普通用户能执行的程序：Linux 上有 root 所有的那份（`ROOT_BIN`，`/usr/local/libexec/i3t/i3t`），macOS 上现在只有状态目录里那一份，另外在同一位置放一份 root 所有的。这两份不自己更新，和 Core 的版本错开是常态，靠第 6.3 节的兼容规则。
 - GUI 和 Core 的版本错开是常态：Core 自己更新，GUI 不会。GUI 要能面对更新的 Core（忽略不认识的字段和能力）和更老的 Core（按 `caps` 判断，`api` 不兼容时提示更新）。
 
 ## 10. 分阶段与验收
@@ -312,3 +313,19 @@ operators = []
 - `deploy/install.sh`、`deploy/install.ps1`、`deploy/systemd/i3t.service`：加 `--wait`、包装脚本让普通用户能执行 `status` 这几个子命令、按第 11 节的结论决定要不要加 `operators`。
 - 文档站：本机 RPC 的说明、`[local]` 的配置、`i3t local`。
 - 测试：第 10 节的验收项。Unix 部分用 `cargo test`；Windows 的访问控制和标准用户在 CI 上测。
+
+## 13. 实现（第一阶段）
+
+代码：`crates/i3t-model/src/local.rs`（消息）、`crates/i3t-agent/src/local/`（`server.rs` 握手和分发，`client.rs` 命令行的客户端，`access.rs` 授权，`unix.rs`、`windows.rs` 端点和对端身份）。和前面各节不同、或者前面没写到的：
+
+- **Windows 客户端确认对面是 Core**：看管道的属主，不看服务端进程的令牌（5.3）。
+- **`ping` 找不到对端**：照旧回 `PingReport`，`outcome` 是 `unknown_node`，不另设 `unknown_peer` 错误码（6.5、6.8）。
+- **第一条不是 `hello`**：回 `refused`（`bad_request`）后断开（6.2）。
+- **背压**：每条连接最多 32 个还没写出去的应答、16 个订阅（7.4）。
+- **告别的顺序**：订阅了 `state` 的先收到新的状态（`stopping`、`restarting`），然后是 `bye`，最多等 1 秒写出去。订阅任务自己不推要告别的那几个状态，只由告别推一次。
+- **`supervisor`**：Windows 由 `i3t run --service` 定为 `scm`；Linux 上父进程是 1 号进程、带着 systemd 设的 `INVOCATION_ID` 时是 `systemd`；macOS 上父进程是 1 号进程、带着 launchd 设的 `XPC_SERVICE_NAME` 时是 `launchd`；别的是 `null`。单元文件和 plist 不用改，老的安装也认得出。
+- **Unix 上查对端所在的组**只在 `[local]` 里写了 `group:` 时才做，放在阻塞线程上：查组可能要问目录服务。
+- **systemd 单元**明确写 `RuntimeDirectoryMode=0755`（本来就是默认值）：别的账户要能进 `/run/i3t` 才连得上套接字。
+- **第 11 节的待定问题**，实现先按本文推荐的做：用套接字和命名管道（1）；安装脚本不自动往 `[local]` 里加人（2）；不给本机所有用户开 `reader`（3）；命名照本文（7）。4、5、6 是第二、三阶段的事，还没有做。
+- **验收**：Unix 和协议部分是 `cargo test`（`local::server` 的测试用内存里的连接和假的身份，`local::unix` 的测试用真的套接字）；`scripts/test-install.sh` 加了一步：没列出的普通用户 `i3t status` 被拒，`i3t local allow` 并重启之后不用 sudo 就能看。Windows 的管道和身份只有 `cfg(windows)` 的测试，在 CI 的 Windows 上跑；没提权的管理员、标准用户这两种还没有测。
+
