@@ -45,6 +45,21 @@ pub fn local(state: &StateDir) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 读不了本机配置（没有权限）时 `i3t status` 的开头：正在运行的节点报的那几项。
+pub fn from_running_node(dir: &std::path::Path, live: &LiveStatus) {
+    let (t, _) = context();
+    println!("{}", t.from_running_node);
+    let mut fields = Fields::new(0);
+    fields.add(t.state_dir, dir.display().to_string());
+    if let Some(controller) = &live.controller {
+        fields.add("controller", controller.clone());
+    }
+    fields.add(t.network, live.network.clone());
+    fields.add(t.node, live.name.clone());
+    fields.add(t.virtual_ip, optional(live.virtual_ip));
+    fields.print();
+}
+
 pub fn status(live: &LiveStatus) {
     let (t, lang) = context();
     println!("\n{}", (t.running)(&live.version, &lang.duration(live.uptime_secs)));

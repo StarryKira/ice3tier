@@ -14,7 +14,7 @@
 //! | `exit_test` | 出口测试：按本节点的出站策略试着连 controller 给的目标，一次一个 |
 //! | `diag` | 主动测试：收 controller 的指令，按本机的规矩量、配合，送回结果；测量服务 |
 //! | [`selfcheck`] | 新程序的自检（`i3t self-check`） |
-//! | [`status`]、[`local`] | 运行着的节点的状态，和本机问它的接口（`i3t status`、`i3t routes`、`/metrics`） |
+//! | [`status`]、[`local`] | 运行着的节点的状态，和本机问它的接口：本机 RPC（`i3t status`、`i3t routes`、`i3t ping`、GUI）、`/metrics` |
 //! | [`ping`] | `i3t ping`：在到另一个节点的连接上量往返 |
 //! | [`vnet`] | 虚拟网卡：按本机配置初始化、随 netmap 更新、停止时清理；内置 DNS 服务 |
 //!

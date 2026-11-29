@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::texts::texts;
 
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 
 const KEY_FILE: &str = "node.key";
 const CONTROLLER_FILE: &str = "controller.json";

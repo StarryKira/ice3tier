@@ -8,6 +8,7 @@
 //! | [`netmap`] | 一个节点运行所需要的全部配置 |
 //! | [`control`] | 节点和 controller 之间的消息 |
 //! | [`admin`] | 管理 API 的数据结构 |
+//! | [`local`] | 节点本机 RPC：正在运行的节点和本机的命令行、GUI 之间的消息 |
 //! | [`update`] | 发布清单 |
 //!
 //! 兼容性约定：新增字段均带 `#[serde(default)]`，接收方忽略未知字段。
@@ -15,6 +16,7 @@
 
 pub mod admin;
 pub mod control;
+pub mod local;
 pub mod netmap;
 pub mod update;
 
