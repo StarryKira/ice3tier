@@ -22,17 +22,17 @@
 //!
 //! 离线的节点什么都不用记：它重新连上来的时候和别的节点一样过一遍这些规矩。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use i3t_model::admin::UpdateWait;
+use i3t_model::admin::{NetworkId, UpdateWait};
 use i3t_model::control::ToNode;
 use i3t_model::update::{FailureKind, Platform, UpdateTiming, Version};
 use i3t_proto::NodeId;
 
 use super::update::Package;
 use super::{Failures, Inner, Live};
-use crate::error::Error;
+use crate::error::{Error, error_chain};
 use crate::store::NodeRecord;
 
 /// 更新指令调度未完成（如存储读取失败）时的重试间隔。
@@ -176,23 +176,44 @@ impl Inner {
     fn roll_out_at(&mut self, now: Instant, failures: &mut Failures) -> Result<(), Error> {
         self.settle_relay_turns(now, failures)?;
 
-        let online: Vec<NodeId> = self.live.keys().copied().collect();
-        let mut wanted = Vec::new();
+        // 按网络一条语句读出在线的节点，再按节点编号依次处理：每个在线节点各读一条语句的话，节点重连时每份首次上报都要
+        // 执行在线节点数那么多条，controller 重启后的重连合计执行的语句数按节点数的平方增长。离线的节点不读。
+        // 一个网络的在线节点无法一起读出（又不是整个数据库的故障）时，逐个读取，单个节点读取失败只跳过它，同上。
+        let mut members: BTreeMap<NetworkId, Vec<NodeId>> = BTreeMap::new();
+        for (&id, live) in &self.live {
+            members.entry(live.network).or_default().push(id);
+        }
+        let mut records = BTreeMap::new();
         let mut unsure = BTreeSet::new();
-        for id in online {
-            let node = match self.store.node(id) {
-                Ok(Some(node)) => node,
-                Ok(None) => continue,
+        for (network, members) in members {
+            match self.store.nodes_among(network, members.iter().copied()) {
+                Ok(nodes) => records.extend(nodes.into_iter().map(|node| (node.id, node))),
                 Err(err) if err.is_database_wide() => return Err(err.into()),
                 Err(err) => {
-                    let ordered = self.live.get(&id).filter(|live| live.order.as_ref().is_some_and(|order| !order.failed));
-                    if let Some(live) = ordered {
-                        unsure.insert(live.network);
+                    // 读不出来的节点在下面各自记进 `failures`，多半就是让它们一起读不出来的那一行。
+                    tracing::debug!(%network, "无法一起读出网络里在线的节点，改为逐个读取：{}", error_chain(&err));
+                    for id in members {
+                        match self.store.node(id) {
+                            Ok(Some(node)) => {
+                                records.insert(id, node);
+                            }
+                            Ok(None) => {}
+                            Err(err) if err.is_database_wide() => return Err(err.into()),
+                            Err(err) => {
+                                if self.live.get(&id).is_some_and(|live| live.order.as_ref().is_some_and(|order| !order.failed)) {
+                                    unsure.insert(network);
+                                }
+                                failures.keep(Err::<(), _>(err.into()));
+                            }
+                        }
                     }
-                    failures.keep(Err::<(), _>(err.into()));
-                    continue;
                 }
-            };
+            }
+        }
+        let online: Vec<NodeId> = self.live.keys().copied().collect();
+        let mut wanted = Vec::new();
+        for id in online {
+            let Some(node) = records.remove(&id) else { continue };
             let plan = self.plan(&node);
             let current = self.live.get(&id).and_then(|live| live.order.clone());
             match (plan.wanted, plan.available) {
