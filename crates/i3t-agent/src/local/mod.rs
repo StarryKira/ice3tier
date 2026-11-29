@@ -214,15 +214,43 @@ impl<'a> Target<'a> {
         &self.endpoint
     }
 
-    /// 连上本机 RPC。没有节点在听、又能退回老的接口时是 `Ok(None)`。
-    async fn open(&self) -> anyhow::Result<Option<Client<platform::Stream>>> {
-        match Client::open(&self.endpoint).await {
-            Ok(client) => Ok(Some(client)),
-            Err(OpenError::NotRunning) => Ok(None),
-            // 能打开状态目录的账户（root、节点自己的账户）还可以问老的接口。
-            Err(OpenError::Unreachable(_)) if self.state.is_some() => Ok(None),
-            Err(OpenError::Unreachable(error)) => Err(anyhow!((texts().rpc.unreachable)(&self.endpoint.to_string(), &error.to_string()))),
-            Err(OpenError::Failed(error)) => Err(error),
+    /// 连上本机 RPC，连不上时看能不能退回老的接口。
+    async fn open(&self) -> anyhow::Result<Opened<'a>> {
+        let failure = match Client::open(&self.endpoint).await {
+            Ok(client) => return Ok(Opened::Rpc(client)),
+            Err(OpenError::NotRunning) => None,
+            Err(OpenError::Unreachable(error)) => Some(anyhow!((texts().rpc.unreachable)(&self.endpoint.to_string(), &error.to_string()))),
+            Err(OpenError::Failed(error)) => Some(error),
+        };
+        // 能打开状态目录的账户（root、节点自己的账户）还可以问老的接口：问的是老的节点，或者本机 RPC 出了别的问题。
+        match (self.state, failure) {
+            (Some(state), failure) => Ok(Opened::Legacy { state, failure }),
+            (None, None) => Ok(Opened::Nothing),
+            (None, Some(failure)) => Err(failure),
+        }
+    }
+}
+
+/// 连本机 RPC 的结果。
+enum Opened<'a> {
+    Rpc(Client<platform::Stream>),
+    /// 问老的接口。`failure` 是本机 RPC 为什么没用上（不是因为没有节点在听的话）：老的接口也说没有节点在运行时报它。
+    Legacy {
+        state: &'a StateDir,
+        failure: Option<anyhow::Error>,
+    },
+    /// 没有节点在运行。
+    Nothing,
+}
+
+impl Opened<'_> {
+    /// 经老的接口问到的结果：老的接口也没有回答时，本机 RPC 的失败比"没有节点在运行"说得更准。
+    fn settle<T>(failure: Option<anyhow::Error>, legacy: anyhow::Result<Option<T>>) -> anyhow::Result<Option<T>> {
+        match (legacy, failure) {
+            (Ok(Some(answer)), _) => Ok(Some(answer)),
+            (Ok(None), None) => Ok(None),
+            (Ok(None) | Err(_), Some(failure)) => Err(failure),
+            (Err(error), None) => Err(error),
         }
     }
 }
@@ -234,11 +262,9 @@ impl<'a> Target<'a> {
 /// 连不上本机 RPC（不是因为没有节点在运行）、被拒绝，或者节点的应答读不懂。
 pub async fn query(target: &Target<'_>) -> anyhow::Result<Option<LiveStatus>> {
     match target.open().await? {
-        Some(mut client) => client.call(method::STATUS, Value::Null, STATUS_WAIT).await.map(Some),
-        None => match target.state {
-            Some(state) => legacy_query(state).await,
-            None => Ok(None),
-        },
+        Opened::Rpc(mut client) => client.call(method::STATUS, Value::Null, STATUS_WAIT).await.map(Some),
+        Opened::Legacy { state, failure } => Opened::settle(failure, legacy_query(state).await),
+        Opened::Nothing => Ok(None),
     }
 }
 
@@ -252,14 +278,12 @@ pub async fn ping(target: &Target<'_>, peer: &str, count: u32) -> anyhow::Result
         return Err(anyhow!((texts().bad_peer)(peer)));
     }
     match target.open().await? {
-        Some(mut client) => {
+        Opened::Rpc(mut client) => {
             let params = serde_json::to_value(PingParams { peer: peer.to_owned(), count }).context("序列化参数")?;
             client.call(method::PING, params, PING_WAIT).await.map(Some)
         }
-        None => match target.state {
-            Some(state) => legacy_ping(state, peer, count).await,
-            None => Ok(None),
-        },
+        Opened::Legacy { state, failure } => Opened::settle(failure, legacy_ping(state, peer, count).await),
+        Opened::Nothing => Ok(None),
     }
 }
 
@@ -374,6 +398,16 @@ mod tests {
         state.save_local(&LocalEndpoint { addr: gone, token: "t".to_owned() }).unwrap();
         assert_eq!(query(&Target::of(&state)).await.unwrap(), None);
         assert_eq!(query(&Target::new(dir.path(), None)).await.unwrap(), None, "打不开状态目录时也一样");
+    }
+
+    #[test]
+    fn a_failed_local_rpc_is_reported_when_the_old_interface_has_no_answer_either() {
+        let failure = || Some(anyhow!("rpc failed"));
+        assert_eq!(Opened::settle(failure(), Ok(Some(1))).unwrap(), Some(1), "老的接口答了就用它");
+        assert_eq!(Opened::settle::<u8>(None, Ok(None)).unwrap(), None, "都说没有在运行");
+        assert_eq!(Opened::settle::<u8>(failure(), Ok(None)).unwrap_err().to_string(), "rpc failed");
+        assert_eq!(Opened::settle::<u8>(failure(), Err(anyhow!("http failed"))).unwrap_err().to_string(), "rpc failed");
+        assert_eq!(Opened::settle::<u8>(None, Err(anyhow!("http failed"))).unwrap_err().to_string(), "http failed");
     }
 
     #[tokio::test]
