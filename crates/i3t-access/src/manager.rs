@@ -678,11 +678,22 @@ fn free_bind(_socket: &socket2::SockRef<'_>) -> io::Result<()> {
     Ok(())
 }
 
+/// 接一条连接，代替 `i3t_underlay::tcp_mss::accept`：从本机回环连上来的（本机组网入口只能监听回环，本机的程序
+/// 连别的监听也多从这里来）接进来之后不再压本端发的分段。回环不过任何路，没有路径 MTU 黑洞；macOS 上 lo0 的 MTU
+/// 是 16384，压到 1360 要多发十来倍的分段和 ACK。Linux 上在监听之前就压住了（[`tcp_bound`]），这里管不到，那里照旧。
+async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+    let (stream, from) = listener.accept().await?;
+    if !from.ip().to_canonical().is_loopback() {
+        i3t_underlay::tcp_mss::clamp_connected(&stream);
+    }
+    Ok((stream, from))
+}
+
 async fn accept_loop<C: Connector + Datagrams>(shared: Arc<Shared<C>>, key: Key, listener: TcpListener, counters: Counters) {
     // 来源不在白名单里的拒绝日志：有人一直往这个监听上连的时候不刷屏。
     let mut refusals = RefusalLog::default();
     loop {
-        match i3t_underlay::tcp_mss::accept(&listener).await {
+        match accept(&listener).await {
             Ok((stream, from)) => {
                 // 先查来源，再领握手的名额、开任务：被拒绝的来源什么都不占。拒绝一律发 RST，内核也不用替这条连接收尾。
                 let netmap = Arc::clone(&shared.netmap.borrow());
@@ -923,5 +934,26 @@ mod tests {
         assert!(!allowed(&list, from("192.168.2.1:1")));
         assert!(!allowed(&list, from("127.0.0.2:1")));
         assert!(!allowed(&list, from("[2001:db8::1]:1")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_client_on_loopback_is_not_held_to_the_clamped_segment_size_after_accepting() {
+        // 本机组网入口只能监听回环，连上来的都是本机的程序：接进来之后不压本端发的分段。回环的 MTU 很大，压的话是 1360 左右。
+        // Linux 上监听之前就压住了，接进来的连接继承它，这里不变（`i3t_underlay::tcp_mss::ADVERTISED`）。
+        use i3t_underlay::tcp_mss;
+
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = tcp_bound(bind.parse().unwrap(), false).unwrap().listen(TCP_BACKLOG).unwrap();
+            let (dialled, accepted) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), accept(&listener));
+            let (_dialled, (accepted, from)) = (dialled.unwrap(), accepted.unwrap());
+            assert!(from.ip().is_loopback(), "{from}");
+            let mss = socket2::SockRef::from(&accepted).tcp_mss().unwrap();
+            if tcp_mss::ADVERTISED {
+                assert!(mss <= u32::from(tcp_mss::DEFAULT), "监听在 {bind} 上，接进来的连接的 MSS 是 {mss}");
+            } else {
+                assert!(mss > 10_000, "监听在 {bind} 上，从回环接进来的连接的 MSS 是 {mss}，不该压");
+            }
+        }
     }
 }
