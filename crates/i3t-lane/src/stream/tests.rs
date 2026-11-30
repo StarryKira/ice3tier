@@ -479,6 +479,25 @@ async fn an_abort_queued_behind_a_full_send_buffer_still_reaches_the_peer() {
     assert_eq!(StreamAborted::of(&error), Some(StreamAborted::Reset(StreamCode(7))), "{error}");
 }
 
+/// 同上，只是对端在本端重置之前已经结束了它的方向（客户端写完请求就半关闭，入口随之发出 close_notify 和 FIN）。
+/// 这时读到对端的结束说明不了它读到了 ABORT，本端不能就此以 RST 关闭。
+///
+/// 本端的发送缓冲调大：两个方向都丢弃之后，ABORT 写进内核时前面还有大量数据受对端窗口所限没有发出去，RST 让它们连同 ABORT
+/// 一起丢掉。只有 Linux 照设的值缩小接收缓冲，别的系统上数据早已到了对端，这里看不出区别；Windows 收到 RST 时还会扔掉
+/// 已经到了、还没读走的数据，这里也测不到。
+#[tokio::test]
+async fn an_abort_reaches_a_peer_that_had_already_finished_its_direction() {
+    let ((mut send, mut recv), (mut far_send, mut far_recv)) = cramped_stream(1024 * 1024).await;
+    far_send.shutdown().await.unwrap();
+    assert_eq!(read_to_end(&mut recv).await.unwrap(), b"");
+    fill_until_queued(&mut send).await;
+    send.reset(StreamCode(7));
+    assert!(!send.shared.lock().out.is_empty(), "前提：ABORT 还排在待发的密文里");
+    drop((send, recv));
+    let error = read_to_end(&mut far_recv).await.expect_err("被重置的流不能按正常结束处理");
+    assert_eq!(StreamAborted::of(&error), Some(StreamAborted::Reset(StreamCode(7))), "{error}");
+}
+
 /// 出口：只数见过几个请求，然后拒绝。
 struct Watching(Arc<AtomicUsize>);
 

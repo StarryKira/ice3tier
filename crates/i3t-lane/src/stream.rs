@@ -24,7 +24,7 @@
 //!
 //! | 本端做了什么 | 对端看到什么 |
 //! |---|---|
-//! | [`SendStream::reset`]，这个方向还在 TLS 里 | ABORT 帧（带原因码），随后 FIN；两个方向都丢弃之后等对端关掉再关，那时发 RST |
+//! | [`SendStream::reset`]，这个方向还在 TLS 里 | ABORT 帧（带原因码），随后 FIN；两个方向都丢弃之后等对端也结束它的方向再关，等不到时发 RST |
 //! | [`SendStream::reset`]，这个方向已经是原始字节 | RST（Linux 上立刻发，别处在关闭时） |
 //! | [`RecvStream::stop`]，本端发送方向仍在 TLS 内 | STOP 帧（带原因码），对端此后的写入、flush 与 shutdown 均失败；lane 不断开，本端发送继续 |
 //! | [`RecvStream::stop`]，本端的发送方向已经不在 TLS 里 | RST |
@@ -38,7 +38,8 @@
 //!
 //! 发了 ABORT 帧的一端不在丢弃时马上关：Windows 收到 RST 时把还没读走的数据扔掉，紧跟在 ABORT 后面的 RST
 //! 会让对端连 ABORT 和原因码一起丢掉。所以它先送完 ABORT（发送缓冲满着时它还排在待发的密文里）、发 FIN，把对端还在路上的
-//! 数据收下扔掉，等对端关掉（最多 [`LINGER_AFTER_STOP`]）再关。ABORT 后面的 FIN 不会被当成正常结束：sealed 的方向上
+//! 数据收下扔掉，等对端也结束它的方向（最多 [`LINGER_AFTER_STOP`]）再正常关闭，不发 RST：对端可能在本端重置之前就结束了
+//! 它的方向，读到它的结束说明不了它读到了 ABORT。等不到时才发 RST。ABORT 后面的 FIN 不会被当成正常结束：sealed 的方向上
 //! 正常结束要有 close_notify。
 //!
 //! # 写不需要 flush
@@ -223,7 +224,7 @@ struct State {
     raw_taken: bool,
     /// 本端或对端异常结束了这条流：关闭时发 RST。
     aborted: bool,
-    /// 本端用 ABORT 帧重置了发送方向，写的时候没有出错：关闭之前要先把它送完，再等对端读到它（[`close_after_abort`]）。
+    /// 本端用 ABORT 帧重置了发送方向，写的时候没有出错：关闭之前要先把它送完，再等对端结束（[`close_after_abort`]）。
     /// 发送缓冲满着时它可能还排在 [`State::out`] 里。
     abort_sent: bool,
     heard_from_peer: bool,
@@ -1044,10 +1045,12 @@ fn linger_then_close(shared: &Arc<Shared>) {
 }
 
 /// 本端发了 ABORT 帧、两个方向都丢弃了：送完还排着的密文（发送缓冲满着时 ABORT 也在里面），发 FIN，把对端还在路上的数据
-/// 收下扔掉，等对端关掉（最多 [`LINGER_AFTER_STOP`]）再关。socket 还设着"关闭时发 RST"，那时对端看到的是重置。
-/// 见模块文档的异常结束一节。
+/// 收下扔掉，等对端也结束它的方向（最多 [`LINGER_AFTER_STOP`]）再关。见模块文档的异常结束一节。
 ///
-/// 对端读到 ABORT 之后会关掉它那一头；两头都发了 ABORT 时，各自的 FIN 让对方的等待马上结束。
+/// 对端读到 ABORT 之后会关掉它那一头；两头都发了 ABORT 时，各自的 FIN 让对方的等待马上结束。对端也可能早就结束了它的方向
+/// （客户端写完请求就半关闭），那时读到它的结束说明不了它读到了 ABORT：ABORT 可能还在本端的发送缓冲里，或者还没被读走。
+/// 所以等到对端结束时正常关闭，由内核送完 ABORT 和 FIN，不发 RST：本端收到的已经读完，对端读到 ABORT 也不会当成正常结束。
+/// 等不到对端结束、或者连接出错时以 RST 关闭。
 ///
 /// 送和收同时进行：两头同时重置、发送缓冲都满着时，都先等着送完的话谁也不读。
 fn close_after_abort(shared: &Arc<Shared>, mut unsent: BytesMut) {
@@ -1057,28 +1060,36 @@ fn close_after_abort(shared: &Arc<Shared>, mut unsent: BytesMut) {
         let deliver = async {
             if let Err(error) = lane::write_all(&socket, &mut unsent).await {
                 tracing::debug!(%error, "发送 ABORT 失败，关闭 lane 时发送 RST");
-                return;
+                return false;
             }
-            if let Err(error) = socket::shutdown_write(&socket) {
-                tracing::debug!(%error, "发送 ABORT 后关闭写半部（FIN）失败，对端读取 ABORT 后将等待关闭时的 RST");
+            // macOS 上要在发 FIN 之前改回正常关闭（两个方向都关了之后改不了）；等不到对端结束时下面再设回发 RST。
+            if let Err(error) = socket::finish_write(&socket) {
+                tracing::debug!(%error, "发送 ABORT 后关闭写半部（FIN）失败，关闭 lane 时发送 RST");
+                return false;
             }
+            true
         };
-        let _ = tokio::time::timeout(LINGER_AFTER_STOP, async { tokio::join!(deliver, discard(&socket)) }).await;
+        let ended = tokio::time::timeout(LINGER_AFTER_STOP, async { tokio::join!(deliver, discard(&socket)) }).await;
+        if matches!(ended, Ok((true, true))) {
+            socket::graceful_close(&socket);
+        } else {
+            i3t_underlay::tcp_reset::close(socket);
+        }
     }));
 }
 
-/// 把收到的都读出来扔掉，直到对端结束或者出错。
-async fn discard(socket: &TcpStream) {
+/// 把收到的都读出来扔掉，直到对端结束（返回 `true`）或者出错。
+async fn discard(socket: &TcpStream) -> bool {
     let mut scratch = [0; 4096];
     loop {
         if socket.readable().await.is_err() {
-            return;
+            return false;
         }
         match socket.try_read(&mut scratch) {
-            Ok(0) => return,
+            Ok(0) => return true,
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(_) => return,
+            Err(_) => return false,
         }
     }
 }
