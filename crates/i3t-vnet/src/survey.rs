@@ -99,16 +99,16 @@ impl Survey {
     }
 
     /// Linux 上的放行规则是否不需要（[`RuleState::NotNeeded`](i3t_model::control::RuleState::NotNeeded)）：它只为插在
-    /// iptables `INPUT` 链的最前面、抢在 ufw 这类经 iptables 填的规则之前。没有 `iptables` 程序时沿用原来的判断：没有经它填的
-    /// `INPUT` 链。有 `iptables` 却读不到 `INPUT` 链（它说 `filter` 表不存在）时，要确知两种后端都没有这张表
-    /// （[`Survey::no_filter_table`]）才算不需要；否则是装不上，照实报失败。
+    /// iptables `INPUT` 链的最前面、抢在 ufw 这类经 iptables 填的规则之前。读不到 `INPUT` 链（没有 `iptables` 程序，
+    /// 或者它说 `filter` 表不存在），并且确知两种后端都没有这张表（[`Survey::no_filter_table`]）时才算不需要；
+    /// 否则是装不上，照实报失败（没有 `iptables` 时是缺这个程序）。
+    ///
+    /// 没有 `iptables` 程序不等于内核里没有 `INPUT` 链：节点在精简的容器里、用 `--network host` 时，宿主机的 ufw 照样在这个
+    /// 命名空间里拦入站，容器里却没有 `iptables`。这时读的 `/proc/net/ip_tables_names` 和 nftables 的表都是宿主机命名空间的，
+    /// 看得到宿主机的 `filter` 表；容器里连 `nft` 也没有、看不了时同样不能说不需要。
     #[must_use]
     pub fn accept_not_needed(&self) -> bool {
-        match &self.accept {
-            Err(CommandError::Missing(_)) => true,
-            Err(error) if error.means_absent() => self.no_filter_table,
-            Ok(_) | Err(_) => false,
-        }
+        self.no_filter_table && matches!(&self.accept, Err(error) if error.means_absent())
     }
 
     /// 判断是否探测到至少一项自有防火墙配置。读取失败的项不计入。

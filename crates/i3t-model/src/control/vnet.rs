@@ -121,8 +121,10 @@ pub enum RuleState {
     /// 这个平台上程序不加这条规则：macOS 上两条都不加（不碰 pf）；Windows 上不加防冒充的那条（它默认按强主机模型收包）。
     Unsupported,
     /// 本机无需该规则，因此未添加。仅 Linux 的放行规则会出现此状态：该规则用于在 ufw 等防火墙通过 `iptables`
-    /// 填充的 INPUT 链之前放行流量，没有 `iptables` 程序、或者它说 `filter` 表不存在而 nftables 里也没有 `ip filter` 表时，
-    /// 没有这样的链。若主机管理员自行配置了拦截入站的 nftables 规则集，另一张表中的规则本身也无法绕过。
+    /// 填充的 INPUT 链之前放行流量。读不到这条链（没有 `iptables` 程序，或者它说 `filter` 表不存在），并且确知内核里两种后端都没有
+    /// `filter` 表（`/proc/net/ip_tables_names` 里没有，nftables 里也没有 `ip filter` 表）时是这个状态；没有 `iptables` 却查不清
+    /// （例如节点在精简容器里用宿主机的网络）时是 [`RuleState::Failed`]（缺 `iptables`）。若主机管理员自行配置了拦截入站的
+    /// nftables 规则集，另一张表中的规则本身也无法绕过。
     NotNeeded,
     #[serde(other)]
     Unknown,
