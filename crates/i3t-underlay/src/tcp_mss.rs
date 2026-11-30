@@ -22,6 +22,8 @@
 //!   协商值覆盖。只能在连接建立后再设置，以限制本端出站分段大小（[`clamp_connected`]）。因此当两端均为本程序时，
 //!   双方各自限制出站方向即可覆盖双向；若对端为其他程序（出口目标站点或外部客户端），则无法限制其入站方向，
 //!   该方向遇到黑洞仍会阻塞。此外，当出接口启用 TSO（由网卡执行分段）时，网卡按协商 MSS 切分，本端出站方向同样无法限制。
+//!   macOS 的 `TCP_MAXSEG` 只算数据，不像 Linux 那样把选项算在内：设的时候扣掉这条连接商定的时间戳选项（12 字节），
+//!   一个分段才和 Linux 上一样大。
 //! - Windows 只能读不能设，那里什么都不做，用系统的 MSS。
 
 use std::io;
@@ -33,9 +35,10 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 /// 默认的 MSS：1360。
 ///
-/// 带着 Linux 默认的时间戳选项（12 字节），一个分段的 IP 包最大是 1360 + 20 + 20 = 1400 字节：比实际网络上量到的那个黑洞
-/// 送得到的最大的包（1440 字节）小 40 字节，也放得进常见的隧道（WireGuard 1420、GRE 1476、PPPoE 1492、IPsec 多在 1400 以上），
-/// IPv6 下是 1420 字节。代价是包数：1 MB 的数据以前 725 个分段（每个 1448 字节），现在 778 个（每个 1348 字节），多 7%，
+/// 它是一个分段里 TCP 头之后的长度，数据和选项都算在内：带着时间戳选项（12 字节，Linux 和 macOS 默认都开）时数据最多
+/// 1348 字节。一个分段的 IP 包最大是 1360 + 20 + 20 = 1400 字节：比实际网络上量到的那个黑洞送得到的最大的包（1440 字节）
+/// 小 40 字节，也放得进常见的隧道（WireGuard 1420、GRE 1476、PPPoE 1492、IPsec 多在 1400 以上），IPv6 下是 1420 字节。
+/// 代价是包数：1 MB 的数据以前 725 个分段（每个 1448 字节），现在 778 个（每个 1348 字节），多 7%，
 /// 额外头部开销不足千分之三。若取 1400（整包 1440 字节），恰好处于实测边界且无法通过 WireGuard 链路；
 /// 取 IPv6 的最小 MTU 对应的 1220 要多 20% 的包，换来的只是 1280 到 1400 之间那些很少见的路。
 pub const DEFAULT: u16 = 1360;
@@ -92,15 +95,71 @@ pub fn clamp_connected(stream: &TcpStream) {
 fn lower_after_handshake(stream: &TcpStream) {
     let Some(mss) = get() else { return };
     let socket = SockRef::from(stream);
+    // MSS 管的是一个分段里数据加选项的长度，Linux 的 TCP_MAXSEG 就是这样算的。macOS 的只算数据，选项另加（见 [`xnu`]）：
+    // 带时间戳选项的连接要扣掉它，不然每个分段比设计的大 12 字节。
+    let data = u32::from(mss) - options_len(stream);
     // 只能往小里改：对端通告得更小、商定的已经不超过它时不用动。
     match socket.tcp_mss() {
-        Ok(current) if current > u32::from(mss) => {
-            if let Err(error) = socket.set_tcp_mss(u32::from(mss)) {
-                tracing::debug!(%error, mss, current, "无法设置 TCP_MAXSEG，出站分段继续使用握手协商的 MSS");
+        Ok(current) if current > data => {
+            if let Err(error) = socket.set_tcp_mss(data) {
+                tracing::debug!(%error, data, current, "无法设置 TCP_MAXSEG，出站分段继续使用握手协商的 MSS");
             }
         }
         Ok(_) => {}
         Err(error) => tracing::debug!(%error, "读取 TCP_MAXSEG 失败，出站分段继续使用握手协商的 MSS"),
+    }
+}
+
+/// 这条连接的每个分段都带着的选项有多少字节，只在 macOS 上算：商定了时间戳选项时是 [`xnu::TIMESTAMP_OPTION`]，
+/// 读不出来时也按带着算，分段宁可小 12 字节。别的 BSD 系的 Unix 上照旧是 0。
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn options_len(stream: &TcpStream) -> u32 {
+    #[cfg(target_os = "macos")]
+    match xnu::timestamps(stream) {
+        Ok(false) => 0,
+        Ok(true) => xnu::TIMESTAMP_OPTION,
+        Err(error) => {
+            tracing::debug!(%error, "读取 TCP_CONNECTION_INFO 失败，按带着时间戳选项算");
+            xnu::TIMESTAMP_OPTION
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = stream;
+        0
+    }
+}
+
+/// macOS（XNU）的 TCP。一条连接上的 `t_maxseg`（`TCP_MAXSEG` 读写的就是它）是一个分段里数据的上限：握手时由商定的 MSS
+/// 减去时间戳选项得出。数据加选项的上限另存一份（`t_maxopd`），设 `TCP_MAXSEG` 时它不变，发送时两个上限都要满足。
+#[cfg(target_os = "macos")]
+mod xnu {
+    use std::io;
+    use std::os::fd::AsRawFd;
+
+    use tokio::net::TcpStream;
+
+    /// 时间戳选项在每个分段里占的字节数：10 字节的选项，前面两个 NOP 补齐到 4 字节的倍数。
+    pub(super) const TIMESTAMP_OPTION: u32 = 12;
+
+    /// `netinet/tcp.h` 里的 `TCPCI_OPT_TIMESTAMPS`。libc 还没有收这个常量。
+    const TCPCI_OPT_TIMESTAMPS: u32 = 0x1;
+
+    /// 这条连接的两头是不是商定了用时间戳选项（`TCP_CONNECTION_INFO`）。
+    pub(super) fn timestamps(stream: &TcpStream) -> io::Result<bool> {
+        let mut info = std::mem::MaybeUninit::<libc::tcp_connection_info>::zeroed();
+        let mut len = libc::socklen_t::try_from(size_of::<libc::tcp_connection_info>()).expect("结构体的长度装得进 socklen_t");
+        // SAFETY: `stream` 持有有效的文件描述符；指针指向栈上已清零的 `info`，长度就是它的字节长度，内核最多写这么多，
+        // 调用结束后不再使用这个指针。
+        let result = unsafe {
+            libc::getsockopt(stream.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_CONNECTION_INFO, info.as_mut_ptr().cast(), &raw mut len)
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: 结构体里全是整数，清零的就是合法的值；内核写了其中的前 `len` 个字节。
+        let info = unsafe { info.assume_init() };
+        Ok(info.tcpi_options & TCPCI_OPT_TIMESTAMPS != 0)
     }
 }
 
@@ -225,5 +284,49 @@ mod tests {
         let (dialled, accepted) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
         let (dialled, (accepted, _)) = (dialled.unwrap(), accepted.unwrap());
         assert!(mss_of(&dialled) > 10_000 && mss_of(&accepted) > 10_000);
+    }
+
+    /// 这条连接的两头商定了用时间戳选项没有。
+    #[cfg(target_os = "macos")]
+    fn timestamps_of(stream: &TcpStream) -> bool {
+        xnu::timestamps(stream).expect("应能读取 TCP_CONNECTION_INFO")
+    }
+
+    /// 同上，Linux 上读 `TCP_INFO`。
+    #[cfg(target_os = "linux")]
+    fn timestamps_of(stream: &TcpStream) -> bool {
+        use std::os::fd::AsRawFd;
+
+        /// `linux/tcp.h` 里的 `TCPI_OPT_TIMESTAMPS`。
+        const TCPI_OPT_TIMESTAMPS: u8 = 1;
+        let mut info = std::mem::MaybeUninit::<libc::tcp_info>::zeroed();
+        let mut len = libc::socklen_t::try_from(size_of::<libc::tcp_info>()).expect("结构体的长度装得进 socklen_t");
+        // SAFETY: 测试里读 `TCP_INFO`，指针和长度都指向栈上已清零的 `info`，内核最多写这么多。
+        let result =
+            unsafe { libc::getsockopt(stream.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO, info.as_mut_ptr().cast(), &raw mut len) };
+        assert_eq!(result, 0, "读 TCP_INFO 失败：{}", io::Error::last_os_error());
+        // SAFETY: 结构体里全是整数，清零的就是合法的值；内核写了其中的前 `len` 个字节。
+        unsafe { info.assume_init() }.tcpi_options & TCPI_OPT_TIMESTAMPS != 0
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_full_segment_with_its_options_is_exactly_the_clamped_size() {
+        // 两个系统的 TCP_MAXSEG 在连上之后读出来的都是一个分段里数据的上限，每个分段还带着时间戳选项（12 字节）。
+        // 数据加选项要正好是 DEFAULT，IP 包才是文档里说的 1400 字节（IPv6 1420）。macOS 上直接设成 DEFAULT 时
+        // 整个分段大 12 字节：IPv6 下 1432 字节的包过不了 MTU 1420 的 WireGuard，压 MSS 就白压了。
+        let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (dialled, accepted) = tokio::join!(connect(listener.local_addr().unwrap()), accept(&listener));
+        let (dialled, (accepted, _)) = (dialled.unwrap(), accepted.unwrap());
+        for (side, stream) in [("拨出的", &dialled), ("接进来的", &accepted)] {
+            let timestamps = timestamps_of(stream);
+            // macOS 发布的内核总是提出用时间戳选项，两头都是它时一定商定了。这一句也确认读得出来：读成没有的话，
+            // 下一句看不出设大了 12 字节。
+            if cfg!(target_os = "macos") {
+                assert!(timestamps, "{side}连接没有商定时间戳选项");
+            }
+            let options = if timestamps { 12 } else { 0 };
+            assert_eq!(mss_of(stream) + options, u32::from(DEFAULT), "{side}连接一个满的分段里数据加选项的长度");
+        }
     }
 }
