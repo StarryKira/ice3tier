@@ -37,8 +37,9 @@
 //! 对端已不再读取，此前写入的数据未必全部送达，不能按正常结束处理，该方向也不再离开 TLS。已正常结束的方向不受影响。
 //!
 //! 发了 ABORT 帧的一端不在丢弃时马上关：Windows 收到 RST 时把还没读走的数据扔掉，紧跟在 ABORT 后面的 RST
-//! 会让对端连 ABORT 和原因码一起丢掉。所以它先发 FIN，把对端还在路上的数据收下扔掉，等对端关掉（最多
-//! [`LINGER_AFTER_STOP`]）再关。ABORT 后面的 FIN 不会被当成正常结束：sealed 的方向上正常结束要有 close_notify。
+//! 会让对端连 ABORT 和原因码一起丢掉。所以它先送完 ABORT（发送缓冲满着时它还排在待发的密文里）、发 FIN，把对端还在路上的
+//! 数据收下扔掉，等对端关掉（最多 [`LINGER_AFTER_STOP`]）再关。ABORT 后面的 FIN 不会被当成正常结束：sealed 的方向上
+//! 正常结束要有 close_notify。
 //!
 //! # 写不需要 flush
 //!
@@ -61,7 +62,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Notify, watch};
 
 use crate::frame::{Frame, MAX_DATA_LEN, MAX_HEADER_LEN, Mode, data_header};
-use crate::lane::{Lane, Version};
+use crate::lane::{self, Lane, Version};
 use crate::sealed::{Next, Sealed};
 use crate::socket;
 use crate::status::{Book, Gauge};
@@ -74,7 +75,7 @@ const DROPPED_RECV: StreamCode = StreamCode(0);
 /// 一次从 socket 读多少（sealed 的方向）。
 const READ_CHUNK: usize = 64 * 1024;
 
-/// 本端叫停了对端、自己这一侧已经正常写完，或者本端发了 ABORT 帧时，关闭之前最多再收多久（收到就扔）：
+/// 本端叫停了对端、自己这一侧已经正常写完，或者本端发了 ABORT 帧时，关闭之前最多再等多久（收到就扔；发了 ABORT 时还要送完它）：
 /// 关闭时接收缓冲里还有没读的数据，内核会发 RST 并丢掉还没发出去的数据，刚写完的 REPLY 可能就此丢了；
 /// 对端是 Windows 时，它收到 RST 也会丢掉还没读走的 ABORT。
 const LINGER_AFTER_STOP: Duration = Duration::from_secs(5);
@@ -222,7 +223,8 @@ struct State {
     raw_taken: bool,
     /// 本端或对端异常结束了这条流：关闭时发 RST。
     aborted: bool,
-    /// 本端用 ABORT 帧重置了发送方向，这个帧已经全部交给了内核：关闭之前要等对端读到它（[`close_after_abort`]）。
+    /// 本端用 ABORT 帧重置了发送方向，写的时候没有出错：关闭之前要先把它送完，再等对端读到它（[`close_after_abort`]）。
+    /// 发送缓冲满着时它可能还排在 [`State::out`] 里。
     abort_sent: bool,
     heard_from_peer: bool,
     /// 向 socket 写入时曾发生错误：连接已断开，通常由对端重置引起。Linux 上一次重置仅上报一次错误，若被写操作消费则读操作只会看到 EOF，
@@ -873,7 +875,7 @@ impl SendStream for LaneSend {
     }
 }
 
-fn reset(shared: &Shared, state: &mut State, code: StreamCode) {
+fn reset(shared: &Arc<Shared>, state: &mut State, code: StreamCode) {
     if shared.is_revoked() {
         return;
     }
@@ -885,8 +887,10 @@ fn reset(shared: &Shared, state: &mut State, code: StreamCode) {
             let sealed = state.sealed.as_mut().expect("sealed 的方向一定还有 TLS 状态");
             sealed.seal_frame(&Frame::Abort(code.0));
             sealed.take_output(&mut state.out);
-            // 尽力而为：ABORT 进得了内核就送得到，进不去对端也会看到 RST。
-            state.abort_sent = matches!(state.drain_now(&shared.socket), Ok(true));
+            // 发送缓冲满着时（重置往往发生在传输中途）ABORT 当场交不完：由后台送，两个方向都丢弃之后由 [`close_after_abort`] 接着送。
+            // 写出错时连接已经断了，对端只能看到 RST。
+            push(shared, state);
+            state.abort_sent = state.write_failed.is_none();
             false
         }
         SendState::Raw => true,
@@ -1023,7 +1027,7 @@ fn release(shared: &Arc<Shared>, state: &mut State) {
     match (&state.recv, send_clean, state.aborted) {
         (RecvState::Eof, true, false) => socket::graceful_close(&shared.socket),
         (RecvState::Stopped, true, false) => linger_then_close(shared),
-        _ if state.abort_sent => close_after_abort(shared),
+        _ if state.abort_sent => close_after_abort(shared, std::mem::take(&mut state.out)),
         // 异常结束。发送方向可能正常结束过，macOS 上那时已经改回了正常关闭（`socket::finish_write`）：重新设成关闭时发 RST。
         _ => socket::rst_on_close(&shared.socket),
     }
@@ -1039,18 +1043,27 @@ fn linger_then_close(shared: &Arc<Shared>) {
     }));
 }
 
-/// 本端发了 ABORT 帧、两个方向都丢弃了：发 FIN，把对端还在路上的数据收下扔掉，等对端关掉（最多 [`LINGER_AFTER_STOP`]）再关。
-/// socket 还设着"关闭时发 RST"，那时对端看到的是重置。见模块文档的异常结束一节。
+/// 本端发了 ABORT 帧、两个方向都丢弃了：送完还排着的密文（发送缓冲满着时 ABORT 也在里面），发 FIN，把对端还在路上的数据
+/// 收下扔掉，等对端关掉（最多 [`LINGER_AFTER_STOP`]）再关。socket 还设着"关闭时发 RST"，那时对端看到的是重置。
+/// 见模块文档的异常结束一节。
 ///
 /// 对端读到 ABORT 之后会关掉它那一头；两头都发了 ABORT 时，各自的 FIN 让对方的等待马上结束。
-fn close_after_abort(shared: &Arc<Shared>) {
+///
+/// 送和收同时进行：两头同时重置、发送缓冲都满着时，都先等着送完的话谁也不读。
+fn close_after_abort(shared: &Arc<Shared>, mut unsent: BytesMut) {
     let socket = Arc::clone(&shared.socket);
     let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
-    if let Err(error) = socket::shutdown_write(&socket) {
-        tracing::debug!(%error, "发送 ABORT 后关闭写半部（FIN）失败，对端读取 ABORT 后将等待关闭时的 RST");
-    }
     drop(runtime.spawn(async move {
-        let _ = tokio::time::timeout(LINGER_AFTER_STOP, discard(&socket)).await;
+        let deliver = async {
+            if let Err(error) = lane::write_all(&socket, &mut unsent).await {
+                tracing::debug!(%error, "发送 ABORT 失败，关闭 lane 时发送 RST");
+                return;
+            }
+            if let Err(error) = socket::shutdown_write(&socket) {
+                tracing::debug!(%error, "发送 ABORT 后关闭写半部（FIN）失败，对端读取 ABORT 后将等待关闭时的 RST");
+            }
+        };
+        let _ = tokio::time::timeout(LINGER_AFTER_STOP, async { tokio::join!(deliver, discard(&socket)) }).await;
     }));
 }
 
