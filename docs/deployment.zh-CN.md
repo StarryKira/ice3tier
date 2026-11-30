@@ -343,6 +343,7 @@ sh install.sh --from . --token <注册令牌>
 | 节点一直不在线                                         | 看它的日志：Linux 上 `sudo journalctl -u i3t -n 50`，macOS 上 `/var/log/i3t.log`                    |
 | 两个节点都在线，互相却不通                             | 它们之间没有直连的路，也没有两边都连得上的中继，见 [第 4 步](#第-4-步配置中继)。`sudo i3t status` 里有到每个节点的路由 |
 | 开着 firewalld，别的节点连不到这台机器                 | `sudo firewall-cmd --permanent --zone=trusted --add-interface=i3t0 && sudo firewall-cmd --reload`   |
+| `sudo i3t status` 里写着"未找到 iptables"或"未找到 nft" | 多半是节点跑在精简的容器镜像里。装上 `iptables` 包（容器的话装进镜像）后重启节点；或者在宿主上 `sudo ufw allow in on i3t0` |
 | 名字解析不了                                           | `sudo i3t hosts --apply`，或者直接用虚拟 IP                                                         |
 | 安装时没有看到管理令牌                                 | `sudo journalctl -u i3t-controller --no-pager`；用 Docker 装的是 `docker compose logs controller`   |
 | 安装脚本要求给 `--database-url`                        | controller 要一个 PostgreSQL 数据库，见 [第 1 步](#第-1-步安装-controller)                          |
