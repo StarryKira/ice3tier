@@ -91,7 +91,8 @@ function PeerView({ data }: NodeProps<PeerFlowNode>) {
       style={PEER}
       className={cn(
         // 不能选、不能拖的节点 React Flow 写了 pointer-events: none，链接自己要接住点击。
-        'pointer-events-auto flex flex-col justify-center rounded-lg border border-border-strong bg-card px-3 transition-[border-color] hover:border-foreground/40',
+        // nodrag nopan：在框上按下不拖画布，不然手稍一动，画布就把这次点击吞了。
+        'nodrag nopan pointer-events-auto flex flex-col justify-center rounded-lg border border-border-strong bg-card px-3 transition-[border-color] hover:border-foreground/40',
         !online && 'border-dashed bg-transparent',
       )}
     >

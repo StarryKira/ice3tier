@@ -129,6 +129,25 @@ test('路由矩阵：每个方向一格，点一格选中这一对', async () =>
   await expect(page.getByTestId('path-reverse')).toContainText(t.path.forward('hk', 'laptop'))
 })
 
+test('节点详情的星状图：在对端上按下、手稍一动再松开，也去它的星状图', async () => {
+  await page.goto(`${controller.baseUrl}/n/1/nodes/${nodes.laptop.id}?tab=routes&view=star`)
+  const peer = page
+    .getByTestId('routes-star')
+    .getByRole('link', { name: new RegExp(`^${literal(t.nodes.detail.routesStarPeer('nas', ''))}`) })
+  await expect(peer).toBeVisible()
+  // click() 按下到松开鼠标不动；人手总会动一点。挪过 1 像素，画布就当成拖动，把点击吞了。
+  // 只挪 2 像素：挪到 3 像素，浏览器就开始拖这个链接本身，那样本来就不算点击。
+  const box = await peer.boundingBox()
+  if (box === null) throw new Error('星状图上没有 nas')
+  const x = box.x + box.width / 2
+  const y = box.y + box.height / 2
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + 2, y + 1, { steps: 2 })
+  await page.mouse.up()
+  await expect(page).toHaveURL(new RegExp(`/n/1/nodes/${nodes.nas.id}\\?tab=routes&view=star$`))
+})
+
 test('节点详情的路由表连到拓扑和路径诊断', async () => {
   await page.goto(`${controller.baseUrl}/n/1/nodes/${nodes.laptop.id}?tab=routes`)
   const row = page.getByRole('row', { name: /nas/ })
