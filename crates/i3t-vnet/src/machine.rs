@@ -84,6 +84,16 @@ pub trait Machine {
     ///
     /// 程序不存在、启动失败或以非零退出码结束时返回错误。
     fn run(&mut self, program: Program, args: &[String], input: Option<&str>) -> Result<String, CommandError>;
+
+    /// 本网络命名空间里旧 xtables 后端（iptables-legacy）已经建好的表名，读自 Linux 的 `/proc/net/ip_tables_names`。
+    ///
+    /// 这个文件反映的是读它的进程所在的网络命名空间，也就是节点所在的那个；容器用 `--network host` 时就是宿主机的，
+    /// 宿主机的 iptables-legacy 建的表也在里面，正是要看的。只读文件：不像 `iptables-legacy -t <表> -S` 那样让内核加载模块、
+    /// 在本命名空间里建表，也不等 xtables 的锁。ip_tables 模块没有加载时没有这个文件，即一张表都没有（空列表）。
+    /// 文件只有 root 能读（以 `CAP_NET_ADMIN` 运行的服务账号也读不了），读不了时为 `None`：不知道。默认实现不读，一律为 `None`。
+    fn legacy_tables(&mut self) -> Option<Vec<String>> {
+        None
+    }
 }
 
 /// 真实系统命令执行器：在 `PATH` 及常见系统目录下查找并执行外部程序。
@@ -126,7 +136,22 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
+/// 旧 xtables 后端的表名所在的文件，见 [`Machine::legacy_tables`]。
+const LEGACY_TABLES: &str = "/proc/net/ip_tables_names";
+
 impl Machine for Shell {
+    fn legacy_tables(&mut self) -> Option<Vec<String>> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        match std::fs::read_to_string(LEGACY_TABLES) {
+            Ok(names) => Some(names.lines().map(str::to_owned).collect()),
+            // 没有这个文件：ip_tables 模块没有加载。连 /proc/net 都没有时（没挂 /proc）不能这么说。
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && Path::new("/proc/net").is_dir() => Some(Vec::new()),
+            Err(_) => None,
+        }
+    }
+
     fn run(&mut self, program: Program, args: &[String], input: Option<&str>) -> Result<String, CommandError> {
         let path = Self::locate(program).ok_or(CommandError::Missing(program))?;
         let io = |error: std::io::Error| CommandError::Io { program, detail: error.to_string() };

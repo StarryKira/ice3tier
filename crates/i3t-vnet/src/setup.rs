@@ -301,6 +301,9 @@ pub(crate) mod fake {
         pub(crate) nft_rejects: Option<&'static str>,
         /// 别的程序拿着 xtables 的锁：接下来这么多条改 iptables 规则的命令等锁超时。
         pub(crate) lock_busy_for: usize,
+        /// 读不了 `/proc/net/ip_tables_names`（不是 root）。读得了时，这台假机器的 iptables 按旧 xtables 后端算：
+        /// INPUT 链里有规则就有 `filter` 表，`raw` 表的链里有规则就有 `raw` 表。
+        pub(crate) legacy_unreadable: bool,
         pub(crate) no_resolver: bool,
         pub(crate) log: Vec<String>,
     }
@@ -354,6 +357,12 @@ pub(crate) mod fake {
     }
 
     impl Machine for Fake {
+        fn legacy_tables(&mut self) -> Option<Vec<String>> {
+            let tables = [("filter", &self.input), ("raw", &self.raw)];
+            let names = tables.into_iter().filter(|(_, chain)| !chain.is_empty()).map(|(name, _)| name.to_owned());
+            (!self.legacy_unreadable).then(|| names.collect())
+        }
+
         fn run(&mut self, program: Program, args: &[String], input: Option<&str>) -> Result<String, CommandError> {
             let line = args.join(" ");
             self.log.push(format!("{program} {line}"));
@@ -659,6 +668,19 @@ mod tests {
         let mut fake = Fake { unprivileged: true, ..Fake::default() };
         assert_eq!(failed_in(install_firewall(&mut fake, Platform::Linux, &plan("i3t0")).guard), "nft");
         assert!(fake.log.iter().any(|line| line.contains(" -t raw -I ")), "没有权限时 iptables 也试过：{:?}", fake.log);
+    }
+
+    #[test]
+    fn with_nft_and_no_raw_table_in_either_backend_the_raw_table_is_never_touched() {
+        let mut fake = Fake::default();
+        install_firewall(&mut fake, Platform::Linux, &plan("i3t0"));
+        remove_firewall(&mut fake, Platform::Linux, "i3t0").unwrap();
+        assert_eq!(remove_leftovers(&mut fake, Platform::Linux, &[]).unwrap(), 0);
+        assert!(!fake.log.iter().any(|line| line.contains(" -t raw ")), "{:?}", fake.log);
+        // 读不了 /proc/net/ip_tables_names（不是 root）：不知道有没有，照样列。
+        let mut fake = Fake { legacy_unreadable: true, ..Fake::default() };
+        install_firewall(&mut fake, Platform::Linux, &plan("i3t0"));
+        assert!(fake.log.iter().any(|line| line.contains(" -t raw -S ")), "{:?}", fake.log);
     }
 
     #[test]

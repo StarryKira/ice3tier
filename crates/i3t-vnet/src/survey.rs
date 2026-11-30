@@ -19,6 +19,7 @@ pub struct Survey {
     /// 自有入站放行规则列表，按链中顺序排列。
     pub accept: Result<Vec<AcceptRule>, CommandError>,
     /// 自有 `raw` 表 `PREROUTING` 链防伪造规则列表（Linux 没有 `nft` 或它装不上表时安装），按链中顺序排列。
+    /// 确知两种后端都没有 `raw` 表时不去列、直接为空，见 [`Survey::take`]。
     pub guard_rules: Result<Vec<GuardRule>, CommandError>,
 }
 
@@ -48,13 +49,28 @@ pub struct GuardRule {
 
 impl Survey {
     /// 在目标平台 `platform` 上执行一次完整探测。`device` 用于 Windows 构造规则名（Linux 按自有注释全局扫描）。
+    ///
+    /// Linux 上确知内核里没有 iptables 的 `raw` 表时不去列 `raw` 表：iptables-legacy 列一张不存在的表会让内核加载
+    /// `iptable_raw`、在本命名空间里建出这张表，还要等 xtables 的锁（别的程序拿着时最多 5 秒，超时就是读取失败）。
+    /// 没有这张表，自然也没有自己的规则。
     pub fn take(machine: &mut impl Machine, platform: Platform, device: &str) -> Self {
         match platform {
             Platform::Linux => {
-                let tables = machine.run(Program::Nft, &linux::list_tables(), None).and_then(|json| parse_tables(&json));
+                let listed = machine.run(Program::Nft, &linux::list_tables(), None);
+                let tables = listed.clone().and_then(|json| parse_tables(&json));
+                let legacy = machine.legacy_tables();
+                // 确知两种后端都没有名为 `name` 的 iptables 表：iptables-legacy 的表看 `/proc/net/ip_tables_names`，
+                // iptables-nft 的表是 nftables 里 `ip` 族的同名表。哪一边读不了都不算确知。
+                let absent = |name: &str| {
+                    legacy.as_ref().is_some_and(|names| !names.iter().any(|legacy| legacy == name))
+                        && listed.as_ref().is_ok_and(|json| has_table(json, name) == Ok(false))
+                };
                 let accept = machine.run(Program::Iptables, &linux::list_input(), None).map(|text| parse_input(&text));
-                let guard_rules =
-                    machine.run(Program::Iptables, &linux::list_raw_prerouting(), None).map(|text| parse_raw_prerouting(&text));
+                let guard_rules = if absent("raw") {
+                    Ok(Vec::new())
+                } else {
+                    machine.run(Program::Iptables, &linux::list_raw_prerouting(), None).map(|text| parse_raw_prerouting(&text))
+                };
                 Self { tables, accept, guard_rules }
             }
             Platform::Windows => {
@@ -315,6 +331,56 @@ mod tests {
         let mut windows = Answers(vec![(Program::PowerShell, Ok("WARNING: something\r\n".into()))]);
         assert!(Survey::take(&mut windows, Platform::Windows, "i3t0").accept.is_err(), "看不懂的输出不当作没有");
         assert!(Survey::take(&mut Answers::default(), Platform::MacOs, "utun7").is_clean(), "macOS 上什么都不加，也什么都不读");
+    }
+
+    /// 读得到 `/proc/net/ip_tables_names` 的机器：`legacy` 是里面写的表名。
+    struct WithLegacy(Answers, Vec<&'static str>);
+
+    impl Machine for WithLegacy {
+        fn run(&mut self, program: Program, args: &[String], input: Option<&str>) -> Result<String, CommandError> {
+            self.0.run(program, args, input)
+        }
+
+        fn legacy_tables(&mut self) -> Option<Vec<String>> {
+            Some(self.1.iter().map(|name| (*name).to_owned()).collect())
+        }
+    }
+
+    #[test]
+    fn the_raw_table_is_not_listed_when_neither_backend_has_one() {
+        let iptables = Program::Iptables;
+        let raw_rule = "-P PREROUTING ACCEPT\n-A PREROUTING -s 10.66.0.0/16 ! -i i3t0 -m comment --comment ice3tier -j DROP\n";
+        let nft_raw = r#"{"nftables": [{"table": {"family": "ip", "name": "raw"}}]}"#;
+        let input = || Ok::<_, CommandError>("-P INPUT ACCEPT\n".to_owned());
+        // 两边都确知没有：不列（列了 iptables-legacy 就会建出这张表），也算干净。
+        let nft_filter = r#"{"nftables": [{"table": {"family": "ip", "name": "filter"}}]}"#;
+        let mut machine = WithLegacy(Answers(vec![(Program::Nft, Ok(nft_filter.into())), (iptables, input())]), vec!["filter"]);
+        let survey = Survey::take(&mut machine, Platform::Linux, "i3t0");
+        assert_eq!(survey.guard_rules, Ok(Vec::new()));
+        assert!(survey.is_clean());
+        // 只要有一边有这张表、或者有一边读不了，就照样列。
+        let answers =
+            |nft: Result<String, CommandError>| Answers(vec![(Program::Nft, nft), (iptables, input()), (iptables, Ok(raw_rule.into()))]);
+        let machines = [
+            WithLegacy(answers(Ok(TABLES.into())), vec!["filter", "raw"]),
+            WithLegacy(answers(Ok(nft_raw.into())), vec![]),
+            WithLegacy(answers(Err(CommandError::Missing(Program::Nft))), vec![]),
+            WithLegacy(
+                answers(Err(CommandError::Failed { program: Program::Nft, status: Some(1), detail: "Operation not permitted".into() })),
+                vec![],
+            ),
+        ];
+        for mut machine in machines {
+            let survey = Survey::take(&mut machine, Platform::Linux, "i3t0");
+            assert_eq!(survey.guard_rules.map(|rules| rules.len()), Ok(1));
+            assert!(machine.0.0.is_empty(), "raw 表列过了");
+        }
+        let mut unreadable = answers(Ok(TABLES.into()));
+        assert_eq!(
+            Survey::take(&mut unreadable, Platform::Linux, "i3t0").guard_rules.map(|rules| rules.len()),
+            Ok(1),
+            "读不了 /proc 时照样列"
+        );
     }
 
     #[test]
