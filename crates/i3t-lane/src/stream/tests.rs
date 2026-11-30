@@ -440,6 +440,45 @@ async fn a_flush_or_shutdown_stuck_on_a_full_socket_ends_once_the_peer_stops_or_
     }
 }
 
+/// 两个升级了的节点之间一条 sealed 的流，接受方的接收缓冲调小、发起方的发送缓冲设成 `send_buffer`：接受方不读时发起方很快就写不动。
+/// 返回（发起方的，接受方的）。
+async fn cramped_stream(send_buffer: usize) -> ((LaneSend, LaneRecv), (LaneSend, LaneRecv)) {
+    use socket2::SockRef;
+
+    // 接收缓冲要在接受连接之前设，窗口从握手起就是小的。
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    SockRef::from(&listener).set_recv_buffer_size(4096).unwrap();
+    let (dialled, accepted) = ends_on(listener, NEW, NEW).await;
+    SockRef::from(&*dialled.socket).set_send_buffer_size(send_buffer).unwrap();
+    stream_on(dialled, accepted, Payload::Sealed).await
+}
+
+/// 对端不读，持续写入 `send`，直到一次写入等了一段时间还没写进去、并且此刻还有密文排着交不给内核：返回时待发的密文不空。
+/// 不像 [`fill_until_stuck`] 那样要求一直写不动：Linux 之外的系统会自己调大接收缓冲，窗口慢慢打开，这里只要此刻写不动。
+async fn fill_until_queued(send: &mut LaneSend) {
+    let chunk = vec![7; 16 * 1024];
+    loop {
+        if let Ok(written) = tokio::time::timeout(Duration::from_millis(100), send.write_all(&chunk)).await {
+            written.expect("写满之前写入不应失败");
+        } else if !send.shared.lock().out.is_empty() {
+            return;
+        }
+    }
+}
+
+/// 发送缓冲满着时重置、随后丢弃两个方向（流层出错时就是这样）：ABORT 当场交不给内核，还排在待发的密文里。
+/// 它也要送到：对端读完之前的数据之后，读到的是带原因码的重置，而不是不带原因码的连接错误。
+#[tokio::test]
+async fn an_abort_queued_behind_a_full_send_buffer_still_reaches_the_peer() {
+    let ((mut send, recv), (_far_send, mut far_recv)) = cramped_stream(4096).await;
+    fill_until_queued(&mut send).await;
+    send.reset(StreamCode(7));
+    assert!(!send.shared.lock().out.is_empty(), "前提：ABORT 还排在待发的密文里");
+    drop((send, recv));
+    let error = read_to_end(&mut far_recv).await.expect_err("被重置的流不能按正常结束处理");
+    assert_eq!(StreamAborted::of(&error), Some(StreamAborted::Reset(StreamCode(7))), "{error}");
+}
+
 /// 出口：只数见过几个请求，然后拒绝。
 struct Watching(Arc<AtomicUsize>);
 
