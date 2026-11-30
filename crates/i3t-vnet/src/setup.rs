@@ -4,7 +4,8 @@
 //!
 //! - 规则独立安装：单条规则失败（如内核不支持或权限不足）不影响另一条规则及虚拟网卡本身，并在状态中明确记录原因（[`RuleState::Failed`]）。
 //! - 零额外依赖：Linux 防伪造规则优先使用 `nft`（nftables 表），没有 `nft` 或它装不上这张表时自动回退至 `iptables` `raw` 表，仅当二者均不可用时失败；
-//!   入站放行规则在内核里没有 iptables 的 `INPUT` 链时标记为无需安装（[`RuleState::NotNeeded`]），不视为失败，见 [`Survey::accept_not_needed`]。
+//!   入站放行规则在确知内核里没有 iptables 的 `INPUT` 链时标记为无需安装（[`RuleState::NotNeeded`]），不视为失败；
+//!   没有 `iptables` 程序却查不清时照实报缺这个程序，见 [`Survey::accept_not_needed`]。
 //! - 幂等无重复：Linux nftables 表通过单次事务整表替换；`INPUT` 链放行规则始终唯一且位于第 1 条，`raw` 表防伪造规则始终为第 1、2 条，
 //!   若存在残留、网段变化、顺序偏移或旧版单条规则则全部清除后重建；成功安装 nftables 表后会自动清理此前遗留的 `raw` 表规则。
 //!   Windows 规则在同一脚本内按名称先删后建。
@@ -716,12 +717,33 @@ mod tests {
     }
 
     #[test]
-    fn with_neither_program_the_guard_fails_for_want_of_nft_and_the_accept_rule_is_not_needed() {
+    fn without_iptables_the_accept_rule_is_not_needed_only_when_neither_backend_has_a_filter_table() {
+        let missing_iptables = RuleState::Failed { cause: VnetCause::ProgramMissing { program: "iptables".into() } };
+        // 宿主机的 ufw 经 iptables-legacy 填的 INPUT 链（节点在没有 iptables 的容器里、用宿主机的网络）。
+        let mut fake = Fake { missing: vec![Program::Iptables], input: vec!["-j ufw-before-input".into()], ..Fake::default() };
+        assert_eq!(
+            install_firewall(&mut fake, Platform::Linux, &plan("i3t0")),
+            Firewall { accept: missing_iptables.clone(), guard: RuleState::On }
+        );
+        // 同上，宿主机用的是 iptables-nft：nftables 里有 `ip filter` 表。
+        let mut fake = Fake { missing: vec![Program::Iptables], tables: ["filter".to_owned()].into(), ..Fake::default() };
+        assert_eq!(install_firewall(&mut fake, Platform::Linux, &plan("i3t0")).accept, missing_iptables);
+        // 读不了 /proc/net/ip_tables_names：不知道旧后端有没有。
+        let mut fake = Fake { missing: vec![Program::Iptables], legacy_unreadable: true, ..Fake::default() };
+        assert_eq!(install_firewall(&mut fake, Platform::Linux, &plan("i3t0")).accept, missing_iptables);
+        // 精简的容器里两个程序都没有：看不了 nftables。
+        let mut fake =
+            Fake { missing: vec![Program::Nft, Program::Iptables], input: vec!["-j ufw-before-input".into()], ..Fake::default() };
+        assert_eq!(install_firewall(&mut fake, Platform::Linux, &plan("i3t0")).accept, missing_iptables);
+    }
+
+    #[test]
+    fn with_neither_program_the_guard_fails_for_want_of_nft_and_the_accept_rule_for_want_of_iptables() {
         let mut fake = Fake { missing: vec![Program::Nft, Program::Iptables], ..Fake::default() };
         assert_eq!(
             install_firewall(&mut fake, Platform::Linux, &plan("i3t0")),
             Firewall {
-                accept: RuleState::NotNeeded,
+                accept: RuleState::Failed { cause: VnetCause::ProgramMissing { program: "iptables".into() } },
                 guard: RuleState::Failed { cause: VnetCause::ProgramMissing { program: "nft".into() } }
             }
         );

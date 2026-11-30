@@ -31,6 +31,9 @@
   虚拟 IP 上的服务由这台机器自己管（进得来），端口转发自己不收从别的网卡来的连接。lan_iptables：同 lan，a 找不到 nft，
   防冒充是 raw 表里的两条 iptables 规则（读回来的写法和程序认的一样，停下之后拆干净）。lan_old_nft：同 lan_iptables，
   a 的 nft 在，却装不上防冒充的表（像 nftables 0.9.0 那样不认 `priority raw`）：照样改用 raw 表里的两条。
+- accept_rule：a 找不到 iptables（像精简的容器）。内核里确实没有 iptables 的 filter 表时放行规则不需要；用的宿主机网络里
+  ufw 那样的规则经 iptables-nft 或 iptables-legacy 填了 INPUT 链时，别的节点进不来，状态照实说放行添加失败（未找到 iptables）；
+  连 nft 也没有、看不了时也这么说。
 - legacy_raw：a 的 iptables 是旧的 xtables 后端，nft 在：装上、读状态、拆掉都不去列 raw 表，内核里不会因此多出一张 raw 表。
 - hostile：b 不能访问 a，它在自己的机器上用原始套接字经虚拟网卡往 a 发拼不齐的 IP 分片（还有切开的 TCP、凑得齐但后一片带着
   内核会先扔掉的坏选项的）和伪造的 ICMP"需要分片"
@@ -947,6 +950,48 @@ def lan_old_nft(lab: Lab, work: Path, t: Checks) -> None:
     lan(lab, work, t, nft=False, old_nft=True)
 
 
+# 像 ufw 的默认拒绝：只放行回环、回包和节点自己的 UDP 端口。
+UFW_LIKE = (["-P", "INPUT", "DROP"], ["-A", "INPUT", "-i", "lo", "-j", "ACCEPT"],
+            ["-A", "INPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
+            ["-A", "INPUT", "-p", "udp", "--dport", "20330", "-j", "ACCEPT"])
+
+
+def accept_rule(lab: Lab, work: Path, t: Checks) -> None:
+    """a 找不到 iptables：放行规则只在内核里确实没有 iptables 的 filter 表时才不需要，否则照实说缺 iptables。"""
+    a, b = pair(lab, work)
+    start_whoami(a.host, 8080)
+    missing = "accept: Failed { cause: ProgramMissing { program: \"iptables\" } }"
+
+    def case(what: str, accept: str, *, reachable: bool, nft: bool = True) -> None:
+        with covered(work, "iptables"), contextlib.nullcontext() if nft else nft_hidden(work):
+            start_pair(a, b)
+            if installed(t, a, b):
+                log = a.read_log()
+                t.check(f"{what}：节点的状态是 {accept}", accept in log, tail(log))
+                status = i3t(a, "network", "status").stdout
+                wanted = "无需安装" if accept == "accept: NotNeeded" else "未找到 iptables"
+                t.check(f"  ……i3t network status 的放行那一行说“{wanted}”", re.search(rf"放行的规则\s+{wanted}", status) is not None, status)
+                seen = b.host.run("curl", "-sS", "--max-time", "5", f"http://{a.virtual_ip}:8080/", check=False)
+                t.check(f"  ……别的节点经虚拟网卡{'进得来' if reachable else '进不来（INPUT 的默认拒绝挡住了）'}",
+                        (seen.stdout == b.virtual_ip) == reachable, f"{seen.stdout!r} {seen.stderr.strip()}")
+            a.stop()
+            b.stop()
+
+    case("没有 iptables，内核里也没有 filter 表", "accept: NotNeeded", reachable=True)
+    # 节点在没有 iptables 的容器里、用宿主机的网络，宿主机的 ufw 经 iptables-nft 填了 INPUT 链。
+    for rule in UFW_LIKE:
+        a.host.run("iptables", *rule)
+    case("宿主机经 iptables-nft 填了 INPUT 链", missing, reachable=False)
+    a.host.run("nft", "delete", "table", "ip", "filter")
+    # 同上，宿主机用的是 iptables-legacy：nft 看不到，/proc/net/ip_tables_names 里有 filter。
+    for rule in UFW_LIKE:
+        a.host.run("iptables-legacy", *rule)
+    case("宿主机经 iptables-legacy 填了 INPUT 链", missing, reachable=False)
+    case("精简的容器里两个程序都没有、看不了", missing, reachable=False, nft=False)
+    if t.failures:
+        print(tail(a.read_log(), 30))
+
+
 def legacy_raw(lab: Lab, work: Path, t: Checks) -> None:
     """a 的 iptables 是旧的 xtables 后端，nft 在：装上、读状态、拆掉、清理都不去列 raw 表，内核里不会因此多出一张 raw 表。"""
     a, b = pair(lab, work)
@@ -1199,7 +1244,7 @@ SCENARIOS = {
     "basics": basics, "rules": rules, "relay": relay, "tcp_relay": tcp_relay, "tcp_relay_flood": tcp_relay_flood, "nat": nat, "bundling": bundling, "firewall": firewall, "privilege": privilege,
     "overlap": overlap, "appears": appears, "leftover": leftover, "restart": restart, "mtu": mtu, "forward": forward,
     "offload": offload,
-    "lan": lan, "lan_iptables": lan_iptables, "lan_old_nft": lan_old_nft, "legacy_raw": legacy_raw,
+    "lan": lan, "lan_iptables": lan_iptables, "lan_old_nft": lan_old_nft, "accept_rule": accept_rule, "legacy_raw": legacy_raw,
     "hostile": hostile, "managed": managed, "legacy": legacy,
 }
 
