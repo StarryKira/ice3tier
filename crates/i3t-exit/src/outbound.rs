@@ -24,11 +24,18 @@ use crate::{policy, upstream};
 /// 连一个地址最多等多久。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 连本机自己的地址最多等多久。本机不会丢包，等不到就是没有。
+/// 连本机自己的服务最多等多久，本机的几个地址加起来。本机不会丢包，等不到就是没有。
 ///
 /// 要比 Windows 报出"被拒绝"的时间长：那里连一个没有人监听的端口，收到 RST 之后还会重发 SYN，两秒左右才报错。
 /// 时限比这短的话，关着的端口在 Windows 上报成超时（客户端看到"主机不可达"），而不是"连接被拒绝"。
 const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// 连本机自己的服务时，一个地址这么久还没有结果，就同时开始连下一个。
+///
+/// 本机的服务一般不到一毫秒就连上，Linux 和 macOS 上被拒绝也是当场知道（那时马上连下一个），所以通常只连了一个地址，
+/// 服务那边不会多出连上又马上断掉的连接。Windows 上每个关着的地址都要两秒左右才报"被拒绝"：一个等完再连下一个，
+/// 地址一多，客户端还没等到应答就先超时了。
+const LOCAL_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
 /// 解析一个域名最多等多久。
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -375,10 +382,11 @@ impl<S: System> Outbound<S> {
     /// 本节点自己的服务：只用本机的非回环地址去连。
     ///
     /// 因此仅监听在 127.0.0.1 的服务无法被直接访问，不会因安装本程序而暴露给组网；如需暴露此类服务，须显式配置端口转发。
-    /// 本机有几个地址就挨个试：服务可能只监听在其中一个上。
+    /// 本机有几个地址就都试：服务可能只监听在其中一个上。按顺序错开着连（[`LOCAL_ATTEMPT_DELAY`]），先连上的那个用；
+    /// 几个地址加起来最多等 [`LOCAL_CONNECT_TIMEOUT`]。
     pub(crate) async fn node_port(&self, port: u16) -> Result<TcpStream, Reply> {
         let targets = self.node_targets(port, ForwardProtocol::Tcp)?;
-        self.connect_first(targets, LOCAL_CONNECT_TIMEOUT, Via::Direct).await
+        self.connect_staggered(targets, LOCAL_CONNECT_TIMEOUT, LOCAL_ATTEMPT_DELAY).await
     }
 
     /// 本机的非回环地址加上 `port`，IPv4 在前：只监听 0.0.0.0 的服务最常见。
@@ -516,11 +524,47 @@ impl<S: System> Outbound<S> {
                     tune(&stream);
                     return Ok(stream);
                 }
-                Err(reply) => {
-                    if failure.as_ref().is_none_or(|kept| rank(reply.status) > rank(kept.status)) {
-                        failure = Some(reply);
-                    }
+                Err(reply) => keep_most_telling(&mut failure, reply),
+            }
+        }
+        Err(failure.unwrap_or_else(|| Reply::new(Status::Unreachable, "没有可连接的目标地址")))
+    }
+
+    /// 直连 `targets`，同时在连的可以有几个：前一个 `delay` 之内没有结果，或者已经失败了，就开始连下一个。
+    /// 返回先连上的那条，别的还在连的放弃，没开始的不再连。
+    ///
+    /// 几个地址加起来最多等 `limit`，到时还没开始的就不连了。都连不上时返回最说明问题的那个失败，同 [`connect_first`](Self::connect_first)：
+    /// 有一个地址报了"被拒绝"，就不报超时。
+    async fn connect_staggered(&self, targets: Vec<SocketAddr>, limit: Duration, delay: Duration) -> Result<TcpStream, Reply> {
+        let deadline = time::Instant::now() + limit;
+        let mut waiting = targets.into_iter();
+        let mut attempts = tokio::task::JoinSet::new();
+        let mut failure: Option<Reply> = None;
+        loop {
+            match waiting.next() {
+                Some(target) => {
+                    let outbound = self.clone();
+                    attempts.spawn(async move { outbound.connect_one(target, Via::Direct).await });
                 }
+                None if attempts.is_empty() => break,
+                None => {}
+            }
+            let more = waiting.len() > 0;
+            tokio::select! {
+                biased;
+                Some(done) = attempts.join_next() => match done {
+                    Ok(Ok(stream)) => {
+                        tune(&stream);
+                        return Ok(stream);
+                    }
+                    Ok(Err(reply)) => keep_most_telling(&mut failure, reply),
+                    Err(error) => keep_most_telling(&mut failure, Reply::new(Status::InternalError, format!("连接任务异常结束：{error}"))),
+                },
+                () = time::sleep_until(deadline) => {
+                    keep_most_telling(&mut failure, Reply::new(Status::TimedOut, format!("连接超时（超过 {limit:?}）")));
+                    break;
+                }
+                () = time::sleep(delay), if more => {}
             }
         }
         Err(failure.unwrap_or_else(|| Reply::new(Status::Unreachable, "没有可连接的目标地址")))
@@ -727,6 +771,13 @@ fn connect_status(error: &io::Error) -> Status {
     }
 }
 
+/// 又一个地址没连上：比 `failure` 里留着的更说明问题（[`rank`]）就换成它。
+fn keep_most_telling(failure: &mut Option<Reply>, reply: Reply) {
+    if failure.as_ref().is_none_or(|kept| rank(reply.status) > rank(kept.status)) {
+        *failure = Some(reply);
+    }
+}
+
 /// 全部候选地址均连接失败时的错误优先级：越具体的错误优先级越高。“连接被拒绝”表明主机可达但端口未监听，比“不可达”更具诊断价值。
 const fn rank(status: Status) -> u8 {
     match status {
@@ -863,6 +914,146 @@ mod tests {
         let (_netmap, receiver) = watch::channel(Arc::new(crate::grant::tests::netmap()));
         let reply = Outbound::new(receiver, SlowRefusal).node_port(22).await.unwrap_err();
         assert_eq!(reply.status, Status::ConnectionRefused, "{reply:?}");
+    }
+
+    /// 本机的一个地址连过去是什么样子。
+    #[derive(Clone, Copy)]
+    enum Answer {
+        /// 当场连上。
+        Accept,
+        /// 当场报"被拒绝"（Linux 和 macOS 上关着的端口）。
+        Refuse,
+        /// 过这么久报"被拒绝"（Windows 上关着的端口要两秒左右）。
+        RefuseAfter(Duration),
+        /// 一直没有回音（SYN 被丢掉了）。
+        Silent,
+    }
+
+    /// 回环之外有几个地址的系统，每个地址的端口各按给定的 [`Answer`] 回应。记下按什么顺序、在什么时候连了哪些地址。
+    struct Addresses {
+        answers: Vec<(IpNet, Answer)>,
+        /// 连上的连接接到这里：回环上用阻塞的 socket 建连当场完成，不用等 IO，暂停的时钟不会因此往前走。
+        service: std::net::TcpListener,
+        dialed: Mutex<Vec<(IpAddr, time::Instant)>>,
+    }
+
+    impl Addresses {
+        fn new(answers: &[(&str, Answer)]) -> Self {
+            Self {
+                answers: answers.iter().map(|&(net, answer)| (net.parse().unwrap(), answer)).collect(),
+                service: std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+                dialed: Mutex::default(),
+            }
+        }
+    }
+
+    impl System for Addresses {
+        fn interfaces(&self) -> io::Result<Vec<IpNet>> {
+            let others = self.answers.iter().map(|&(net, _)| net);
+            Ok(std::iter::once("127.0.0.1/8".parse().unwrap()).chain(others).collect())
+        }
+
+        async fn resolve(&self, _name: &str) -> Result<Vec<IpAddr>, ResolveError> {
+            Err(ResolveError::NotFound)
+        }
+
+        async fn connect(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+            self.dialed.lock().unwrap().push((addr.ip(), time::Instant::now()));
+            let answer = self.answers.iter().find(|(net, _)| net.addr() == addr.ip()).map(|&(_, answer)| answer);
+            match answer.expect("只连本机的地址") {
+                Answer::Accept => {
+                    let stream = std::net::TcpStream::connect(self.service.local_addr().unwrap())?;
+                    stream.set_nonblocking(true)?;
+                    TcpStream::from_std(stream)
+                }
+                Answer::Refuse => Err(io::ErrorKind::ConnectionRefused.into()),
+                Answer::RefuseAfter(after) => {
+                    time::sleep(after).await;
+                    Err(io::ErrorKind::ConnectionRefused.into())
+                }
+                Answer::Silent => std::future::pending().await,
+            }
+        }
+    }
+
+    /// 连 `system` 上的 22 端口：结果、花了多久、按顺序连过的地址（各自在开始之后多久连的）。
+    async fn node_port_on(system: Addresses) -> (Result<TcpStream, Reply>, Duration, Vec<(IpAddr, Duration)>) {
+        let (_netmap, receiver) = watch::channel(Arc::new(crate::grant::tests::netmap()));
+        let outbound = Outbound::new(receiver, system);
+        let started = time::Instant::now();
+        let result = outbound.node_port(22).await;
+        let took = started.elapsed();
+        // 过了时限也不会再连别的地址。
+        time::sleep(LOCAL_CONNECT_TIMEOUT).await;
+        let dialed = outbound.inner.system.dialed.lock().unwrap().iter().map(|&(ip, at)| (ip, at - started)).collect();
+        (result, took, dialed)
+    }
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    const SLOW_REFUSAL: Answer = Answer::RefuseAfter(Duration::from_millis(2500));
+
+    /// 一台 Windows 机器上有一个局域网 IPv4 和两个 IPv6 地址，端口只在 127.0.0.1 上监听：每个地址都要两秒多才报"被拒绝"。
+    /// 一个等完再连下一个的话要七八秒，客户端早就不等了。
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_port_on_several_addresses_reads_as_refused_within_the_local_limit() {
+        let system =
+            Addresses::new(&[("192.168.1.5/24", SLOW_REFUSAL), ("2001:db8::5/64", SLOW_REFUSAL), ("2001:db8::6/64", SLOW_REFUSAL)]);
+        let (result, took, dialed) = node_port_on(system).await;
+        assert_eq!(result.unwrap_err().status, Status::ConnectionRefused);
+        assert_eq!(dialed.len(), 3, "三个地址都连了：{dialed:?}");
+        assert!(took <= LOCAL_CONNECT_TIMEOUT, "{took:?}");
+        assert_eq!(took, 2 * LOCAL_ATTEMPT_DELAY + Duration::from_millis(2500), "后两个地址错开着开始，不等前一个报完");
+    }
+
+    /// 不回应的地址不再一个占满一次时限：几个地址加起来也只等 [`LOCAL_CONNECT_TIMEOUT`]。哪怕只有一个地址说了"被拒绝"，
+    /// 报的也是被拒绝，不是超时。
+    #[tokio::test(start_paused = true)]
+    async fn addresses_that_drop_the_handshake_together_take_no_longer_than_the_local_limit() {
+        let system = Addresses::new(&[
+            ("192.168.1.5/24", Answer::Silent),
+            ("10.0.0.5/8", Answer::Silent),
+            ("2001:db8::5/64", Answer::Silent),
+            ("2001:db8::6/64", SLOW_REFUSAL),
+        ]);
+        let (result, took, dialed) = node_port_on(system).await;
+        assert_eq!(result.unwrap_err().status, Status::ConnectionRefused);
+        assert_eq!(took, LOCAL_CONNECT_TIMEOUT);
+        assert_eq!(dialed.len(), 4, "{dialed:?}");
+
+        let system = Addresses::new(&[("192.168.1.5/24", Answer::Silent), ("2001:db8::5/64", Answer::Silent)]);
+        let (result, took, _) = node_port_on(system).await;
+        assert_eq!(result.unwrap_err().status, Status::TimedOut);
+        assert_eq!(took, LOCAL_CONNECT_TIMEOUT);
+    }
+
+    /// 服务只监听在后面的一个地址上，前面的地址不回应：不用等前面的超时。
+    #[tokio::test(start_paused = true)]
+    async fn a_service_on_a_later_address_is_reached_while_earlier_ones_are_still_silent() {
+        let system =
+            Addresses::new(&[("192.168.1.5/24", Answer::Silent), ("2001:db8::5/64", SLOW_REFUSAL), ("2001:db8::6/64", Answer::Accept)]);
+        let (result, took, dialed) = node_port_on(system).await;
+        result.expect("连上最后一个地址");
+        assert_eq!(took, 2 * LOCAL_ATTEMPT_DELAY);
+        assert_eq!(dialed.last().map(|&(ip, _)| ip), Some(ip("2001:db8::6")));
+    }
+
+    /// 本机的服务通常当场连上，被拒绝在 Linux 和 macOS 上也是当场知道：那时一个接一个地连，不等错开的时间，
+    /// 连上之后不再连别的地址（服务那边不多出连上又断掉的连接）。
+    #[tokio::test(start_paused = true)]
+    async fn a_quick_answer_leads_to_the_next_address_at_once_and_a_connection_ends_the_search() {
+        let system = Addresses::new(&[
+            ("192.168.1.5/24", Answer::Refuse),
+            ("10.0.0.5/8", Answer::Accept),
+            ("2001:db8::5/64", Answer::Accept),
+            ("2001:db8::6/64", Answer::Refuse),
+        ]);
+        let (result, took, dialed) = node_port_on(system).await;
+        result.expect("连上第二个地址");
+        assert_eq!(took, Duration::ZERO);
+        assert_eq!(dialed, [(ip("192.168.1.5"), Duration::ZERO), (ip("10.0.0.5"), Duration::ZERO)], "连上之后不再连别的地址");
     }
 
     #[test]
