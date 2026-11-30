@@ -4,7 +4,7 @@
 //!
 //! - 规则独立安装：单条规则失败（如内核不支持或权限不足）不影响另一条规则及虚拟网卡本身，并在状态中明确记录原因（[`RuleState::Failed`]）。
 //! - 零额外依赖：Linux 防伪造规则优先使用 `nft`（nftables 表），没有 `nft` 或它装不上这张表时自动回退至 `iptables` `raw` 表，仅当二者均不可用时失败；
-//!   入站放行规则在无 `iptables` 时标记为无需安装（[`RuleState::NotNeeded`]），不视为失败。
+//!   入站放行规则在内核里没有 iptables 的 `INPUT` 链时标记为无需安装（[`RuleState::NotNeeded`]），不视为失败，见 [`Survey::accept_not_needed`]。
 //! - 幂等无重复：Linux nftables 表通过单次事务整表替换；`INPUT` 链放行规则始终唯一且位于第 1 条，`raw` 表防伪造规则始终为第 1、2 条，
 //!   若存在残留、网段变化、顺序偏移或旧版单条规则则全部清除后重建；成功安装 nftables 表后会自动清理此前遗留的 `raw` 表规则。
 //!   Windows 规则在同一脚本内按名称先删后建。
@@ -47,6 +47,7 @@ pub fn install_firewall(machine: &mut impl Machine, platform: Platform, plan: &P
     match platform {
         Platform::Linux => {
             let survey = Survey::take(machine, platform, &plan.device);
+            let accept_not_needed = survey.accept_not_needed();
             let guard = match machine.run(Program::Nft, &args(&["-f", "-"]), Some(&linux::guard_script(&plan.device, plan.own, plan.cidr)))
             {
                 Ok(_) => {
@@ -62,9 +63,10 @@ pub fn install_firewall(machine: &mut impl Machine, platform: Platform, plan: &P
                 // 没有 nft，或者有却装不上这张表（nftables 0.9.1 之前不认 `priority raw`、内核没有 nf_tables 等）：改用 iptables 的 raw 表。
                 Err(nft) => install_raw_guard(machine, plan, survey.guard_rules).map_err(|raw| guard_error(nft, raw)),
             };
-            let accept = match survey.accept {
-                Err(CommandError::Missing(Program::Iptables)) => RuleState::NotNeeded,
-                found => state(found.and_then(|rules| install_accept(machine, &plan.device, &rules))),
+            let accept = if accept_not_needed {
+                RuleState::NotNeeded
+            } else {
+                state(survey.accept.and_then(|rules| install_accept(machine, &plan.device, &rules)))
             };
             Firewall { accept, guard: state(guard) }
         }
@@ -297,6 +299,8 @@ pub(crate) mod fake {
         pub(crate) unprivileged: bool,
         /// 内核里没有 `raw` 表（老的 xtables 后端、没有这个模块）：碰它的命令一律失败。
         pub(crate) no_raw_table: bool,
+        /// 内核里没有 `filter` 表（同上）：碰 INPUT 链的命令一律失败。
+        pub(crate) no_filter_table: bool,
         /// 有 `nft`，可装表的脚本被它拒绝，这是它说的话（nftables 0.9.1 之前不认 `priority raw`）。读表、删表照常。
         pub(crate) nft_rejects: Option<&'static str>,
         /// 别的程序拿着 xtables 的锁：接下来这么多条改 iptables 规则的命令等锁超时。
@@ -333,6 +337,11 @@ pub(crate) mod fake {
                     return Err(failed(Program::Iptables, 3, detail));
                 }
                 Some(command) => ("PREROUTING", &mut self.raw, command),
+                None if self.no_filter_table => {
+                    let detail =
+                        "iptables v1.8.9 (legacy): can't initialize iptables table `filter': Table does not exist (do you need to insmod?)";
+                    return Err(failed(Program::Iptables, 3, detail));
+                }
                 None => ("INPUT", &mut self.input, line.strip_prefix("-w 5 ").expect("总是等 xtables 的锁")),
             };
             if command == format!("-S {name}") {
@@ -681,6 +690,29 @@ mod tests {
         let mut fake = Fake { legacy_unreadable: true, ..Fake::default() };
         install_firewall(&mut fake, Platform::Linux, &plan("i3t0"));
         assert!(fake.log.iter().any(|line| line.contains(" -t raw -S ")), "{:?}", fake.log);
+    }
+
+    #[test]
+    fn where_iptables_says_there_is_no_filter_table_the_accept_rule_is_not_needed_unless_nftables_has_one() {
+        // iptables-legacy 的 filter 表不存在、内核也加载不了；nftables 里也没有 iptables-nft 的 `ip filter` 表：没有 INPUT 链要抢在前面。
+        let mut fake = Fake { no_filter_table: true, ..Fake::default() };
+        assert_eq!(
+            install_firewall(&mut fake, Platform::Linux, &plan("i3t0")),
+            Firewall { accept: RuleState::NotNeeded, guard: RuleState::On }
+        );
+        assert!(!fake.log.iter().any(|line| line.contains(" -I INPUT")), "{:?}", fake.log);
+        remove_firewall(&mut fake, Platform::Linux, "i3t0").unwrap();
+        // 读不了 /proc/net/ip_tables_names 也一样：iptables-legacy 自己说了没有这张表。
+        let mut fake = Fake { no_filter_table: true, legacy_unreadable: true, ..Fake::default() };
+        assert_eq!(install_firewall(&mut fake, Platform::Linux, &plan("i3t0")).accept, RuleState::NotNeeded);
+
+        // nftables 里有 `ip filter` 表（比如宿主机的 ufw 经 iptables-nft 建的），或者没有 nft、看不了：装不上，照实报失败。
+        let no_filter = "iptables v1.8.9 (legacy): can't initialize iptables table `filter': Table does not exist (do you need to insmod?)";
+        let failed = RuleState::Failed { cause: VnetCause::CommandFailed { program: "iptables".into(), detail: no_filter.into() } };
+        let mut fake = Fake { no_filter_table: true, tables: ["filter".to_owned()].into(), ..Fake::default() };
+        assert_eq!(install_firewall(&mut fake, Platform::Linux, &plan("i3t0")).accept, failed);
+        let mut fake = Fake { no_filter_table: true, missing: vec![Program::Nft], ..Fake::default() };
+        assert_eq!(install_firewall(&mut fake, Platform::Linux, &plan("i3t0")).accept, failed);
     }
 
     #[test]
