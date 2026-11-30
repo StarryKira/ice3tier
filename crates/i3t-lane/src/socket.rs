@@ -103,7 +103,8 @@ pub(crate) fn reset_now(stream: &TcpStream) {
     }
 }
 
-/// 关掉写的一半（发 FIN），关闭时照样发 RST：异常结束之后用。
+/// 关掉写的一半（发 FIN），不改关闭方式。只有测试还用它；流里的 FIN 都用 [`finish_write`] 发。
+#[cfg(test)]
 pub(crate) fn shutdown_write(stream: &TcpStream) -> io::Result<()> {
     SockRef::from(stream).shutdown(std::net::Shutdown::Write)
 }
