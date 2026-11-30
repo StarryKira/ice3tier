@@ -178,7 +178,7 @@ pub(crate) fn status(state: &StateDir, live: Option<&LiveStatus>) {
 
 /// 防冒充检查项除已安装的 nftables 表与 raw 规则外的补充说明。
 ///
-/// 存在 nft 时防冒充规则位于对应的 nftables 表中，raw 表仅可能含迁移前残留项，因此 raw 表不可读时无需提示。
+/// 存在 nft 时防冒充规则通常位于对应的 nftables 表中（nft 装不上表时才在 raw 表，读得到的 raw 规则上面已逐条列出），因此 raw 表不可读时无需提示。
 /// 无 nft 时回退检查 raw 表规则：若 nft 与 iptables 均缺失则提示缺少 nft（与节点状态保持一致）；若 raw 表无对应规则或内核无 raw 表则说明均未安装。
 fn guard_note(survey: &Survey) -> Option<String> {
     let t = &texts().network;

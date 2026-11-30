@@ -101,7 +101,7 @@ pub struct Firewall {
     #[serde(default)]
     pub accept: RuleState,
     /// 自称来自网络地址段、却不是从虚拟网卡进来的包丢掉：在程序自己的一张 nftables 表里，不改用户的规则；
-    /// 没有 `nft` 的 Linux 上是 `raw` 表 PREROUTING 链最前面的一条 iptables 规则。
+    /// 没有 `nft`、或者 `nft` 装不上这张表的 Linux 上是 `raw` 表 PREROUTING 链最前面的两条 iptables 规则。
     #[serde(default)]
     pub guard: RuleState,
 }

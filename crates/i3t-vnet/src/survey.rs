@@ -18,7 +18,7 @@ pub struct Survey {
     pub tables: Result<Vec<String>, CommandError>,
     /// 自有入站放行规则列表，按链中顺序排列。
     pub accept: Result<Vec<AcceptRule>, CommandError>,
-    /// 自有 `raw` 表 `PREROUTING` 链防伪造规则列表（Linux 无 `nft` 时安装），按链中顺序排列。
+    /// 自有 `raw` 表 `PREROUTING` 链防伪造规则列表（Linux 没有 `nft` 或它装不上表时安装），按链中顺序排列。
     pub guard_rules: Result<Vec<GuardRule>, CommandError>,
 }
 

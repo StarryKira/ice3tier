@@ -3,7 +3,7 @@
 //! 设计原则：
 //!
 //! - 规则独立安装：单条规则失败（如内核不支持或权限不足）不影响另一条规则及虚拟网卡本身，并在状态中明确记录原因（[`RuleState::Failed`]）。
-//! - 零额外依赖：Linux 防伪造规则优先使用 `nft`（nftables 表），不可用时自动回退至 `iptables` `raw` 表，仅当二者均不可用时失败；
+//! - 零额外依赖：Linux 防伪造规则优先使用 `nft`（nftables 表），没有 `nft` 或它装不上这张表时自动回退至 `iptables` `raw` 表，仅当二者均不可用时失败；
 //!   入站放行规则在无 `iptables` 时标记为无需安装（[`RuleState::NotNeeded`]），不视为失败。
 //! - 幂等无重复：Linux nftables 表通过单次事务整表替换；`INPUT` 链放行规则始终唯一且位于第 1 条，`raw` 表防伪造规则始终为第 1、2 条，
 //!   若存在残留、网段变化、顺序偏移或旧版单条规则则全部清除后重建；成功安装 nftables 表后会自动清理此前遗留的 `raw` 表规则。
@@ -59,8 +59,8 @@ pub fn install_firewall(machine: &mut impl Machine, platform: Platform, plan: &P
                     }
                     Ok(())
                 }
-                Err(CommandError::Missing(Program::Nft)) => install_raw_guard(machine, plan, survey.guard_rules),
-                Err(error) => Err(error),
+                // 没有 nft，或者有却装不上这张表（nftables 0.9.1 之前不认 `priority raw`、内核没有 nf_tables 等）：改用 iptables 的 raw 表。
+                Err(nft) => install_raw_guard(machine, plan, survey.guard_rules).map_err(|raw| guard_error(nft, raw)),
             };
             let accept = match survey.accept {
                 Err(CommandError::Missing(Program::Iptables)) => RuleState::NotNeeded,
@@ -139,16 +139,21 @@ fn install_accept(machine: &mut impl Machine, device: &str, found: &[AcceptRule]
     machine.run(Program::Iptables, &linux::insert_accept(device), None).map(drop)
 }
 
-/// 无 `nft` 时的防伪造规则安装：确保 `raw` 表 `PREROUTING` 链第 1、2 条严格匹配当前网卡、网段与虚拟 IP
+/// nftables 表装不上、改用 `raw` 表也失败时报告哪一个错误：`nft` 在却失败时报它的错误（首选方案，失败原因最有用）；
+/// 没有 `nft` 时报 `iptables` 的错误，两个程序都没有时报告缺少 `nft`。
+fn guard_error(nft: CommandError, raw: CommandError) -> CommandError {
+    match (nft, raw) {
+        (CommandError::Missing(_), CommandError::Missing(_)) => CommandError::Missing(Program::Nft),
+        (CommandError::Missing(_), raw) => raw,
+        (nft, _) => nft,
+    }
+}
+
+/// 无法使用 nftables 表时的防伪造规则安装：确保 `raw` 表 `PREROUTING` 链第 1、2 条严格匹配当前网卡、网段与虚拟 IP
 /// （源地址规则在前，目的地址规则在后）；否则先清理该网卡的所有旧规则再重新插入。
 /// `found` 为预先探测的当前链规则。
-///
-/// 当 `nft` 与 `iptables` 均缺失时报告缺少 `nft`（首选方案为 nftables）。
 fn install_raw_guard(machine: &mut impl Machine, plan: &Plan, found: Result<Vec<GuardRule>, CommandError>) -> Result<(), CommandError> {
-    let found = found.map_err(|error| match error {
-        CommandError::Missing(_) => CommandError::Missing(Program::Nft),
-        other => other,
-    })?;
+    let found = found?;
     let ours: Vec<&GuardRule> = found.iter().filter(|rule| rule.device == plan.device).collect();
     let (range, own) = (Some(plan.cidr.trunc()), Some(Ipv4Net::from(plan.own)));
     if let [spoofed, to_us] = ours.as_slice()
@@ -280,6 +285,8 @@ pub(crate) mod fake {
         pub(crate) unprivileged: bool,
         /// 内核里没有 `raw` 表（老的 xtables 后端、没有这个模块）：碰它的命令一律失败。
         pub(crate) no_raw_table: bool,
+        /// 有 `nft`，可装表的脚本被它拒绝，这是它说的话（nftables 0.9.1 之前不认 `priority raw`）。读表、删表照常。
+        pub(crate) nft_rejects: Option<&'static str>,
         pub(crate) no_resolver: bool,
         pub(crate) log: Vec<String>,
     }
@@ -353,6 +360,9 @@ pub(crate) mod fake {
                     let script = input.unwrap_or_default();
                     let name = script.lines().next().and_then(|first| first.strip_prefix("table ip ")).expect("脚本先保证有表");
                     assert!(script.contains(&format!("delete table ip {name}\n")), "整张表在一个事务里换：{script}");
+                    if let Some(detail) = self.nft_rejects.filter(|_| script.lines().count() > 2) {
+                        return Err(failed(program, 1, detail));
+                    }
                     if script.lines().count() > 2 {
                         self.tables.insert(name.to_owned());
                     } else {
@@ -582,6 +592,34 @@ mod tests {
         let mut fake = Fake { no_raw_table: true, ..Fake::default() };
         assert_eq!(install_firewall(&mut fake, Platform::Linux, &plan("i3t0")), Firewall { accept: RuleState::On, guard: RuleState::On });
         assert!(!fake.log.iter().any(|line| line.contains(" -t raw -D ")), "读不出来就不删：{:?}", fake.log);
+    }
+
+    /// nftables 0.9.0（Debian 10）读到 `priority raw` 时报的语法错误：它的优先级只认数字。
+    const TOO_OLD: &str = "Error: syntax error, unexpected string, expecting number or -";
+
+    #[test]
+    fn when_nft_is_there_but_cannot_load_the_table_the_guard_goes_into_raw_prerouting() {
+        let mut fake = Fake { nft_rejects: Some(TOO_OLD), raw: vec![DOCKER.into()], ..Fake::default() };
+        let firewall = install_firewall(&mut fake, Platform::Linux, &plan("i3t0"));
+        assert_eq!(firewall, Firewall { accept: RuleState::On, guard: RuleState::On });
+        assert!(fake.tables.is_empty());
+        assert_eq!(fake.raw, [GUARD, TO_US, DOCKER]);
+        remove_firewall(&mut fake, Platform::Linux, "i3t0").unwrap();
+        assert_eq!(fake.raw, [DOCKER]);
+
+        // 两条路都走不通：报 nft 的原话，那是首选的路为什么不通。
+        let mut fake = Fake { nft_rejects: Some(TOO_OLD), missing: vec![Program::Iptables], ..Fake::default() };
+        let guard = install_firewall(&mut fake, Platform::Linux, &plan("i3t0")).guard;
+        assert_eq!(guard, RuleState::Failed { cause: VnetCause::CommandFailed { program: "nft".into(), detail: TOO_OLD.into() } });
+        let failed_in = |state: RuleState| match state {
+            RuleState::Failed { cause: VnetCause::CommandFailed { program, .. } } => program,
+            other => format!("{other:?}"),
+        };
+        let mut fake = Fake { nft_rejects: Some(TOO_OLD), no_raw_table: true, ..Fake::default() };
+        assert_eq!(failed_in(install_firewall(&mut fake, Platform::Linux, &plan("i3t0")).guard), "nft");
+        let mut fake = Fake { unprivileged: true, ..Fake::default() };
+        assert_eq!(failed_in(install_firewall(&mut fake, Platform::Linux, &plan("i3t0")).guard), "nft");
+        assert!(fake.log.iter().any(|line| line.contains(" -t raw -I ")), "没有权限时 iptables 也试过：{:?}", fake.log);
     }
 
     #[test]
