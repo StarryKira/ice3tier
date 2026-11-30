@@ -172,6 +172,9 @@ fn install_raw_guard(machine: &mut impl Machine, plan: &Plan, found: Result<Vec<
 }
 
 /// 对探测结果中满足 `pick` 条件的每一项调用 `remove` 清理，返回清理数量。若目标程序或表不存在则视为 0 项。
+///
+/// 一项删不掉（例如等 xtables 锁超时）时其余各项照样删，最后返回第一个错误：网卡没了之后，留下的 `! -i <网卡>` 防伪造规则
+/// 会在所有网卡上丢掉这个地址段，能删的都要删掉。
 fn remove_each<T>(
     found: Result<Vec<T>, CommandError>,
     pick: impl Fn(&T) -> bool,
@@ -181,7 +184,16 @@ fn remove_each<T>(
         Err(error) if error.means_absent() => Vec::new(),
         found => found?,
     };
-    found.iter().filter(|thing| pick(thing)).try_fold(0, |removed, thing| remove(thing).map(|()| removed + 1))
+    let (mut removed, mut first_error) = (0, None);
+    for thing in found.iter().filter(|thing| pick(thing)) {
+        match remove(thing) {
+            Ok(()) => removed += 1,
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    first_error.map_or(Ok(removed), Err)
 }
 
 /// 删除指定的 Linux nftables 表。
@@ -287,6 +299,8 @@ pub(crate) mod fake {
         pub(crate) no_raw_table: bool,
         /// 有 `nft`，可装表的脚本被它拒绝，这是它说的话（nftables 0.9.1 之前不认 `priority raw`）。读表、删表照常。
         pub(crate) nft_rejects: Option<&'static str>,
+        /// 别的程序拿着 xtables 的锁：接下来这么多条改 iptables 规则的命令等锁超时。
+        pub(crate) lock_busy_for: usize,
         pub(crate) no_resolver: bool,
         pub(crate) log: Vec<String>,
     }
@@ -349,6 +363,10 @@ pub(crate) mod fake {
             let reads = line.starts_with("-j list") || line.contains(" -S ") || line.contains("$rules.Count");
             if self.unprivileged && !reads {
                 return Err(failed(program, 1, "Operation not permitted"));
+            }
+            if program == Program::Iptables && !reads && self.lock_busy_for > 0 {
+                self.lock_busy_for -= 1;
+                return Err(failed(program, 4, "Another app is currently holding the xtables lock. Stopped waiting after 5s."));
             }
             match program {
                 Program::Nft if line == "-j list tables ip" => {
@@ -542,6 +560,27 @@ mod tests {
         remove_firewall(&mut fake, Platform::Linux, "i3t0").unwrap();
         assert_eq!(fake.raw, ["-s 192.0.2.9/32 -j DROP", DOCKER]);
         assert!(fake.input.is_empty());
+    }
+
+    #[test]
+    fn a_rule_that_cannot_be_removed_does_not_keep_the_others_of_its_kind_in() {
+        // 没有 nft：防伪造是 raw 表里的两条；放行规则有两份（更早的版本留下一份）。删第一份时等锁超时。
+        let mut fake = Fake { missing: vec![Program::Nft], ..Fake::default() };
+        install_firewall(&mut fake, Platform::Linux, &plan("i3t0"));
+        fake.input.push(OURS.into());
+        fake.lock_busy_for = 1;
+        assert!(remove_firewall(&mut fake, Platform::Linux, "i3t0").is_err(), "删不掉的要说出来");
+        assert_eq!(fake.input, [OURS], "另一份照样删了");
+        assert!(fake.raw.is_empty(), "别的规则照样删了");
+        remove_firewall(&mut fake, Platform::Linux, "i3t0").unwrap();
+        assert!(fake.input.is_empty());
+
+        // raw 表里的也一样：按来源的那条删不掉，按目的的那条和别的网卡的照样删；删掉几项也照样算。
+        let mut fake = Fake { missing: vec![Program::Nft], raw: vec![GUARD.into(), TO_US.into(), GUARD_I3T1.into()], ..Fake::default() };
+        fake.lock_busy_for = 1;
+        assert!(remove_leftovers(&mut fake, Platform::Linux, &[]).is_err());
+        assert_eq!(fake.raw, [GUARD]);
+        assert_eq!(remove_leftovers(&mut fake, Platform::Linux, &[]).unwrap(), 1);
     }
 
     #[test]
