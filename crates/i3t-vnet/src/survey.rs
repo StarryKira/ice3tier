@@ -21,6 +21,10 @@ pub struct Survey {
     /// 自有 `raw` 表 `PREROUTING` 链防伪造规则列表（Linux 没有 `nft` 或它装不上表时安装），按链中顺序排列。
     /// 确知两种后端都没有 `raw` 表时不去列、直接为空，见 [`Survey::take`]。
     pub guard_rules: Result<Vec<GuardRule>, CommandError>,
+    /// 确知内核里没有 iptables 的 `filter` 表（`INPUT` 链在这张表里）：旧 xtables 后端（`/proc/net/ip_tables_names` 里没有，
+    /// 或者 iptables-legacy 自己说这张表不存在）和 iptables-nft（nftables 里没有 `ip filter` 表）都没有。哪一边不知道都为 `false`。
+    /// 用于判断放行规则是否需要，见 [`Survey::accept_not_needed`]。
+    pub no_filter_table: bool,
 }
 
 /// 单条自有入站放行规则。
@@ -59,19 +63,23 @@ impl Survey {
                 let listed = machine.run(Program::Nft, &linux::list_tables(), None);
                 let tables = listed.clone().and_then(|json| parse_tables(&json));
                 let legacy = machine.legacy_tables();
-                // 确知两种后端都没有名为 `name` 的 iptables 表：iptables-legacy 的表看 `/proc/net/ip_tables_names`，
-                // iptables-nft 的表是 nftables 里 `ip` 族的同名表。哪一边读不了都不算确知。
-                let absent = |name: &str| {
-                    legacy.as_ref().is_some_and(|names| !names.iter().any(|legacy| legacy == name))
-                        && listed.as_ref().is_ok_and(|json| has_table(json, name) == Ok(false))
-                };
+                // 确知某一后端没有名为 `name` 的 iptables 表：iptables-legacy 的表看 `/proc/net/ip_tables_names`，
+                // iptables-nft 的表是 nftables 里 `ip` 族的同名表。读不了就不算确知。
+                let legacy_absent = |name: &str| legacy.as_ref().is_some_and(|names| !names.iter().any(|legacy| legacy == name));
+                let nft_absent = |name: &str| listed.as_ref().is_ok_and(|json| has_table(json, name) == Ok(false));
                 let accept = machine.run(Program::Iptables, &linux::list_input(), None).map(|text| parse_input(&text));
-                let guard_rules = if absent("raw") {
+                let guard_rules = if legacy_absent("raw") && nft_absent("raw") {
                     Ok(Vec::new())
                 } else {
                     machine.run(Program::Iptables, &linux::list_raw_prerouting(), None).map(|text| parse_raw_prerouting(&text))
                 };
-                Self { tables, accept, guard_rules }
+                // 放行规则只有 IPv4 的（`iptables`，虚拟网卡只有 IPv4 地址），所以只看 IPv4 的表，不看 ip6tables 的。
+                // nftables 里只认 iptables-nft 建的 `ip filter`：`inet` 族等别的表（例如 firewalld 的）不算，
+                // 插在 iptables `INPUT` 链里的放行规则本来就抢不到它们前面，那里的拦截照样生效。
+                // iptables 读 `INPUT` 时说 `filter` 表不存在：说这话的是 iptables-legacy（内核里没有、也加载不了这张表）。
+                let legacy_said_absent = matches!(&accept, Err(error @ CommandError::Failed { .. }) if error.means_absent());
+                let no_filter_table = (legacy_said_absent || legacy_absent("filter")) && nft_absent("filter");
+                Self { tables, accept, guard_rules, no_filter_table }
             }
             Platform::Windows => {
                 let accept =
@@ -82,9 +90,24 @@ impl Survey {
                         })?;
                         Ok((0..count).map(|_| AcceptRule { device: device.to_owned(), position: 1 }).collect())
                     });
-                Self { tables: Ok(Vec::new()), accept, guard_rules: Ok(Vec::new()) }
+                Self { tables: Ok(Vec::new()), accept, guard_rules: Ok(Vec::new()), no_filter_table: false }
             }
-            Platform::MacOs | Platform::Other => Self { tables: Ok(Vec::new()), accept: Ok(Vec::new()), guard_rules: Ok(Vec::new()) },
+            Platform::MacOs | Platform::Other => {
+                Self { tables: Ok(Vec::new()), accept: Ok(Vec::new()), guard_rules: Ok(Vec::new()), no_filter_table: false }
+            }
+        }
+    }
+
+    /// Linux 上的放行规则是否不需要（[`RuleState::NotNeeded`](i3t_model::control::RuleState::NotNeeded)）：它只为插在
+    /// iptables `INPUT` 链的最前面、抢在 ufw 这类经 iptables 填的规则之前。没有 `iptables` 程序时沿用原来的判断：没有经它填的
+    /// `INPUT` 链。有 `iptables` 却读不到 `INPUT` 链（它说 `filter` 表不存在）时，要确知两种后端都没有这张表
+    /// （[`Survey::no_filter_table`]）才算不需要；否则是装不上，照实报失败。
+    #[must_use]
+    pub fn accept_not_needed(&self) -> bool {
+        match &self.accept {
+            Err(CommandError::Missing(_)) => true,
+            Err(error) if error.means_absent() => self.no_filter_table,
+            Ok(_) | Err(_) => false,
         }
     }
 

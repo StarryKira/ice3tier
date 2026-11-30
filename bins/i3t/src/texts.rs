@@ -182,7 +182,7 @@ pub struct Net {
     pub accept_rule: &'static str,
     /// 一条 INPUT 规则：网卡，第几条。
     pub accept_at: fn(&str, usize) -> String,
-    /// 没有 iptables 的机器上不加放行的那条。
+    /// 内核里没有 iptables 的 INPUT 链（`filter` 表），不加放行的那条。
     pub accept_not_needed: &'static str,
     pub legacy: &'static str,
     pub unreadable: fn(&str) -> String,
@@ -381,7 +381,7 @@ static ZH: Texts = Texts {
         guard_none: "无（未安装 nft，且 raw PREROUTING 链中无对应规则）",
         accept_rule: "放行的规则",
         accept_at: |device, position| format!("-i {device}，INPUT 的第 {position} 条"),
-        accept_not_needed: "无需安装：本机未安装 iptables",
+        accept_not_needed: "无需安装：本机没有 iptables 的 INPUT 链",
         legacy: "旧版透明访问残留项",
         unreadable: |error| format!("无法读取（需要 root 权限）：{error}"),
         nothing_installed: "系统中未检测到虚拟网卡相关资源",
@@ -579,7 +579,7 @@ static EN: Texts = Texts {
         guard_none: "none: no nft, and none in raw PREROUTING",
         accept_rule: "Accept rule",
         accept_at: |device, position| format!("-i {device}, INPUT rule {position}"),
-        accept_not_needed: "not needed: this machine has no iptables",
+        accept_not_needed: "not needed: this machine has no iptables INPUT chain",
         legacy: "Left by the old transparent access",
         unreadable: |error| format!("unreadable (needs root): {error}"),
         nothing_installed: "Nothing from the virtual adapter in the system",

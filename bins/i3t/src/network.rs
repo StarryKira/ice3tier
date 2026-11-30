@@ -148,13 +148,13 @@ pub(crate) fn status(state: &StateDir, live: Option<&LiveStatus>) {
         fields.add(t.guard_rule, note);
     }
     match &survey.accept {
+        // 内核里没有 iptables 的 INPUT 链：没有 ufw 等经它填的规则需要抢在前面，节点不加这条规则，并非添加失败（与节点状态的判断一致）。
+        _ if survey.accept_not_needed() => fields.add(t.accept_rule, t.accept_not_needed),
         Ok(rules) => {
             for rule in rules {
                 fields.add(t.accept_rule, (t.accept_at)(&rule.device, rule.position));
             }
         }
-        // 未安装 iptables 时不存在 ufw 等经其注入的 INPUT 链规则需要前置放行，因此节点无需添加此规则，并非添加失败。
-        Err(CommandError::Missing(Program::Iptables)) => fields.add(t.accept_rule, t.accept_not_needed),
         Err(error) => fields.add(t.accept_rule, unreadable(error)),
     }
     let legacy = (platform == Platform::Linux).then(|| legacy::Leftover::find(&mut Shell).ok()).flatten().filter(|found| !found.is_empty());
@@ -191,12 +191,9 @@ fn guard_note(survey: &Survey) -> Option<String> {
     }
 }
 
-/// 格式化检查项读取失败时的提示文本。若系统未安装对应工具则直接说明工具缺失，不归因于权限不足。
+/// 格式化检查项读取失败时的提示文本。若系统未安装对应工具、或者它说要读的表不存在，则直接写它的原话，不归因于权限不足。
 fn unreadable(error: &CommandError) -> String {
-    match error {
-        CommandError::Missing(_) => said(error),
-        CommandError::Failed { .. } | CommandError::Io { .. } => (texts().network.unreadable)(&said(error)),
-    }
+    if error.means_absent() { said(error) } else { (texts().network.unreadable)(&said(error)) }
 }
 
 fn said(error: &CommandError) -> String {
@@ -246,7 +243,7 @@ mod tests {
     use super::*;
 
     fn survey(tables: Result<Vec<String>, CommandError>, guard_rules: Result<Vec<GuardRule>, CommandError>) -> Survey {
-        Survey { tables, accept: Ok(Vec::new()), guard_rules }
+        Survey { tables, accept: Ok(Vec::new()), guard_rules, no_filter_table: false }
     }
 
     #[test]
@@ -274,6 +271,14 @@ mod tests {
         );
         let denied = refused("iptables v1.8.9 (legacy): can't initialize iptables table `raw': Permission denied (you must be root)");
         assert_eq!(guard_note(&survey(no_nft(), Err(denied.clone()))), Some(unreadable(&denied)));
+        assert_eq!(unreadable(&denied), (t.unreadable)(&said(&denied)));
+    }
+
+    #[test]
+    fn a_table_that_does_not_exist_is_not_blamed_on_missing_root() {
+        let detail = "iptables v1.8.9 (legacy): can't initialize iptables table `filter': Table does not exist (do you need to insmod?)";
+        let no_filter_table = CommandError::Failed { program: Program::Iptables, status: Some(3), detail: detail.into() };
+        assert_eq!(unreadable(&no_filter_table), detail);
     }
 
     #[test]
