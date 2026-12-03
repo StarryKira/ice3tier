@@ -166,6 +166,17 @@ try {
     $node = Get-CimInstance Win32_Service -Filter "Name='i3t'"
     if ($node.StartName -ne 'LocalSystem') { Fail "the service runs as $($node.StartName)" }
 
+    Step 'with the service stopped, i3t says so and how to start it'
+    Stop-Service -Name i3t
+    $stopped = Invoke-I3t 'status'
+    if ($stopped.Code -ne 1) { Fail "i3t status with the service stopped exited $($stopped.Code), not 1: $($stopped.Text)" }
+    if ($stopped.Text -notmatch 'Start-Service i3t') { Fail "i3t status does not say how to start the service: $($stopped.Text)" }
+    $refused = Invoke-I3t 'set can-exit on'
+    if ($refused.Code -eq 0) { Fail "i3t set went through with the service stopped: $($refused.Text)" }
+    Start-Service -Name i3t
+    Wait-Online
+    Wait-Vnet
+
     Step 'the service comes back after its process is killed'
     $killed = $node.ProcessId
     Stop-Process -Id $killed -Force
