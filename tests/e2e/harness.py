@@ -191,7 +191,31 @@ class Node:
         (self.state / "config.toml").write_text(f"port = 20330\n[declare]\n{declared}\n{entries}[log]\nlevel = \"debug\"\n")
         # 这个节点上经出口出去的代理，按出口的编号：`proxy_to`（静态的 netmap）或者 `Controller.add_proxy` 记进来。
         self.proxies: dict[int, Proxy] = {}
-        self.key = host.run(binary("i3t"), "--state-dir", str(self.state), "key").stdout.strip()
+        # 密钥平时由节点程序第一次启动时生成；`i3t init` 是安装那一层用的，先把状态目录和密钥建好，打印公钥。
+        self.key = host.run(binary("i3t"), "--state-dir", str(self.state), "init").stdout.strip()
+
+    def i3t(self, *args: str, check: bool = False, input: str | None = None, timeout: float = 60) -> subprocess.CompletedProcess:
+        """在这个节点上执行一条 `i3t` 命令。
+
+        `i3t` 的命令都是经本机接口请节点程序去做的，自己不碰状态目录。节点程序没有在运行时（还没启动、停下了、被杀掉了）
+        把它临时起来：让节点停着（状态目录里的 `down`），只开本机接口，做完再停下、把开关放回原样。"""
+        command = (binary("i3t"), "--state-dir", str(self.state), *args)
+        if self.proc is not None and self.proc.poll() is None:
+            return self.host.run(*command, check=check, input=input, timeout=timeout)
+        down = self.state / "down"
+        was_down = down.exists()
+        down.touch()
+        log = self.state / "core.log"
+        core = self.host.spawn(binary("i3t"), "--state-dir", str(self.state), "run", log=log, env=self.env)
+        try:
+            # 看日志，不看套接字文件在不在：被杀掉的节点程序会留下一个没有人听的。
+            wait_until(lambda: "本机接口已启动" in log.read_text(errors="replace") or core.poll() is not None,
+                       what=f"{self.name} 的节点程序起来")
+            return self.host.run(*command, check=check, input=input, timeout=timeout)
+        finally:
+            self.host.stop(core)
+            if not was_down:
+                down.unlink(missing_ok=True)
 
     @property
     def endpoint(self) -> str:
@@ -246,16 +270,15 @@ class Node:
         path.write_text(json.dumps(netmap, indent=1))
         self.proc = self.host.spawn(binary("i3t"), "--state-dir", str(self.state), "run", "--static", str(path), log=self.log,
                                     env=self.env)
-        wait_until(lambda: "节点启动" in self.read_log() or self.proc.poll() is not None, what=f"{self.name} 启动")
-        if self.proc.poll() is not None:
-            raise RuntimeError(f"{self.name} 启动失败：\n{self.read_log()[-2000:]}")
+        self._wait_started()
 
     def join(self, controller: Controller, *groups: str, name: bool = True) -> None:
-        """用一个新的注册令牌加入网络（一加入就在 `groups` 里），然后启动。加入之后把节点名改成主机名，方便看日志和写用户名。"""
-        token = controller.enroll_token(*groups)
-        done = self.host.run(binary("i3t"), "--state-dir", str(self.state), "join", input=token, check=False)
+        """用一个新的注册令牌加入网络（一加入就在 `groups` 里），然后启动。加入之后把节点名改成主机名，方便看日志和写用户名。
+
+        加入是节点程序去做的（`i3t join` 请它做）：这时节点还没有启动，`i3t` 把节点程序临时起来，加入之后停下。"""
+        done = self.i3t("join", input=controller.enroll_token(*groups))
         if done.returncode != 0:
-            raise RuntimeError(f"{self.name} 加入失败：{done.stderr.strip()}")
+            raise RuntimeError(f"{self.name} 加入失败：{done.stdout.strip()} {done.stderr.strip()}")
         seen = controller.node(self)
         self.id, self.virtual_ip = seen["id"], seen["virtual_ip"]
         if name:
@@ -264,8 +287,18 @@ class Node:
 
     def start(self) -> None:
         self.proc = self.host.spawn(binary("i3t"), "--state-dir", str(self.state), "run", log=self.log, env=self.env)
-        wait_until(lambda: "节点启动" in self.read_log() or self.proc.poll() is not None, what=f"{self.name} 启动")
-        if self.proc.poll() is not None:
+        self._wait_started()
+
+    def _wait_started(self) -> None:
+        """等节点起来。节点程序自己不因为没加入、起不来而退出：从日志里看它是不是停在了别的阶段。"""
+        stuck = ("节点没能起来", "的令牌用不了", "配置文件有误")
+
+        def settled() -> bool:
+            log = self.read_log()
+            return "节点启动" in log or self.proc.poll() is not None or any(sign in log for sign in stuck)
+
+        wait_until(settled, what=f"{self.name} 启动")
+        if "节点启动" not in self.read_log():
             raise RuntimeError(f"{self.name} 启动失败：\n{self.read_log()[-2000:]}")
 
     def stop(self) -> None:
