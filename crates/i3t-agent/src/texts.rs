@@ -53,8 +53,6 @@ pub(crate) struct Texts {
     pub(crate) connect: Connect,
     pub(crate) probe_close: &'static str,
     pub(crate) probe_refused: &'static str,
-    pub(crate) query_running: fn(&str) -> String,
-    pub(crate) status_unreadable: &'static str,
     /// `i3t ping` 的节点写得不对。
     pub(crate) bad_peer: fn(&str) -> String,
     /// `[local]` 里、`i3t local allow` 的账户写得不对。
@@ -85,24 +83,14 @@ pub(crate) struct Rpc {
     /// 这个方法（第一个参数）在 Core 现在的阶段（第二个参数）用不了。
     pub(crate) wrong_state: fn(&str, &str) -> String,
     pub(crate) already_joined: &'static str,
+    /// 静态模式（`i3t run --static`）下没有 controller。
+    pub(crate) fixed_netmap: &'static str,
     pub(crate) no_changes: &'static str,
     /// `local.allow` 只能给 reader 和 operator。
     pub(crate) listed_role: &'static str,
     /// `local.allow` 的账户在这台机器上找不到。
     pub(crate) unresolved: fn(&str) -> String,
     pub(crate) log_level: fn(&str) -> String,
-    /// 命令行：连不上端点（不是因为没有节点在运行）。
-    pub(crate) unreachable: fn(&str, &str) -> String,
-    /// 命令行：对面不是节点。
-    pub(crate) impostor: fn(&str, &str) -> String,
-    pub(crate) refused: fn(&str) -> String,
-    pub(crate) core_newer: fn(u32) -> String,
-    pub(crate) core_older: fn(u32) -> String,
-    pub(crate) failed: fn(&str, &str) -> String,
-    pub(crate) stopping: &'static str,
-    pub(crate) restarting: &'static str,
-    pub(crate) closed: &'static str,
-    pub(crate) timeout: &'static str,
 }
 
 /// 连 controller 时每一步出错的说明。`i3t run` 的长连接用中文的这一份（它出错只进日志），交互的命令用当前语言的。
@@ -177,8 +165,6 @@ static ZH: Texts = Texts {
     connect: CONNECT_ZH,
     probe_close: "关闭连接",
     probe_refused: "controller 拒绝了握手",
-    query_running: |error| format!("查询运行中节点状态失败：{error}"),
-    status_unreadable: "无法解析运行中节点返回的状态数据",
     bad_peer: |peer| format!("{peer:?} 不是有效的节点名称或虚拟 IP"),
     bad_account: |text| format!("{text:?} 不是有效的账户：请填写账户名，或者 \"group:组名\""),
     rpc: Rpc {
@@ -187,7 +173,7 @@ static ZH: Texts = Texts {
         identity: "节点无法确认连接方的身份",
         unauthorized: |who| {
             format!(
-                "账户 {who} 没有获准使用节点的本机接口。管理员可以执行 i3t local allow <账户> 授权，然后重启节点；或者用 sudo（管理员）执行"
+                "账户 {who} 没有获准使用节点的本机接口。管理员可以执行 i3t local allow <账户> 授权（加上 --operator 才能加入网络、修改设置）；或者用 sudo（管理员）执行"
             )
         },
         api_mismatch: |client, core| format!("接口版本不兼容：客户端是第 {client} 版，节点是第 {core} 版。请把两者更新到同一版本"),
@@ -208,20 +194,11 @@ static ZH: Texts = Texts {
             method => format!("节点现在处于 {state} 阶段，用不了 {method}"),
         },
         already_joined: "这个节点已经加入了网络。要换一个网络，先执行 i3t leave",
+        fixed_netmap: "这个节点用的是文件里的 netmap（i3t run --static），没有 controller，谈不上加入和离开",
         no_changes: "没有要改的设置",
         listed_role: "[local] 里只能列出 reader 和 operator",
         unresolved: |account| format!("这台机器上找不到账户或组 {account}，没有写进配置文件"),
         log_level: |level| format!("不认识的日志级别 {level:?}：可以是 error、warn、info、debug、trace"),
-        unreachable: |endpoint, error| format!("连不上节点的本机接口 {endpoint}：{error}"),
-        impostor: |endpoint, who| format!("本机接口 {endpoint} 的另一端不是节点（属于 {who}），没有向它发送任何内容"),
-        refused: |message| format!("节点拒绝了连接：{message}"),
-        core_newer: |api| format!("节点的本机接口是第 {api} 版，比这个 i3t 新：请更新 i3t"),
-        core_older: |api| format!("节点的本机接口是第 {api} 版，比这个 i3t 旧：请等节点更新，或者用同一版本的 i3t"),
-        failed: |code, message| format!("节点回答出错（{code}）：{message}"),
-        stopping: "节点正在停止",
-        restarting: "节点正在重启，请稍后再试",
-        closed: "节点断开了连接",
-        timeout: "等待节点回答超时",
     },
 };
 
@@ -302,8 +279,6 @@ static EN: Texts = Texts {
     },
     probe_close: "Closing the connection",
     probe_refused: "The controller refused the handshake",
-    query_running: |error| format!("Couldn't ask the running node: {error}"),
-    status_unreadable: "The running node's status is unreadable",
     bad_peer: |peer| format!("{peer:?} isn't a node name or virtual IP"),
     bad_account: |text| format!("{text:?} isn't an account: write an account name, or \"group:<name>\""),
     rpc: Rpc {
@@ -313,7 +288,7 @@ static EN: Texts = Texts {
         unauthorized: |who| {
             format!(
                 "The account {who} may not use the node's local interface. An admin can allow it with i3t local allow <account> \
-                 and restart the node; or run this with sudo (as administrator)"
+                 (add --operator to let it join networks and change settings); or run this with sudo (as administrator)"
             )
         },
         api_mismatch: |client, core| {
@@ -338,24 +313,11 @@ static EN: Texts = Texts {
             method => format!("The node is {state}: {method} can't be used now"),
         },
         already_joined: "This node has joined a network already. To join another one, run i3t leave first",
+        fixed_netmap: "This node takes its netmap from a file (i3t run --static): there is no controller to join or leave",
         no_changes: "No setting to change",
         listed_role: "Only reader and operator can be listed in [local]",
         unresolved: |account| format!("No account or group {account} on this machine; nothing was written"),
         log_level: |level| format!("Unknown log level {level:?}: use error, warn, info, debug or trace"),
-        unreachable: |endpoint, error| format!("Can't reach the node's local interface at {endpoint}: {error}"),
-        impostor: |endpoint, who| format!("The other end of {endpoint} isn't the node (it belongs to {who}); sent it nothing"),
-        refused: |message| format!("The node refused the connection: {message}"),
-        core_newer: |api| format!("The node's local interface is version {api}, newer than this i3t: update i3t"),
-        core_older: |api| {
-            format!(
-                "The node's local interface is version {api}, older than this i3t: wait for the node to update, or use the same i3t release"
-            )
-        },
-        failed: |code, message| format!("The node answered with an error ({code}): {message}"),
-        stopping: "The node is stopping",
-        restarting: "The node is restarting; try again shortly",
-        closed: "The node closed the connection",
-        timeout: "The node didn't answer in time",
     },
 };
 

@@ -128,6 +128,19 @@ pub fn is_installed() -> bool {
     matches!(open(ServiceAccess::QUERY_STATUS), Ok(Some(_)))
 }
 
+/// 服务现在怎么样：没有登记、停着，还是在运行。谁都问得了，不用提权。问不到时说不清。
+pub fn probe() -> i3t_cli::Service {
+    match open(ServiceAccess::QUERY_STATUS) {
+        Ok(None) => i3t_cli::Service::NotInstalled,
+        Ok(Some(service)) => match service.query_status().map(|status| status.current_state) {
+            Ok(ServiceState::Stopped | ServiceState::StopPending) => i3t_cli::Service::Stopped,
+            Ok(_) => i3t_cli::Service::Running,
+            Err(_) => i3t_cli::Service::Unknown,
+        },
+        Err(_) => i3t_cli::Service::Unknown,
+    }
+}
+
 /// 把 `program` 登记成开机自动启动的服务；已经登记过就改成现在的样子。不启动它。
 ///
 /// # Errors
@@ -176,18 +189,6 @@ pub fn uninstall() -> windows_service::Result<()> {
     let Some(service) = open(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE)? else { return Ok(()) };
     stop(&service)?;
     service.delete()
-}
-
-/// 服务登记着的话把它（重新）启动。返回它登记着没有。
-///
-/// # Errors
-///
-/// 缺少管理员权限或服务启动失败。
-pub fn restart() -> windows_service::Result<bool> {
-    let Some(service) = open(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::START)? else { return Ok(false) };
-    stop(&service)?;
-    service.start::<OsString>(&[])?;
-    Ok(true)
 }
 
 /// 要服务停下，等到它停了为止（最多 [`STOP_TIMEOUT`]）。本来就停着、正好自己停了都不算错。

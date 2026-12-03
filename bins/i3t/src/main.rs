@@ -7,8 +7,6 @@ mod log_file;
 mod network;
 #[cfg(windows)]
 mod service;
-mod show;
-mod texts;
 #[cfg(target_os = "linux")]
 mod tune;
 
@@ -18,22 +16,20 @@ use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use clap::{CommandFactory, Parser, Subcommand};
-use i3t_agent::config::{Change, Config, Setting};
+use i3t_agent::config::Setting;
 use i3t_agent::daemon;
-use i3t_agent::join::{JoinOptions, join};
-use i3t_agent::local::{Account, Endpoint, LogHub, Role, Supervisor, Target};
+use i3t_agent::local::{Account, LogHub, Supervisor};
 use i3t_agent::node::{Outcome, Source};
 use i3t_agent::program::Program;
-use i3t_agent::state::StateDir;
+use i3t_agent::state::{DEFAULT_PORT, StateDir};
 use i3t_agent::{RESTART_EXIT_CODE, Version, local, selfcheck};
+use i3t_cli::texts::{self, texts};
+use i3t_cli::{Service, Target, commands};
 use i3t_lang::Lang;
-use i3t_lang::table::{Fields, Table};
 use i3t_update::SelfCheckFailure;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry, fmt, reload};
-
-use crate::texts::texts;
 
 /// 这个程序的版本号：报给 controller 的、`i3t --version` 显示的、更新时和发布清单比的都是它。
 ///
@@ -98,6 +94,10 @@ enum Command {
         count: u32,
     },
     Key,
+    Restart,
+    Down,
+    Up,
+    Leave,
     Tune {
         #[arg(long)]
         apply: bool,
@@ -194,6 +194,10 @@ fn command(lang: Lang) -> clap::Command {
                 .mut_arg("count", |arg| arg.help(h.ping_count).value_name(v.count))
         })
         .mut_subcommand("key", |sub| sub.about(h.key))
+        .mut_subcommand("restart", |sub| sub.about(h.restart))
+        .mut_subcommand("down", |sub| sub.about(h.down))
+        .mut_subcommand("up", |sub| sub.about(h.up))
+        .mut_subcommand("leave", |sub| sub.about(h.leave))
         .mut_subcommand("tune", |sub| sub.about(h.tune).mut_arg("apply", |arg| arg.help(h.tune_apply)))
         .mut_subcommand("network", |sub| {
             sub.about(h.network)
@@ -247,12 +251,13 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(dir) => dir,
         None => default_state_dir()?,
     };
-    // 问正在运行的节点的几个命令经本机接口问，普通用户打不开状态目录也行。
-    if let Command::Status | Command::Routes | Command::Ping { .. } = cli.command {
-        return ask_running_node(&dir, cli.command);
-    }
-    let state = StateDir::open(dir)?;
+    // 除了节点程序自己（`run`、`self-check`），别的命令都不打开状态目录：经本机 RPC 问节点程序、请它去做。
+    // 谁能做什么由它按调用者的账户决定，列在 `[local]` 里的普通用户不用提权。
+    let target = Target::new(&dir, VERSION, service_probe);
     match cli.command {
+        Command::Status => ask(commands::status(&target)),
+        Command::Routes => ask(commands::routes(&target)),
+        Command::Ping { node, count } => ask(commands::ping(&target, &node, count)),
         Command::Join { can_exit, can_relay, can_forward } => {
             let mut token = String::new();
             std::io::stdin().read_to_string(&mut token).context(t.read_token)?;
@@ -261,206 +266,126 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             if can_forward {
                 println!("{}", t.forward_by_admin);
             }
-            let options = JoinOptions { can_exit, can_relay };
-            let program = Program::detect(version)?;
-            let netmap = current_thread()?.block_on(join(&state, token, options, &program))?;
-            println!("{}", (t.joined)(&netmap.network.name));
-            let mut fields = Fields::new(2);
-            fields.add(t.node, netmap.me.name.clone());
-            fields.add(t.fqdn, format!("{}.{}", netmap.me.name, netmap.network.domain));
-            fields.add(t.virtual_ip, netmap.me.virtual_ip.to_string());
-            fields.add(t.config_file, state.config_path().display().to_string());
-            fields.print();
-            // 安装脚本装的 `i3t` 包装脚本在加入之后自己重启系统服务，这时不该再叫人去 `i3t run`。
-            match std::env::var("I3T_SERVICE") {
-                Ok(service) if !service.is_empty() => println!("{}", (t.start_service)(&service)),
-                _ => {
-                    // Windows 上装成了系统服务、加入的又是服务的那个状态目录：直接把服务启动起来。
-                    #[cfg(windows)]
-                    if runs_as_service(&state) {
-                        println!("{}", (t.start_service)(service::NAME));
-                        service::restart().context(texts().service.needs_admin)?;
-                        return Ok(ExitCode::SUCCESS);
-                    }
-                    println!("{}", t.start_with_run);
-                }
-            }
+            ask(commands::join(&target, token, can_exit, can_relay))
         }
-        #[cfg(windows)]
-        Command::Run { r#static, join_token_file, service: true } => {
-            return run_as_service(state, version, Start { r#static, join_token_file });
-        }
-        Command::Run { r#static, join_token_file, .. } => {
-            #[cfg(windows)]
-            if runs_as_service(&state) {
-                bail!((texts().service.run_is_service)(service::NAME));
-            }
-            let start = Start { r#static, join_token_file };
-            match run_core(&state, &version, start, &LogTo::Stderr, local::detect_supervisor(), shutdown_signal())? {
-                Outcome::Stopped => {}
-                // 程序文件换过了：请看护程序（systemd 之类）把进程重新拉起来。
-                Outcome::Restart => return Ok(ExitCode::from(RESTART_EXIT_CODE)),
-            }
-        }
-        Command::Set { setting, value } => {
-            let change = setting.change(&value)?;
-            if let Change::CanForward(_) = change {
-                println!("{}", t.forward_by_admin);
-                return Ok(ExitCode::SUCCESS);
-            }
-            Config::set(&state.config_path(), change)?;
-            println!("{}", (t.setting_set)(&setting.to_string(), &change.to_string()));
-            match change {
-                Change::Declare(_, true) => println!("{}", t.declare_hint),
-                Change::Profile(profile) => {
-                    // 无法读取上次保存的 netmap 时仅省略该提示。
-                    let chosen = state.netmap().ok().flatten().and_then(|netmap| netmap.me.profile);
-                    if let Some(chosen) = chosen.filter(|chosen| *chosen != profile) {
-                        println!("{}", (t.profile_chosen)(chosen.spelling()));
-                    }
-                }
-                Change::Network(false) | Change::Firewall(false) => {
-                    // 查询失败时按节点仍在运行处理：仅在确认无运行中节点时才清理残留规则。
-                    let running = current_thread()?.block_on(local::query(&Target::of(&state))).map_or(true, |live| live.is_some());
-                    network::after_switch_off(running);
-                }
-                Change::Declare(_, false)
-                | Change::CanForward(_)
-                | Change::RelayAddress(_)
-                | Change::ThroughputTests(_)
-                | Change::Network(true)
-                | Change::Firewall(true)
-                | Change::Mtu(_)
-                | Change::Offload(_) => {}
-            }
-        }
-        Command::Status | Command::Routes | Command::Ping { .. } => unreachable!("已在打开状态目录之前处理"),
-        Command::Key => println!("{}", state.key_or_generate()?.public()),
-        Command::Tune { apply } => {
-            let config = Config::load(&state.config_path())?;
-            tune(config.port, apply)?;
-        }
-        Command::Network { command: NetworkCommand::Status } => {
-            let live = current_thread()?.block_on(local::query(&Target::of(&state)))?;
-            network::status(&state, live.as_ref());
-        }
-        Command::Network { command: NetworkCommand::Cleanup } => unreachable!("Cleanup 已在打开状态目录之前处理"),
-        #[cfg(windows)]
-        Command::Service { .. } => unreachable!("Service 已在打开状态目录之前处理"),
+        Command::Set { setting, value } => ask(commands::set(&target, &setting.to_string(), &value)),
+        Command::Key => ask(commands::key(&target)),
+        Command::Restart => ask(commands::restart(&target)),
+        Command::Down => ask(commands::down(&target)),
+        Command::Up => ask(commands::up(&target)),
+        Command::Leave => ask(commands::leave(&target)),
+        Command::Local { command } => match command {
+            LocalCommand::Allow { account, operator } => ask(commands::local_allow(&target, &account.to_string(), operator)),
+            LocalCommand::Deny { account } => ask(commands::local_deny(&target, &account.to_string())),
+            LocalCommand::List => ask(commands::local_list(&target)),
+        },
         Command::Hosts { apply, remove } => {
             let action = match (apply, remove) {
                 (true, _) => HostsAction::Apply,
                 (false, true) => HostsAction::Remove,
                 (false, false) => HostsAction::Print,
             };
-            network::hosts(&state, action)?;
+            network::hosts(&target, action)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Tune { apply } => {
+            // 要保留的是节点的端口。问不到节点程序时（还没有装、没有运行）照默认的端口检查。
+            let port = current_thread()?.block_on(commands::settings(&target)).map_or_else(
+                |error| {
+                    eprintln!("i3t: {}", i3t_lang::current().chain(error.chain()));
+                    eprintln!("{}", (t.tune_default_port)(DEFAULT_PORT));
+                    DEFAULT_PORT
+                },
+                |settings| settings.port,
+            );
+            tune(port, apply)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Network { command: NetworkCommand::Status } => {
+            let (identity, live) = current_thread()?.block_on(commands::network(&target))?;
+            network::status(identity.network_cidr, live.as_ref());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Network { command: NetworkCommand::Cleanup } => unreachable!("Cleanup 已在前面处理"),
+        #[cfg(windows)]
+        Command::Service { .. } => unreachable!("Service 已在前面处理"),
+        #[cfg(windows)]
+        Command::Run { r#static, join_token_file, service: true } => {
+            run_as_service(StateDir::open(dir)?, version, Start { r#static, join_token_file })
+        }
+        Command::Run { r#static, join_token_file, .. } => {
+            let state = StateDir::open(dir)?;
+            #[cfg(windows)]
+            if runs_as_service(&state) {
+                bail!((texts().service.run_is_service)(service::NAME));
+            }
+            let start = Start { r#static, join_token_file };
+            Ok(match run_core(&state, &version, start, &LogTo::Stderr, local::detect_supervisor(), shutdown_signal())? {
+                Outcome::Stopped => ExitCode::SUCCESS,
+                // 程序文件换过了：请看护程序（systemd 之类）把进程重新拉起来。
+                Outcome::Restart => ExitCode::from(RESTART_EXIT_CODE),
+            })
         }
         Command::SelfCheck => {
+            let state = StateDir::open(dir)?;
             // 不初始化日志：调用它的旧程序把标准错误的最后一段当作失败的原因报给 controller，那里只该有原因本身。
             if let Err(failure) = current_thread()?.block_on(selfcheck::self_check(&state, &version)) {
                 eprintln!("{}", self_check_failure(&failure));
                 return Ok(ExitCode::FAILURE);
             }
             println!("{}", (t.self_check_passed)(&version.to_string()));
-        }
-        Command::Local { command } => change_local_access(&state, command)?,
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-/// `i3t status`、`i3t routes`、`i3t ping`：问正在运行的节点。
-///
-/// 经本机接口问，不需要能打开状态目录：普通用户列在 `[local]` 里就行。能打开时（root、运行节点的账户）照旧先显示本机的
-/// 配置，本机接口连不上时（问的是老的节点）还退回老的接口。
-fn ask_running_node(dir: &Path, command: Command) -> anyhow::Result<ExitCode> {
-    let t = &texts().ui;
-    let opened = StateDir::open(dir);
-    let state = opened.as_ref().ok();
-    let target = Target::new(dir, state);
-    let runtime = current_thread()?;
-    match command {
-        Command::Status => {
-            if let Some(state) = state {
-                show::local(state)?;
-            }
-            match (runtime.block_on(local::query(&target))?, state) {
-                (Some(live), Some(_)) => show::status(&live),
-                (Some(live), None) => {
-                    show::from_running_node(dir, &live);
-                    show::status(&live);
-                }
-                (None, Some(_)) => println!("\n{}", t.not_running),
-                (None, None) => println!("{}", t.not_running_here),
-            }
-        }
-        Command::Routes => match runtime.block_on(local::query(&target))? {
-            Some(live) => show::routes(&live),
-            None => bail!(t.routes_not_running),
-        },
-        Command::Ping { node, count } => match runtime.block_on(local::ping(&target, &node, count))? {
-            Some(report) => {
-                if !show::ping(&node, &report) {
-                    return Ok(ExitCode::FAILURE);
-                }
-            }
-            None => bail!(t.routes_not_running),
-        },
-        _ => unreachable!("只处理问正在运行的节点的命令"),
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-/// `i3t local allow`、`deny`、`list`：改、看 `config.toml` 的 `[local]`。
-fn change_local_access(state: &StateDir, command: LocalCommand) -> anyhow::Result<()> {
-    let t = &texts().local;
-    let path = state.config_path();
-    match command {
-        LocalCommand::Allow { account, operator } => {
-            // 写错的名字不写进去：写进去了也不起作用，还不容易看出来。
-            if local::resolve(&account)?.is_none() {
-                bail!((t.unresolved)(&account.to_string()));
-            }
-            let role = if operator { Role::Operator } else { Role::Reader };
-            Config::allow_local(&path, &account, role)?;
-            println!("{}", (t.allowed)(&account.to_string(), role_name(role)));
-            println!("{}", t.restart);
-        }
-        LocalCommand::Deny { account } => {
-            if Config::deny_local(&path, &account)? {
-                println!("{}", (t.denied)(&account.to_string()));
-                println!("{}", t.restart);
-            } else {
-                println!("{}", (t.not_listed)(&account.to_string()));
-            }
-        }
-        LocalCommand::List => {
-            let config = Config::load(&path)?;
-            let mut table = Table::new(&t.header);
-            for (role, entries) in [(Role::Operator, &config.local.operators), (Role::Reader, &config.local.readers)] {
-                for entry in entries {
-                    let resolved = entry.parse().ok().and_then(|account| local::resolve(&account).ok().flatten());
-                    table.row(vec![entry.clone(), role_name(role).to_owned(), resolved.unwrap_or_else(|| t.unresolvable.to_owned())]);
-                }
-            }
-            println!("{}", t.always);
-            if table.is_empty() {
-                println!("{}", t.empty)
-            } else {
-                table.print()
-            }
-            println!("{}: {}", t.endpoint, Endpoint::of(state.path()));
+            Ok(ExitCode::SUCCESS)
         }
     }
-    Ok(())
 }
 
-/// 角色在配置文件和命令行上的写法。
-fn role_name(role: Role) -> &'static str {
-    match role {
-        Role::Reader => "reader",
-        Role::Operator => "operator",
-        Role::Admin => "admin",
-        Role::Unknown => "unknown",
+/// 做一个经本机 RPC 的命令：它只有一两次往返，一个单线程的运行时就够。
+fn ask(command: impl Future<Output = anyhow::Result<ExitCode>>) -> anyhow::Result<ExitCode> {
+    current_thread()?.block_on(command)
+}
+
+/// 问服务管理器 ice3tier 的系统服务怎么样：连不上系统服务的本机 RPC 时，据此说清楚是没装、停着，还是别的。
+/// 谁都问得了，不用提权。问不到时是 [`Service::Unknown`]。
+fn service_probe() -> Service {
+    #[cfg(windows)]
+    {
+        service::probe()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // `LoadState=not-found` 是没有这个单元；`ActiveState` 说它在不在运行。
+        let Ok(shown) = std::process::Command::new("systemctl").args(["show", "i3t.service", "--property=LoadState,ActiveState"]).output()
+        else {
+            return Service::Unknown;
+        };
+        if !shown.status.success() {
+            return Service::Unknown;
+        }
+        let shown = String::from_utf8_lossy(&shown.stdout);
+        let property = |name: &str| shown.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix('=')).map(str::trim);
+        match (property("LoadState"), property("ActiveState")) {
+            (Some("not-found" | "masked"), _) => Service::NotInstalled,
+            (Some(_), Some("active" | "activating" | "reloading")) => Service::Running,
+            (Some(_), Some(_)) => Service::Stopped,
+            _ => Service::Unknown,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(printed) = std::process::Command::new("launchctl").args(["print", "system/com.github.fuqiuluo.ice3tier"]).output() else {
+            return Service::Unknown;
+        };
+        if !printed.status.success() {
+            // 没有这个服务时它说 "Could not find service"；别的失败说不清。
+            let said = String::from_utf8_lossy(&printed.stderr);
+            return if said.contains("Could not find service") { Service::NotInstalled } else { Service::Unknown };
+        }
+        let running = String::from_utf8_lossy(&printed.stdout).lines().any(|line| line.trim() == "state = running");
+        if running { Service::Running } else { Service::Stopped }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Service::Unknown
     }
 }
 
