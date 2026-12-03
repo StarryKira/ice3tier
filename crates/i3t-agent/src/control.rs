@@ -79,7 +79,7 @@ pub async fn enroll(controller: &ControllerInfo, key: &NodeKey, secret: &str, he
         Some(ToNode::Rejected { reason, cause }) => {
             // controller 的原话是中文的；带了原因的代码时按这个程序的语言说。
             let reason = cause.map_or(reason, |cause| (i3t_lang::current().codes().reject_cause)(cause).to_owned());
-            bail!((said.enroll_rejected)(&reason))
+            Err(crate::join::JoinRefusal::Rejected((said.enroll_rejected)(&reason)).into())
         }
         Some(ToNode::TryLater { reason }) => bail!((said.enroll_try_later)(&reason)),
         Some(other) => {

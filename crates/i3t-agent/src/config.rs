@@ -18,7 +18,7 @@ use i3t_model::netmap::Profile;
 use serde::Deserialize;
 
 use crate::local::{Account, Role};
-use crate::texts::texts;
+use crate::texts::{Texts, texts};
 
 /// 配置文件内容有误（语法错误、存在未识别的配置项或取值无效）。与读取文件失败区分处理：内容有误时重复重启也无法恢复。
 #[derive(Debug, thiserror::Error)]
@@ -107,36 +107,54 @@ impl Config {
     ///
     /// 文件读写失败，或现有内容无法解析。
     pub fn set(path: &Path, change: Change) -> anyhow::Result<()> {
-        if let Change::CanForward(_) = change {
+        Self::apply(path, &[change])
+    }
+
+    /// 一次修改配置文件中的几项，保留原有注释和排版，只写一次文件。文件不存在时先写出模板。
+    ///
+    /// 改完之后整份配置要是合法的，否则不写。只有一种例外：文件本来就不合法（里面别的地方有错）时照样写进去。
+    /// 这样才能一项一项地把它修好，修不好也不比原来更坏。
+    ///
+    /// # Errors
+    ///
+    /// 文件读写失败，文件不是合法的 TOML，或者改完之后原来合法的配置变得不合法。
+    pub fn apply(path: &Path, changes: &[Change]) -> anyhow::Result<()> {
+        if changes.iter().all(|change| matches!(change, Change::CanForward(_))) {
             return Ok(());
         }
         crate::state::ensure_not_reparse_or_symlink(path).with_context(|| (texts().read_config)(path))?;
         Self::write_template_if_missing(path)?;
         let text = fs::read_to_string(path).with_context(|| (texts().read_config)(path))?;
         let mut document: toml_edit::DocumentMut =
-            text.parse().map_err(|err| anyhow::anyhow!("{err}")).with_context(|| (texts().config_error)(path))?;
-        let (section, key) = change.setting().key();
-        // 文件里还没有这一节（更早的版本写的、手写的）：加成一节。直接按下标写会写成一行 `节 = { 键 = 值 }`。
-        if document.get(section).is_none() && change != Change::RelayAddress(None) {
-            document[section] = toml_edit::table();
-        }
-        match change {
-            Change::Declare(_, on) | Change::ThroughputTests(on) | Change::Network(on) | Change::Firewall(on) | Change::Offload(on) => {
-                document[section][key] = toml_edit::value(on);
+            text.parse().map_err(|err| InvalidConfig(format!("{err}"))).with_context(|| (texts().config_error)(path))?;
+        for &change in changes {
+            let (section, key) = change.setting().key();
+            // 文件里还没有这一节（更早的版本写的、手写的）：加成一节。直接按下标写会写成一行 `节 = { 键 = 值 }`。
+            if document.get(section).is_none() && !matches!(change, Change::RelayAddress(None) | Change::CanForward(_)) {
+                document[section] = toml_edit::table();
             }
-            Change::CanForward(_) => {}
-            Change::Profile(profile) => document[section][key] = toml_edit::value(profile.spelling()),
-            Change::Mtu(mtu) => document[section][key] = toml_edit::value(i64::from(mtu)),
-            Change::RelayAddress(Some(address)) => document[section][key] = toml_edit::value(address.to_string()),
-            Change::RelayAddress(None) => {
-                if let Some(table) = document.get_mut(section).and_then(toml_edit::Item::as_table_like_mut) {
-                    table.remove(key);
+            match change {
+                Change::Declare(_, on) | Change::ThroughputTests(on) | Change::Network(on) | Change::Firewall(on) | Change::Offload(on) => {
+                    document[section][key] = toml_edit::value(on);
+                }
+                Change::CanForward(_) => {}
+                Change::Profile(profile) => document[section][key] = toml_edit::value(profile.spelling()),
+                Change::Mtu(mtu) => document[section][key] = toml_edit::value(i64::from(mtu)),
+                Change::RelayAddress(Some(address)) => document[section][key] = toml_edit::value(address.to_string()),
+                Change::RelayAddress(None) => {
+                    if let Some(table) = document.get_mut(section).and_then(toml_edit::Item::as_table_like_mut) {
+                        table.remove(key);
+                    }
                 }
             }
         }
         let updated = document.to_string();
-        // 修改后整体校验一遍，避免写入无法解析的配置。
-        Self::parse(&updated).with_context(|| (texts().config_error)(path))?;
+        // 修改后整体校验一遍，避免把原来能用的配置写成不能用的。
+        if let Err(error) = Self::parse(&updated)
+            && Self::parse(&text).is_ok()
+        {
+            return Err(error).with_context(|| (texts().config_error)(path));
+        }
         fs::write(path, updated).with_context(|| (texts().write_config)(path))
     }
 
@@ -374,10 +392,15 @@ impl Setting {
     ///
     /// 值的写法不对。
     pub fn change(self, value: &str) -> anyhow::Result<Change> {
+        self.change_in(value, texts())
+    }
+
+    /// 同 [`change`](Self::change)，出错的说明用 `t` 的语言：本机 RPC 的客户端要的语言不一定是这个进程的。
+    pub(crate) fn change_in(self, value: &str, t: &Texts) -> anyhow::Result<Change> {
         let switch = || match value {
             "on" => Ok(true),
             "off" => Ok(false),
-            other => Err(anyhow::anyhow!((texts().not_a_switch)(other))),
+            other => Err(anyhow::anyhow!((t.not_a_switch)(other))),
         };
         Ok(match self {
             Self::Declare(capability) => Change::Declare(capability, switch()?),
@@ -388,15 +411,15 @@ impl Setting {
             Self::Offload => Change::Offload(switch()?),
             Self::Mtu => match value.parse::<u16>() {
                 Ok(mtu) if i3t_vnet::MTU_RANGE.contains(&mtu) => Change::Mtu(mtu),
-                Ok(_) | Err(_) => bail!((texts().bad_mtu)(value)),
+                Ok(_) | Err(_) => bail!((t.bad_mtu)(value)),
             },
-            Self::Profile => Change::Profile(value.parse().map_err(|_| anyhow::anyhow!((texts().unknown_profile)(value)))?),
+            Self::Profile => Change::Profile(value.parse().map_err(|_| anyhow::anyhow!((t.unknown_profile)(value)))?),
             Self::RelayAddress => match value {
                 "off" => Change::RelayAddress(None),
                 text => {
-                    let address: SocketAddr = text.parse().map_err(|_| anyhow::anyhow!((texts().bad_relay_address)(text)))?;
+                    let address: SocketAddr = text.parse().map_err(|_| anyhow::anyhow!((t.bad_relay_address)(text)))?;
                     if !is_relay_address(address) {
-                        bail!((texts().bad_relay_address)(text));
+                        bail!((t.bad_relay_address)(text));
                     }
                     Change::RelayAddress(Some(address))
                 }
@@ -411,7 +434,16 @@ impl FromStr for Setting {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+        Self::parse_in(s, texts())
+    }
+}
+
+impl Setting {
+    /// 读命令行上的写法，出错的说明用 `t` 的语言。
+    pub(crate) fn parse_in(text: &str, t: &Texts) -> anyhow::Result<Self> {
+        match text {
+            "can-exit" => Ok(Self::Declare(Capability::Exit)),
+            "can-relay" => Ok(Self::Declare(Capability::Relay)),
             "can-forward" => Ok(Self::CanForward),
             "relay-address" => Ok(Self::RelayAddress),
             "throughput-tests" => Ok(Self::ThroughputTests),
@@ -420,7 +452,7 @@ impl FromStr for Setting {
             "firewall" => Ok(Self::Firewall),
             "mtu" => Ok(Self::Mtu),
             "offload" => Ok(Self::Offload),
-            other => other.parse().map(Self::Declare).map_err(|_| anyhow::anyhow!((texts().unknown_setting)(other))),
+            other => Err(anyhow::anyhow!((t.unknown_setting)(other))),
         }
     }
 }
@@ -846,6 +878,48 @@ mod tests {
         fs::write(&path, "port = = 1\n").unwrap();
         assert!(Config::set_declared(&path, Capability::Exit, true).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "port = = 1\n");
+    }
+
+    #[test]
+    fn several_changes_are_written_together_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Config::apply(&path, &[Change::Mtu(1300), Change::Declare(Capability::Exit, true), Change::CanForward(true)]).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!((config.network.mtu, config.declare.exit), (1300, true));
+        // 改完之后不合法的（relay 地址和代理的地址没有关系，这里拿端口 0 的声明地址举例）整个不写。
+        let before = fs::read_to_string(&path).unwrap();
+        let bad = Change::RelayAddress(Some("0.0.0.0:0".parse().unwrap()));
+        assert!(Config::apply(&path, &[Change::Mtu(1400), bad]).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before, "一项也没有写");
+        Config::apply(&path, &[Change::CanForward(false)]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), before, "不再起作用的那一项什么也不写");
+    }
+
+    #[test]
+    fn a_file_that_was_already_invalid_can_be_repaired_one_item_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "port = 0\n\n[network]\nmtu = 99999\n").unwrap();
+        assert!(Config::load(&path).is_err());
+        Config::apply(&path, &[Change::Mtu(1400)]).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("mtu = 1400"), "写进去了，虽然 port 还是错的");
+        assert!(Config::load(&path).is_err());
+        // 不是 TOML 的文件改不了。
+        fs::write(&path, "port = = 1\n").unwrap();
+        let error = Config::apply(&path, &[Change::Mtu(1400)]).unwrap_err();
+        assert!(error.chain().any(|cause| cause.is::<InvalidConfig>()), "{error:#}");
+    }
+
+    #[test]
+    fn settings_are_read_in_the_language_of_whoever_asks() {
+        let (zh, en) = (crate::texts::texts_in(i3t_lang::Lang::ZhCn), crate::texts::texts_in(i3t_lang::Lang::English));
+        assert_eq!(Setting::parse_in("can-relay", en).unwrap(), Setting::Declare(Capability::Relay));
+        assert_eq!(Setting::parse_in("mtu", zh).unwrap().change_in("1400", zh).unwrap(), Change::Mtu(1400));
+        let said = |t| Setting::parse_in("warp", t).unwrap_err().to_string();
+        assert!(i3t_lang::cli::has_chinese(&said(zh)) && !i3t_lang::cli::has_chinese(&said(en)));
+        let said = |t| Setting::Network.change_in("maybe", t).unwrap_err().to_string();
+        assert!(i3t_lang::cli::has_chinese(&said(zh)) && !i3t_lang::cli::has_chinese(&said(en)));
     }
 
     #[test]

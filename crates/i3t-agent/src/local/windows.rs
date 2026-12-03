@@ -247,16 +247,21 @@ mod tests {
 
     use super::*;
     use crate::local::access::Access;
+    use crate::local::server::{Asked, Refusal};
 
     struct Quiet;
 
     impl Backend for Quiet {
-        fn status(&self) -> LiveStatus {
-            LiveStatus { version: "windows-test".into(), ..LiveStatus::default() }
+        fn status(&self) -> Option<LiveStatus> {
+            Some(LiveStatus { version: "windows-test".into(), ..LiveStatus::default() })
         }
 
-        fn ping(&self, _peer: String, _count: u32) -> impl Future<Output = PingReport> + Send + 'static {
-            std::future::ready(PingReport::default())
+        fn ping(&self, _peer: String, _count: u32) -> impl Future<Output = Option<PingReport>> + Send + 'static {
+            std::future::ready(Some(PingReport::default()))
+        }
+
+        fn ask(&self, asked: Asked) -> impl Future<Output = Result<serde_json::Value, Refusal>> + Send + 'static {
+            std::future::ready(Ok(serde_json::Value::String(asked.method)))
         }
     }
 

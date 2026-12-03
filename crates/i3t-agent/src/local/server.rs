@@ -5,30 +5,36 @@
 //! - 读的一侧按顺序读请求，调用交给各自的任务去做（`ping` 要几秒），应答做完就排进发件箱，可以不按顺序回。
 //! - 写的一侧只有一个，从发件箱里取。应答和错误按先后排队；订阅推送的每个订阅只留最新的一份，客户端读得慢时
 //!   旧的直接换成新的，不排队。
+//!   日志一条一条地推，每个订阅最多排 [`STREAM_DEPTH`] 条，满了就让推它的任务等着（广播那边自己会丢、会计数）。
 //! - 还没写出去的应答（含正在做的调用）到了 [`MAX_PENDING`] 就先不读新的请求：只发不读的客户端撑不大 Core 的内存。
-//! - Core 停止或者要重启时，订阅了 `state` 的先收到新的状态，然后每条连接收到 `bye`，最多等 [`BYE_TIMEOUT`] 写出去。
+//! - Core 的进程要退出时（停止，或者更新换了程序），订阅了 `state` 的先收到新的状态，然后每条连接收到 `bye`，
+//!   最多等 [`BYE_TIMEOUT`] 写出去。节点在进程内重启时连接不断。
+//!
+//! 这里只管协议：`status`、`ping`、`state` 和订阅在这里答，别的方法（加入网络、改设置……）交给 [`Backend::ask`]。
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use i3t_lang::Lang;
 use i3t_local::frame;
 use i3t_model::local::{
-    API, Bye, ByeReason, Call, CoreState, ErrorCode, Failure, HELLO_TIMEOUT_SECS, LiveStatus, MAX_REQUEST_LEN, MAX_RESPONSE_LEN,
-    PING_MAX_COUNT, PingParams, PingReport, Refused, Role, STATUS_DEFAULT_INTERVAL_MS, STATUS_INTERVAL_MS, StatusParams, Subscribe,
-    Supervisor, ToClient, ToCore, Unsubscribe, Welcome, cap, method, topic,
+    API, Bye, ByeReason, Call, CoreState, ErrorCode, Failure, HELLO_TIMEOUT_SECS, LOG_BACKLOG_MAX, LiveStatus, LogLine, LogParams,
+    MAX_REQUEST_LEN, MAX_RESPONSE_LEN, PING_MAX_COUNT, PingParams, PingReport, Refused, RestartReason, Role, STATUS_DEFAULT_INTERVAL_MS,
+    STATUS_INTERVAL_MS, StatusParams, Subscribe, Supervisor, ToClient, ToCore, Unsubscribe, Welcome, cap, method, topic,
 };
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use super::access::{Access, Identity};
+use super::log::{self, LogHub};
 use crate::texts::{Texts, texts_in};
 
 /// 同时最多这么多条连接（含还在握手的）。
@@ -39,6 +45,8 @@ pub(crate) const MAX_PER_ACCOUNT: usize = 16;
 const MAX_PENDING: usize = 32;
 /// 一条连接上最多这么多个订阅。
 const MAX_SUBSCRIPTIONS: usize = 16;
+/// 一条一条推的订阅（日志）最多排这么多条没写出去的。
+const STREAM_DEPTH: usize = 64;
 /// `ping` 的节点最长这么多字节：节点名、全名、虚拟 IP 都远远短于它。
 const MAX_PEER_LEN: usize = 255;
 /// 告别（和拒绝）最多等这么久写出去，客户端还不读就断开。
@@ -47,19 +55,39 @@ pub(crate) const BYE_TIMEOUT: Duration = Duration::from_secs(1);
 /// 取对端身份：拿着连接同步地取出系统给的编号，再（可能要查账户数据库）异步地查清是谁。参数说要不要查所在的组。
 pub(crate) type Identify<S> = Box<dyn FnOnce(&S, bool) -> Pin<Box<dyn Future<Output = io::Result<Identity>> + Send>> + Send>;
 
-/// Core 能回答的问题。运行着的节点是一种，测试里是假的。
+/// 一个出错的请求：代码和说明。
+pub(crate) type Refusal = (ErrorCode, String);
+
+/// 一次要 Core 去做的调用：`status`、`ping`、`state` 之外的方法。角色已经查过了。
+pub(crate) struct Asked {
+    pub(crate) method: String,
+    pub(crate) params: Value,
+    /// 谁在调用，记日志用。
+    pub(crate) who: String,
+    /// 出错的说明用的语言。
+    pub(crate) t: &'static Texts,
+}
+
+/// Core 能回答的问题。真的那个在 [`daemon`](crate::daemon) 里，测试里是假的。
 pub(crate) trait Backend: Send + Sync + 'static {
-    fn status(&self) -> LiveStatus;
-    fn ping(&self, peer: String, count: u32) -> impl Future<Output = PingReport> + Send + 'static;
+    /// 运行着的节点现在的样子。节点没有在运行时是 `None`。
+    fn status(&self) -> Option<LiveStatus>;
+    /// 在到 `peer` 的连接上量 `count` 个往返。节点没有在运行时是 `None`。
+    fn ping(&self, peer: String, count: u32) -> impl Future<Output = Option<PingReport>> + Send + 'static;
+    /// 别的方法。结果是应答里的 `value`。
+    fn ask(&self, asked: Asked) -> impl Future<Output = Result<Value, Refusal>> + Send + 'static;
 }
 
 /// 一个 Core 的本机 RPC。
 pub(crate) struct Server<B> {
     backend: B,
-    access: Access,
+    /// `[local]` 解析出来的。`local.allow`、`local.deny` 和重读配置时换成新的，已经连着的连接保持握手时定下的角色。
+    access: RwLock<Access>,
     version: String,
     supervisor: Option<Supervisor>,
     state: watch::Receiver<CoreState>,
+    /// 日志的集散处；没有时不支持订阅 `log`。
+    logs: Option<Arc<LogHub>>,
     counts: Arc<Counts>,
 }
 
@@ -129,7 +157,31 @@ impl<B: Backend> Server<B> {
         supervisor: Option<Supervisor>,
         state: watch::Receiver<CoreState>,
     ) -> Self {
-        Self { backend, access, version, supervisor, state, counts: Arc::default() }
+        Self { backend, access: RwLock::new(access), version, supervisor, state, logs: None, counts: Arc::default() }
+    }
+
+    /// 支持订阅 `log`，日志从 `logs` 来。
+    pub(crate) fn with_logs(mut self, logs: Option<Arc<LogHub>>) -> Self {
+        self.logs = logs;
+        self
+    }
+
+    /// 换一份访问规则。之后握手的连接按它来。
+    pub(crate) fn set_access(&self, access: Access) {
+        *self.access.write().unwrap_or_else(PoisonError::into_inner) = access;
+    }
+
+    fn role_of(&self, who: &Identity) -> Option<Role> {
+        self.access.read().unwrap_or_else(PoisonError::into_inner).role(who)
+    }
+
+    /// 握手时说的可选功能。
+    fn caps(&self) -> Vec<String> {
+        let mut caps = vec![cap::SUBSCRIBE, cap::SET, cap::JOIN, cap::LOCAL];
+        if self.logs.is_some() {
+            caps.push(cap::LOG);
+        }
+        caps.into_iter().map(str::to_owned).collect()
     }
 
     /// 刚接受的连接占一个名额；已经有 [`MAX_CONNECTIONS`] 条时是 `None`。
@@ -161,7 +213,7 @@ impl<B: Backend> Server<B> {
 
     /// 握手要不要查对端所在的组：`[local]` 里写了组才要。
     fn wants_groups(&self) -> bool {
-        self.access.has_groups()
+        self.access.read().unwrap_or_else(PoisonError::into_inner).has_groups()
     }
 }
 
@@ -205,7 +257,7 @@ where
             return;
         }
     };
-    let Some(role) = server.access.role(&who) else {
+    let Some(role) = server.role_of(&who) else {
         tracing::warn!(who = %who.display, client = %hello.client, "本机接口：拒绝了没有获准的账户（可用 i3t local allow 授权）");
         refuse(&mut stream, ErrorCode::Unauthorized, (t.rpc.unauthorized)(&who.display), None).await;
         return;
@@ -220,11 +272,11 @@ where
         refuse(&mut stream, ErrorCode::Busy, t.rpc.busy.to_owned(), None).await;
         return;
     }
-    let state = *server.state.borrow();
+    let state = server.state.borrow().clone();
     let welcome = ToClient::Welcome(Welcome {
         api: API,
         version: server.version.clone(),
-        caps: vec![cap::SUBSCRIBE.to_owned()],
+        caps: server.caps(),
         role,
         state,
         supervisor: server.supervisor,
@@ -251,7 +303,7 @@ where
     let mut states = server.state.clone();
     let closing = async move {
         loop {
-            if let Some(reason) = bye_reason(*states.borrow_and_update()) {
+            if let Some(reason) = bye_reason(&states.borrow_and_update()) {
                 return reason;
             }
             if states.changed().await.is_err() {
@@ -275,12 +327,12 @@ where
     tracing::debug!(who = %session.who.display, "本机接口：连接结束");
 }
 
-/// 这个状态要不要向客户端告别。
-fn bye_reason(state: CoreState) -> Option<ByeReason> {
+/// 这个阶段要不要向客户端告别：只有进程要退出时才要。节点在进程内重启（改了设置、刚加入……）时连接留着。
+fn bye_reason(state: &CoreState) -> Option<ByeReason> {
     match state {
         CoreState::Stopping => Some(ByeReason::Stopping),
-        CoreState::Restarting { .. } => Some(ByeReason::Restarting),
-        CoreState::Running | CoreState::Unjoined | CoreState::Revoked | CoreState::Rejected | CoreState::Unknown => None,
+        CoreState::Restarting { reason: RestartReason::Update } => Some(ByeReason::Restarting),
+        _ => None,
     }
 }
 
@@ -309,9 +361,6 @@ struct Session<B> {
     /// 还没写出去的应答的名额。
     permits: Arc<Semaphore>,
 }
-
-/// 一个出错的请求：代码和说明。
-type Refusal = (ErrorCode, String);
 
 impl<B: Backend> Session<B> {
     async fn read_loop<R: AsyncRead + Unpin>(self: Arc<Self>, mut reader: R) {
@@ -358,26 +407,26 @@ impl<B: Backend> Session<B> {
     /// 读懂一帧。读不懂时是要回的错误。
     fn parse(&self, frame: &[u8]) -> Result<ToCore, Failure> {
         let rpc = &self.t.rpc;
-        let bad_frame = || Failure { id: None, code: ErrorCode::BadFrame, message: rpc.bad_frame.to_owned() };
+        let bad_frame = || Failure { id: None, code: ErrorCode::BadFrame, message: rpc.bad_frame.to_owned(), state: None };
         let value: Value = serde_json::from_slice(frame).map_err(|_| bad_frame())?;
         let Some(kind) = value.get("type").and_then(Value::as_str).map(str::to_owned) else { return Err(bad_frame()) };
         let id = value.get("id").and_then(Value::as_u64);
         if !ToCore::TYPES.contains(&kind.as_str()) {
-            return Err(Failure { id, code: ErrorCode::UnknownMessage, message: (rpc.unknown_message)(&kind) });
+            return Err(Failure { id, code: ErrorCode::UnknownMessage, message: (rpc.unknown_message)(&kind), state: None });
         }
         serde_json::from_value(value).map_err(|error| Failure {
             id,
             code: ErrorCode::BadRequest,
             message: (rpc.bad_request)(&error.to_string()),
+            state: None,
         })
     }
 
     fn call(self: &Arc<Self>, call: Call, permit: OwnedSemaphorePermit, tasks: &mut JoinSet<()>) {
         let Call { id, method, params } = call;
         let rpc = &self.t.rpc;
-        let needed = match method.as_str() {
-            method::STATUS | method::PING | method::STATE => Role::Reader,
-            _ => return self.fail(Some(id), (ErrorCode::UnknownMethod, (rpc.unknown_method)(&method)), permit),
+        let Some(needed) = method::role(&method) else {
+            return self.fail(Some(id), (ErrorCode::UnknownMethod, (rpc.unknown_method)(&method)), permit);
         };
         if !self.role.allows(needed) {
             return self.fail(Some(id), (ErrorCode::Unauthorized, (rpc.forbidden)(&method)), permit);
@@ -401,9 +450,12 @@ impl<B: Backend> Session<B> {
     async fn answer(&self, id: u64, method: &str, params: Value) -> Result<Vec<u8>, Refusal> {
         let rpc = &self.t.rpc;
         match method {
-            method::STATUS => self.result(id, &self.server.backend.status()),
+            method::STATUS => match self.server.backend.status() {
+                Some(status) => self.result(id, &status),
+                None => Err(self.wrong_state(method)),
+            },
             method::STATE => {
-                let state = *self.server.state.borrow();
+                let state = self.server.state.borrow().clone();
                 self.result(id, &state)
             }
             method::PING => {
@@ -416,11 +468,22 @@ impl<B: Backend> Session<B> {
                     return Err((ErrorCode::BadRequest, (self.t.bad_peer)(&params.peer)));
                 }
                 tracing::info!(who = %self.who.display, peer = %params.peer, count = params.count, "本机接口：ping");
-                let report = self.server.backend.ping(params.peer, params.count).await;
-                self.result(id, &report)
+                match self.server.backend.ping(params.peer, params.count).await {
+                    Some(report) => self.result(id, &report),
+                    None => Err(self.wrong_state(method)),
+                }
             }
-            other => Err((ErrorCode::UnknownMethod, (rpc.unknown_method)(other))),
+            other => {
+                let asked = Asked { method: other.to_owned(), params, who: self.who.display.clone(), t: self.t };
+                let value = self.server.backend.ask(asked).await?;
+                self.result(id, &value)
+            }
         }
+    }
+
+    /// 这个方法在 Core 现在的阶段用不了。
+    fn wrong_state(&self, method: &str) -> Refusal {
+        (ErrorCode::WrongState, (self.t.rpc.wrong_state)(method, self.server.state.borrow().spelling()))
     }
 
     fn result<T: Serialize>(&self, id: u64, value: &T) -> Result<Vec<u8>, Refusal> {
@@ -440,15 +503,17 @@ impl<B: Backend> Session<B> {
     fn subscribe(self: &Arc<Self>, subscribe: Subscribe, open: usize, tasks: &mut JoinSet<()>) -> Result<AbortHandle, Refusal> {
         let Subscribe { id, topic, params } = subscribe;
         let rpc = &self.t.rpc;
-        let needed = match topic.as_str() {
-            topic::STATUS | topic::STATE => Role::Reader,
-            _ => return Err((ErrorCode::UnknownTopic, (rpc.unknown_topic)(&topic))),
+        let Some(needed) = topic::role(&topic) else {
+            return Err((ErrorCode::UnknownTopic, (rpc.unknown_topic)(&topic)));
         };
         if !self.role.allows(needed) {
             return Err((ErrorCode::Unauthorized, (rpc.forbidden)(&topic)));
         }
         if open >= MAX_SUBSCRIPTIONS {
             return Err((ErrorCode::BadRequest, (rpc.too_many_subscriptions)(MAX_SUBSCRIPTIONS)));
+        }
+        if topic == topic::LOG {
+            return self.subscribe_log(id, params, tasks);
         }
         let every = if topic == topic::STATUS {
             let params: StatusParams = if params.is_null() {
@@ -477,22 +542,88 @@ impl<B: Backend> Session<B> {
         })
     }
 
+    /// 开始订阅日志。
+    fn subscribe_log(self: &Arc<Self>, id: u64, params: Value, tasks: &mut JoinSet<()>) -> Result<AbortHandle, Refusal> {
+        let rpc = &self.t.rpc;
+        let Some(logs) = &self.server.logs else {
+            return Err((ErrorCode::UnknownTopic, (rpc.unknown_topic)(topic::LOG)));
+        };
+        let params: LogParams = if params.is_null() {
+            LogParams::default()
+        } else {
+            serde_json::from_value(params).map_err(|error| (ErrorCode::BadRequest, (rpc.bad_request)(&error.to_string())))?
+        };
+        let level = params.level.as_deref().unwrap_or("info");
+        let Some(finest) = log::rank(level) else {
+            return Err((ErrorCode::BadRequest, (rpc.log_level)(level)));
+        };
+        if !self.claim(id) {
+            return Err((ErrorCode::BadRequest, (rpc.id_in_use)(id)));
+        }
+        tracing::info!(who = %self.who.display, level, "本机接口：订阅日志");
+        let (backlog, live) = logs.subscribe(params.backlog.unwrap_or(0).min(LOG_BACKLOG_MAX));
+        Ok(tasks.spawn(Arc::clone(self).push_log(id, finest, backlog, live)))
+    }
+
     async fn push_status(self: Arc<Self>, id: u64, every: Duration) {
         let mut ticks = tokio::time::interval(every);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticks.tick().await;
-            let status = self.server.backend.status();
-            self.event(id, topic::STATUS, &status);
+            // 节点没有在运行时不推：客户端从 `state` 知道它在哪个阶段，回到 `running` 之后接着推。
+            if let Some(status) = self.server.backend.status() {
+                self.event(id, topic::STATUS, &status);
+            }
+        }
+    }
+
+    /// 先补发 `backlog`，然后推之后的每一条。客户端读得慢时在 [`Outbox::stream`] 上等着，落下的由广播丢掉，
+    /// 丢了几条写在下一条里。
+    async fn push_log(
+        self: Arc<Self>,
+        id: u64,
+        finest: u8,
+        backlog: Vec<Arc<LogLine>>,
+        mut live: tokio::sync::broadcast::Receiver<Arc<LogLine>>,
+    ) {
+        let wanted = |line: &LogLine| log::rank(&line.level).is_some_and(|rank| rank <= finest);
+        for line in backlog.iter().filter(|line| wanted(line)) {
+            self.log_line(id, line, 0).await;
+        }
+        let mut dropped = 0;
+        loop {
+            match live.recv().await {
+                Ok(line) if wanted(&line) => {
+                    self.log_line(id, &line, std::mem::take(&mut dropped)).await;
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(missed)) => dropped += missed,
+                Err(RecvError::Closed) => return,
+            }
+        }
+    }
+
+    async fn log_line(&self, id: u64, line: &LogLine, dropped: u64) {
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename = "event")]
+        struct Out<'a> {
+            id: u64,
+            topic: &'a str,
+            value: LogLine,
+        }
+        let value = LogLine { dropped, ..line.clone() };
+        // 写不成一帧的不推，也不记日志：记了又是一条要推的日志。
+        if let Ok(frame) = frame::encode(&Out { id, topic: topic::LOG, value }, MAX_RESPONSE_LEN) {
+            self.outbox.stream(id, frame).await;
         }
     }
 
     async fn push_state(self: Arc<Self>, id: u64) {
         let mut states = self.server.state.clone();
         loop {
-            let state = *states.borrow_and_update();
+            let state = states.borrow_and_update().clone();
             // 要告别的状态由 `farewell` 推，保证在 `bye` 之前、只推一次。
-            if bye_reason(state).is_some() {
+            if bye_reason(&state).is_some() {
                 return;
             }
             self.event(id, topic::STATE, &state);
@@ -519,7 +650,7 @@ impl<B: Backend> Session<B> {
 
     /// 告别：订阅了 `state` 的先收到新的状态，然后是 `bye`。
     fn farewell(&self, reason: ByeReason) {
-        let state = *self.server.state.borrow();
+        let state = self.server.state.borrow().clone();
         let subscribed: Vec<u64> = lock(&self.state_subscriptions).iter().copied().collect();
         for id in subscribed {
             self.event(id, topic::STATE, &state);
@@ -539,7 +670,9 @@ impl<B: Backend> Session<B> {
     }
 
     fn fail(&self, id: Option<u64>, (code, message): Refusal, permit: OwnedSemaphorePermit) {
-        self.send(&ToClient::Error(Failure { id, code, message }), permit);
+        // 阶段不对时带上现在的阶段：客户端据此说清楚该先做什么。
+        let state = (code == ErrorCode::WrongState).then(|| self.server.state.borrow().clone());
+        self.send(&ToClient::Error(Failure { id, code, message, state }), permit);
     }
 
     fn send(&self, message: &ToClient, permit: OwnedSemaphorePermit) {
@@ -555,6 +688,8 @@ impl<B: Backend> Session<B> {
 struct Outbox {
     pending: Mutex<Pending>,
     wake: Notify,
+    /// 一条一条推的订阅写出去一条时通知：等着排队的可以再放一条。
+    room: Notify,
 }
 
 #[derive(Default)]
@@ -563,6 +698,8 @@ struct Pending {
     queue: VecDeque<(Vec<u8>, OwnedSemaphorePermit)>,
     /// 每个订阅最新的一份推送。
     latest: BTreeMap<u64, Vec<u8>>,
+    /// 一条一条推的订阅（日志）还没写出去的，每个订阅最多 [`STREAM_DEPTH`] 条。
+    streams: BTreeMap<u64, VecDeque<Vec<u8>>>,
     /// 告别；有了它之后不再收新的东西。
     bye: Option<Vec<u8>>,
     closed: bool,
@@ -595,8 +732,35 @@ impl Outbox {
         self.wake.notify_one();
     }
 
+    /// 给订阅 `id` 排上一条，一条也不丢：排满了就等写的一侧写出去。连接要结束时直接返回。
+    async fn stream(&self, id: u64, frame: Vec<u8>) {
+        let mut frame = Some(frame);
+        loop {
+            let room = self.room.notified();
+            tokio::pin!(room);
+            // 先登记再看：看完之后才腾出来的位置也会叫醒它。
+            room.as_mut().enable();
+            {
+                let mut pending = lock(&self.pending);
+                if pending.closed {
+                    return;
+                }
+                let queue = pending.streams.entry(id).or_default();
+                if queue.len() < STREAM_DEPTH {
+                    queue.extend(frame.take());
+                    drop(pending);
+                    self.wake.notify_one();
+                    return;
+                }
+            }
+            room.await;
+        }
+    }
+
     fn forget(&self, id: u64) {
-        lock(&self.pending).latest.remove(&id);
+        let mut pending = lock(&self.pending);
+        pending.latest.remove(&id);
+        pending.streams.remove(&id);
     }
 
     fn close(&self, bye: Vec<u8>) {
@@ -605,6 +769,7 @@ impl Outbox {
         pending.bye = Some(bye);
         drop(pending);
         self.wake.notify_one();
+        self.room.notify_waiters();
     }
 
     fn next(&self) -> Next {
@@ -613,6 +778,11 @@ impl Outbox {
             return Next::Frame(frame, Some(permit));
         }
         if let Some((_, frame)) = pending.latest.pop_first() {
+            return Next::Frame(frame, None);
+        }
+        if let Some(frame) = pending.streams.values_mut().find_map(VecDeque::pop_front) {
+            drop(pending);
+            self.room.notify_waiters();
             return Next::Frame(frame, None);
         }
         match pending.bye.take() {

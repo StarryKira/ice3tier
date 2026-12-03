@@ -9,6 +9,7 @@
 //! | `local.json` | 正在运行的节点的本机状态接口在哪里、凭什么问它。节点启动时写，退出时删 |
 //! | `ports.json` | 配置端口为 0 的端口转发所分配的监听端口，按转发编号记录，重启后继续使用 |
 //! | `quota.json` | 本节点作为出口时本账期的流量用量，重启后继续累计 |
+//! | `down` | 有它就是有人用 `i3t down` 让节点停下了：Core 开着，节点不启动，直到 `i3t up`。它是开关，不是配置 |
 //! | `update/` | 归 `i3t-update` 管：取了一半的更新包、待确认的版本、失败过的版本 |
 //!
 //! 所有文件都是先写临时文件再改名，所以断电不会留下写了一半的文件。
@@ -41,6 +42,7 @@ const NETMAP_FILE: &str = "netmap.json";
 const LOCAL_FILE: &str = "local.json";
 const PORTS_FILE: &str = "ports.json";
 const QUOTA_FILE: &str = "quota.json";
+const DOWN_FILE: &str = "down";
 
 /// 节点默认绑定的端口。
 pub const DEFAULT_PORT: u16 = 20330;
@@ -187,7 +189,56 @@ impl StateDir {
     ///
     /// 文件存在但删除失败。
     pub fn remove_local(&self) -> anyhow::Result<()> {
-        let path = self.root.join(LOCAL_FILE);
+        self.remove(LOCAL_FILE)
+    }
+
+    /// 有人让节点停下了（`i3t down`），还没有让它再运行。
+    ///
+    /// # Errors
+    ///
+    /// 看不了那个文件在不在。
+    pub fn is_down(&self) -> anyhow::Result<bool> {
+        let path = self.root.join(DOWN_FILE);
+        ensure_not_reparse_or_symlink(&path).with_context(|| format!("读 {}", path.display()))?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err).with_context(|| format!("读 {}", path.display())),
+        }
+    }
+
+    /// 记下节点该不该停着：重启进程之后照这个来。
+    ///
+    /// # Errors
+    ///
+    /// 写不进去，或者删不掉。
+    pub fn set_down(&self, down: bool) -> anyhow::Result<()> {
+        if down { self.write(DOWN_FILE, b"") } else { self.remove(DOWN_FILE) }
+    }
+
+    /// 离开网络：忘掉 controller、它给的 netmap，和只对那个网络有意义的记录（给端口转发分配的端口、出口的用量）。
+    /// 密钥、配置文件留着。
+    ///
+    /// # Errors
+    ///
+    /// 有文件删不掉。这时 controller 的记录已经先删了：节点算作没有加入。
+    pub fn forget_network(&self) -> anyhow::Result<()> {
+        [CONTROLLER_FILE, NETMAP_FILE].into_iter().try_for_each(|name| self.remove(name))?;
+        self.forget_records()
+    }
+
+    /// 忘掉只对上一个网络有意义的记录：给端口转发分配的端口、出口的用量。重新加入另一个网络之后用。
+    ///
+    /// # Errors
+    ///
+    /// 有文件删不掉。
+    pub fn forget_records(&self) -> anyhow::Result<()> {
+        [PORTS_FILE, QUOTA_FILE].into_iter().try_for_each(|name| self.remove(name))
+    }
+
+    /// 删一个文件，本来就没有时不算错。
+    fn remove(&self, name: &str) -> anyhow::Result<()> {
+        let path = self.root.join(name);
         ensure_not_reparse_or_symlink(&path).with_context(|| format!("删除 {}", path.display()))?;
         match fs::remove_file(&path) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err).with_context(|| format!("删除 {}", path.display())),
@@ -410,6 +461,31 @@ mod tests {
         }
         state.remove_local().unwrap();
         assert_eq!(state.local().unwrap(), None);
+    }
+
+    #[test]
+    fn the_down_switch_survives_reopening_and_leaving_keeps_the_key_and_the_configuration() {
+        let (dir, state) = state();
+        assert!(!state.is_down().unwrap());
+        state.set_down(true).unwrap();
+        state.set_down(true).unwrap();
+        assert!(StateDir::open(dir.path().join("i3t")).unwrap().is_down().unwrap());
+        state.set_down(false).unwrap();
+        state.set_down(false).unwrap();
+        assert!(!state.is_down().unwrap());
+
+        let key = state.key_or_generate().unwrap().public();
+        state.save_controller(&ControllerInfo { address: "c.example:443".into(), key }).unwrap();
+        state.save_forward_ports(&BTreeMap::from([(7, 40_000)])).unwrap();
+        state.save_exit_quota(&QuotaRecord { period_start: 1, used_bytes: 2 }).unwrap();
+        fs::write(state.config_path(), "port = 20331\n").unwrap();
+        state.set_down(true).unwrap();
+        state.forget_network().unwrap();
+        state.forget_network().unwrap();
+        assert_eq!(state.controller().unwrap(), None);
+        assert!(state.forward_ports().unwrap().is_empty() && state.exit_quota().unwrap().is_none());
+        assert_eq!(state.key().unwrap().map(|key| key.public()), Some(key), "密钥留着");
+        assert!(state.config_path().exists() && state.is_down().unwrap(), "配置和开关留着");
     }
 
     #[test]

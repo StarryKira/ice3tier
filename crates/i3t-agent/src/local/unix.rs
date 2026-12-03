@@ -141,7 +141,7 @@ fn remove_stale(path: &Path) -> anyhow::Result<()> {
         Err(error) => Err(error).with_context(|| format!("查看 {}", path.display())),
         Ok(meta) if !meta.file_type().is_socket() => bail!("{} 已经存在、不是套接字，不删除它", path.display()),
         Ok(_) => match std::os::unix::net::UnixStream::connect(path) {
-            Ok(_) => bail!("{} 上已经有另一个节点在听：同一个状态目录只能运行一个节点", path.display()),
+            Ok(_) => Err(super::AlreadyServed(path.display().to_string()).into()),
             Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
                 fs::remove_file(path).with_context(|| format!("删除残留的 {}", path.display()))
             }
