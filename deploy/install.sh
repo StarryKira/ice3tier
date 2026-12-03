@@ -814,7 +814,8 @@ RestartSec=2
 # 就算以后有人把上面的 Restart= 改成 on-failure，这个退出码也照样重启，更新才不会停在半路。
 SuccessExitStatus=75
 RestartForceExitStatus=75
-# 配置文件有错、还没有加入网络，或者被 controller 吊销、拒绝时以 78（EX_CONFIG）退出：重启也救不了，直接停下。
+# 以前的版本在配置文件有错、还没有加入网络，或者被 controller 吊销、拒绝时以 78（EX_CONFIG）退出：重启也救不了，直接停下。
+# 现在的版本这时不退出：节点程序开着本机接口等人来修、来加入（i3t status 说得出是哪一种）。这一行留给换回旧版本的时候。
 RestartPreventExitStatus=78
 LimitNOFILE=1048576
 
@@ -920,8 +921,8 @@ polkit.addRule(function(action, subject) {
 EOF
 }
 
-# The node on macOS: a launchd daemon running as root (the adapter needs it). launchd cannot be told to leave one exit
-# status alone the way systemd's RestartPreventExitStatus=78 does, so a node that cannot start retries every 10 s.
+# The node on macOS: a launchd daemon running as root (the adapter needs it). The daemon stays up whatever state the
+# node is in (not joined, revoked, broken configuration): it keeps its local socket open and waits to be told.
 write_launchd_plist() {
     cat <<EOF > "$1"
 <?xml version="1.0" encoding="UTF-8"?>
@@ -969,9 +970,11 @@ write_cli_wrapper() {
     root_bin="$4"
     cat <<EOF > "$dest"
 #!/bin/sh
-# Installed by ice3tier's deploy/install.sh. Runs the self-updating program at ${bin_dir}/i3t as the service user.
-# On systemd installs, root NEVER executes the i3t-writable binary: privileged subcommands (hosts/tune/network) and
-# custom --state-dir invocations run the root-owned immutable binary at ${root_bin}.
+# Installed by ice3tier's deploy/install.sh. Every command but \`run\` asks the node program (the service) over its
+# local socket, so any account the node allows (\`i3t local allow\`) can use them without sudo.
+# On systemd installs, root NEVER executes the i3t-writable binary ${bin_dir}/i3t: it drops to the service user, and
+# privileged subcommands (hosts/tune/network) and custom --state-dir invocations run the root-owned immutable
+# binary at ${root_bin}.
 set -eu
 
 BIN="${bin_dir}/i3t"
@@ -1047,13 +1050,15 @@ if [ "$SERVICE" = "systemd" ]; then
         exec_root_bin "$@"
     fi
     if [ "$(id -u)" -ne 0 ] && [ ! -x "$BIN" ]; then
+        # Other accounts cannot enter the service user's directory. They are clients of the node like anyone else:
+        # the root-owned copy asks the node, which decides by the caller's account what it may do.
         case "$sub" in
-            "" | status | routes | ping)
-                exec_root_bin "$@"
+            run | self-check)
+                printf 'i3t: cannot run %s as this user (try: sudo i3t ...)\n' "$BIN" >&2
+                exit 1
                 ;;
         esac
-        printf 'i3t: cannot run %s as this user (try: sudo i3t ...)\n' "$BIN" >&2
-        exit 1
+        exec_root_bin "$@"
     fi
     if [ ! -x "$BIN" ]; then
         printf 'i3t: program not found at %s\n' "$BIN" >&2
@@ -1063,12 +1068,12 @@ else
     if [ ! -x "$BIN" ]; then
         if [ "$(id -u)" -ne 0 ]; then
             case "$sub" in
-                "" | status | routes | ping)
-                    exec_root_bin "$@"
+                run | self-check)
+                    printf 'i3t: cannot run %s as this user (try: sudo i3t ...)\n' "$BIN" >&2
+                    exit 1
                     ;;
             esac
-            printf 'i3t: cannot run %s as this user (try: sudo i3t ...)\n' "$BIN" >&2
-            exit 1
+            exec_root_bin "$@"
         fi
         printf 'i3t: program not found at %s\n' "$BIN" >&2
         exit 1
@@ -1090,11 +1095,11 @@ as_node() {
             exit 1
         fi
         if command -v runuser >/dev/null 2>&1; then
-            $how runuser -u i3t -- env I3T_STATE_DIR="$STATE" ${I3T_LANG:+"I3T_LANG=$I3T_LANG"} ${I3T_LOG:+"I3T_LOG=$I3T_LOG"} ${I3T_SERVICE:+"I3T_SERVICE=$I3T_SERVICE"} "$BIN" "$@"
+            $how runuser -u i3t -- env I3T_STATE_DIR="$STATE" ${I3T_LANG:+"I3T_LANG=$I3T_LANG"} ${I3T_LOG:+"I3T_LOG=$I3T_LOG"} "$BIN" "$@"
         elif command -v sudo >/dev/null 2>&1; then
-            $how sudo -u i3t -- env I3T_STATE_DIR="$STATE" ${I3T_LANG:+"I3T_LANG=$I3T_LANG"} ${I3T_LOG:+"I3T_LOG=$I3T_LOG"} ${I3T_SERVICE:+"I3T_SERVICE=$I3T_SERVICE"} "$BIN" "$@"
+            $how sudo -u i3t -- env I3T_STATE_DIR="$STATE" ${I3T_LANG:+"I3T_LANG=$I3T_LANG"} ${I3T_LOG:+"I3T_LOG=$I3T_LOG"} "$BIN" "$@"
         else
-            $how su -s /bin/sh -c 'state=$1; service=$2; bin=$3; shift 3; exec env I3T_STATE_DIR="$state" I3T_SERVICE="$service" "$bin" "$@"' -- i3t sh "$STATE" "${I3T_SERVICE:-}" "$BIN" "$@"
+            $how su -s /bin/sh -c 'state=$1; bin=$2; shift 2; exec env I3T_STATE_DIR="$state" "$bin" "$@"' -- i3t sh "$STATE" "$BIN" "$@"
         fi
     else
         $how "$BIN" "$@"
@@ -1109,24 +1114,40 @@ start_command() {
     fi
 }
 
-restart_service() {
+service_running() {
     if [ "$SERVICE" = "systemd" ]; then
-        systemctl restart i3t
-        sleep 2
-        systemctl is-active -q i3t && return 0
-        printf 'i3t: the service is not running; see: journalctl -u i3t\n' >&2
+        systemctl is-active -q i3t
     else
-        if launchctl print "system/$LABEL" >/dev/null 2>&1; then
-            launchctl kickstart -k "system/$LABEL"
+        launchctl print "system/$LABEL" 2>/dev/null | grep -q 'state = running'
+    fi
+}
+
+# The node program does the joining, so it has to be running: start the service if it is stopped (an install by an
+# older version left it stopped until the first join), then wait until it answers.
+ensure_service() {
+    if ! service_running; then
+        if [ "$SERVICE" = "systemd" ]; then
+            systemctl start i3t
+        elif launchctl print "system/$LABEL" >/dev/null 2>&1; then
+            launchctl kickstart "system/$LABEL"
         else
             launchctl enable "system/$LABEL" 2>/dev/null || true
             launchctl bootstrap system "$PLIST"
         fi
-        sleep 2
-        launchctl print "system/$LABEL" 2>/dev/null | grep -q 'state = running' && return 0
-        printf 'i3t: the service is not running; see /var/log/i3t.log\n' >&2
     fi
-    exit 1
+    i=0
+    until as_node "" key >/dev/null 2>&1; do
+        i=$((i + 1))
+        if [ "$i" -ge 30 ]; then
+            if [ "$SERVICE" = "systemd" ]; then
+                printf 'i3t: the service does not answer; see: journalctl -u i3t\n' >&2
+            else
+                printf 'i3t: the service does not answer; see /var/log/i3t.log\n' >&2
+            fi
+            exit 1
+        fi
+        sleep 1
+    done
 }
 
 # Asking for help or the version neither joins nor runs.
@@ -1137,11 +1158,7 @@ if [ "$(id -u)" -eq 0 ] && [ "$custom_dir" -eq 0 ] && [ "$info" -eq 0 ]; then
             exit 1
             ;;
         join)
-            I3T_SERVICE=i3t
-            export I3T_SERVICE
-            as_node "" "$@"
-            restart_service
-            exit 0
+            ensure_service
             ;;
     esac
 fi
@@ -1154,19 +1171,37 @@ run_as_i3t() {
     node_bin="$1"
     shift
     # shellcheck disable=SC2016
-    sh_as_user i3t 'exec env "$@"' I3T_STATE_DIR="$STATE_DIR" ${I3T_LANG:+"I3T_LANG=$I3T_LANG"} ${I3T_SERVICE:+"I3T_SERVICE=$I3T_SERVICE"} "$node_bin" "$@"
+    sh_as_user i3t 'exec env "$@"' I3T_STATE_DIR="$STATE_DIR" ${I3T_LANG:+"I3T_LANG=$I3T_LANG"} "$node_bin" "$@"
 }
 
 # Runs the node program as root (macOS and Linux without systemd: the adapter needs root there).
 run_as_root() {
     node_bin="$1"
     shift
-    $SUDO env I3T_STATE_DIR="$STATE_DIR" ${I3T_LANG:+"I3T_LANG=$I3T_LANG"} ${I3T_SERVICE:+"I3T_SERVICE=$I3T_SERVICE"} "$node_bin" "$@"
+    $SUDO env I3T_STATE_DIR="$STATE_DIR" ${I3T_LANG:+"I3T_LANG=$I3T_LANG"} "$node_bin" "$@"
 }
 
+# The node program (the service) is the one that changes the node: `i3t set`, `i3t join` and the rest ask it over
+# its local socket. Wait until it answers before asking for anything.
+wait_node_program() {
+    runner="$1"
+    node_bin="$2"
+    i=0
+    until "$runner" "$node_bin" key >/dev/null 2>&1; do
+        i=$((i + 1))
+        [ "$i" -lt 30 ] || die "the i3t service did not answer within 30 s; check its log"
+        sleep 1
+    done
+}
+
+# Joins through the running node program. A node that has joined before is asked to leave first, so that installing
+# again with a token joins anew, as it always did.
 join_node() {
     runner="$1"
     node_bin="$2"
+    if $SUDO test -f "${STATE_DIR}/controller.json"; then
+        "$runner" "$node_bin" leave >/dev/null
+    fi
     set -- join
     [ "$CAN_RELAY" -eq 1 ] && set -- "$@" --can-relay
     [ "$CAN_EXIT" -eq 1 ] && set -- "$@" --can-exit
@@ -1186,14 +1221,24 @@ install_node_plain() {
     $SUDO install -d -m 0755 /usr/local/bin
     install_binary_atomic "${WORK}/i3t" /usr/local/bin/i3t 0 0
     $SUDO install -d -m 0700 "$STATE_DIR"
-    [ "$NO_VNET" -eq 1 ] && run_as_root /usr/local/bin/i3t set network off
+    # Nothing runs the node program here, so there is nobody to ask: leave the first configuration and the token
+    # where the program finds them when it starts.
+    if [ "$NO_VNET" -eq 1 ]; then
+        if $SUDO test -e "${STATE_DIR}/config.toml"; then
+            warn "${STATE_DIR}/config.toml exists; once the node runs, switch the adapter off with: sudo i3t set network off"
+        else
+            printf '[network]\nenabled = false\n' | $SUDO tee "${STATE_DIR}/config.toml" >/dev/null
+        fi
+    fi
+    run_args="run"
     if [ -n "$TOKEN" ]; then
-        join_node run_as_root /usr/local/bin/i3t
+        printf '%s\n' "$TOKEN" | $SUDO sh -c 'umask 077 && cat > "$1"' sh "${STATE_DIR}/join-token"
+        run_args="run --join-token-file ${STATE_DIR}/join-token"
     fi
     log "Installed /usr/local/bin/i3t (state in ${STATE_DIR})"
     printf '\nNext steps:\n'
-    [ -z "$TOKEN" ] && printf '  echo <enrollment-token> | sudo i3t join\n'
-    printf '  sudo i3t run   # keep it running with your init system\n'
+    printf '  sudo i3t %s   # keep it running with your init system\n' "$run_args"
+    [ -z "$TOKEN" ] && printf '  echo <enrollment-token> | sudo i3t join   # once it runs\n'
 }
 
 launchd_wait_stopped() {
@@ -1256,24 +1301,25 @@ install_node_launchd() {
     $SUDO install -d -m 0755 "$(dirname "$NEWSYSLOG_CONF")"
     $SUDO install -o 0 -g 0 -m 0644 "${WORK}/newsyslog.conf" "$NEWSYSLOG_CONF"
 
+    # The daemon always runs: before the node has joined it keeps its local socket open and waits for `i3t join`.
+    joined=0
+    if $SUDO test -f "${STATE_DIR}/controller.json"; then
+        joined=1
+    fi
+    log "Starting ${LAUNCHD_LABEL}"
+    launchd_start "$plist_changed"
+    wait_node_program run_as_root "${NODE_BIN_DIR}/i3t"
     [ "$NO_VNET" -eq 1 ] && run_as_root "${NODE_BIN_DIR}/i3t" set network off
 
     if [ -n "$TOKEN" ]; then
         log "Joining network"
-        I3T_SERVICE=i3t
         join_node run_as_root "${NODE_BIN_DIR}/i3t"
-        log "Starting ${LAUNCHD_LABEL}"
-        launchd_start "$plist_changed"
         log "i3t is running (check with: sudo i3t status)"
-    elif $SUDO test -f "${STATE_DIR}/controller.json"; then
-        log "Existing enrollment found; restarting ${LAUNCHD_LABEL}"
-        launchd_start "$plist_changed"
-        log "i3t upgraded and running (check with: sudo i3t status)"
+    elif [ "$joined" -eq 1 ]; then
+        log "Existing enrollment found; i3t upgraded and running (check with: sudo i3t status)"
     else
-        # Keep launchd from loading an unjoined daemon at boot (and retrying every 10 s); `i3t join` re-enables it.
-        $SUDO launchctl disable "system/${LAUNCHD_LABEL}" 2>/dev/null || true
         log "Installation complete!"
-        printf '\nNext step (joins and starts the daemon):\n'
+        printf '\nNext step:\n'
         printf '  echo <enrollment-token> | sudo i3t join   # add --can-relay or --can-exit if needed\n'
     fi
 }
@@ -1348,7 +1394,6 @@ AmbientCapabilities=
 CapabilityBoundingSet=
 EOF
         $SUDO install -D -m 0644 "${WORK}/no-vnet.conf" /etc/systemd/system/i3t.service.d/no-vnet.conf
-        run_as_i3t "$node_bin" set network off
     elif $SUDO test -f /etc/systemd/system/i3t.service.d/no-vnet.conf; then
         vnet_disabled=1
     fi
@@ -1365,23 +1410,26 @@ EOF
 
     $SUDO systemctl daemon-reload
 
+    # The service always runs: before the node has joined it keeps its local socket open and waits for `i3t join`.
+    joined=0
+    if $SUDO test -f "${STATE_DIR}/controller.json"; then
+        joined=1
+    fi
+    log "Enabling and starting i3t.service"
+    $SUDO systemctl enable i3t >/dev/null
+    $SUDO systemctl restart i3t
+    wait_node_program run_as_i3t "$node_bin"
+    [ "$NO_VNET" -eq 1 ] && run_as_i3t "$node_bin" set network off
+
     if [ -n "$TOKEN" ]; then
-        log "Joining network as user i3t"
-        I3T_SERVICE=i3t
+        log "Joining network"
         join_node run_as_i3t "$node_bin"
-        log "Enabling and starting i3t.service"
-        $SUDO systemctl enable i3t >/dev/null
-        $SUDO systemctl restart i3t
         log "i3t is running (check with: sudo i3t status)"
-    elif $SUDO test -f "${STATE_DIR}/controller.json"; then
-        log "Existing enrollment found; restarting i3t.service"
-        $SUDO systemctl enable i3t >/dev/null
-        $SUDO systemctl restart i3t
-        log "i3t upgraded and running (check with: sudo i3t status)"
+    elif [ "$joined" -eq 1 ]; then
+        log "Existing enrollment found; i3t upgraded and running (check with: sudo i3t status)"
     else
-        $SUDO systemctl enable i3t >/dev/null
         log "Installation complete!"
-        printf '\nNext step (joins and starts the service):\n'
+        printf '\nNext step:\n'
         printf '  echo <enrollment-token> | sudo i3t join   # add --can-relay or --can-exit if needed\n'
     fi
 

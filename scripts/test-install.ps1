@@ -126,13 +126,13 @@ try {
     Ctl network create ci | Out-Null
     $token = (Ctl token create --expires 30m).token
 
-    Step 'install without a token'
+    Step 'install without a token: the service runs and waits to be joined'
     $env:I3T_FROM = $dir
     & $installer
     if ($env:I3T_FROM) { Fail 'the installer left its settings in the environment' }
     $service = Get-Service -Name i3t
     if ($service.StartType -ne 'Automatic') { Fail "the service does not start at boot: $($service.StartType)" }
-    if ($service.Status -ne 'Stopped') { Fail 'the service runs before joining' }
+    if ($service.Status -ne 'Running') { Fail "the service does not run before joining: $($service.Status)" }
     if (-not (Get-Command i3t -ErrorAction SilentlyContinue)) { Fail 'i3t is not on the PATH of this session' }
     $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     if (@($machinePath -split ';') -notcontains $installed) { Fail 'the install directory is not on the machine PATH' }
@@ -143,17 +143,19 @@ try {
     $ownerSid = (Get-Acl -LiteralPath $state).GetOwner([Security.Principal.SecurityIdentifier]).Value
     if ($ownerSid -notin 'S-1-5-18', 'S-1-5-32-544') { Fail "unexpected owner SID on ${state}: $ownerSid" }
 
-    Step 'starting the service before joining stops it cleanly'
-    Start-Service -Name i3t -ErrorAction SilentlyContinue
+    Step 'before joining the service stays up and i3t status says what is missing'
     Start-Sleep -Seconds 5
-    if (Test-ServiceRunning) { Fail 'the service keeps running without having joined' }
+    if (-not (Test-ServiceRunning)) { Fail 'the service stopped without having joined' }
+    $unjoined = Invoke-I3t 'status'
+    if ($unjoined.Code -ne 3) { Fail "i3t status before joining exited $($unjoined.Code), not 3: $($unjoined.Text)" }
+    if ($unjoined.Text -notmatch 'Not joined') { Fail "i3t status does not say the node has not joined: $($unjoined.Text)" }
 
     Step 'i3t run points at the service'
     $run = Invoke-I3t 'run'
     if ($run.Code -eq 0) { Fail 'i3t run started a node' }
     if ($run.Text -notmatch 'Start-Service i3t') { Fail "i3t run: unexpected answer: $($run.Text)" }
 
-    Step 'i3t join joins and starts the service'
+    Step 'i3t join joins through the running service'
     # Piped the way a user does it. Windows PowerShell puts a byte order mark in front when the console code page is UTF-8.
     $token | & i3t join --can-relay
     if ($LASTEXITCODE -ne 0) { Fail 'i3t join failed' }
@@ -415,7 +417,8 @@ httpd.serve_forever()
                 & icacls.exe $state /setowner '*S-1-5-32-545' | Out-Null
                 if ($LASTEXITCODE -ne 0) { Fail 'failed to set untrusted owner on test state directory' }
             }
-            & cmd.exe /c "`"$node`" key > nul 2>&1"
+            # `i3t init` opens the state directory the way the node program does when it starts.
+            & cmd.exe /c "`"$node`" init > nul 2>&1"
             if ($LASTEXITCODE -eq 0) { Fail "the node used a %ProgramData%\i3t $case" }
             if (Test-Path -LiteralPath (Join-Path $state 'node.key')) { Fail "node.key was written into a %ProgramData%\i3t $case" }
         }
@@ -424,7 +427,7 @@ httpd.serve_forever()
         Remove-Item -LiteralPath $state -Recurse -Force -ErrorAction SilentlyContinue
     }
     Step 'the node creates a missing state directory closed to ordinary users, files included'
-    & cmd.exe /c "`"$node`" --state-dir `"$state`" key > nul 2>&1"
+    & cmd.exe /c "`"$node`" --state-dir `"$state`" init > nul 2>&1"
     if ($LASTEXITCODE -ne 0) { Fail "the node could not create $state" }
     try {
         foreach ($path in $state, (Join-Path $state 'node.key')) {
@@ -452,7 +455,7 @@ httpd.serve_forever()
         Copy-Item -LiteralPath $node -Destination $serviceRoot
         $serviceNode = Join-Path $serviceRoot 'i3t.exe'
         $action = New-ScheduledTaskAction -Execute 'cmd.exe' `
-            -Argument "/c `"`"$serviceNode`" --state-dir `"$serviceState`" key > `"$serviceOut`" 2>&1`""
+            -Argument "/c `"`"$serviceNode`" --state-dir `"$serviceState`" init > `"$serviceOut`" 2>&1`""
         $principal = New-ScheduledTaskPrincipal -UserId 'LOCALSERVICE' -LogonType ServiceAccount
         # The first run creates the directory and node.key; the second finds both and reads the key back. Each run
         # gets a task of its own, so the result read is never the one left over from the run before.
