@@ -10,7 +10,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use super::platform;
+use crate::platform;
 
 /// 装成系统服务时的状态目录：Unix 上是 `/var/lib/i3t`，Windows 上是 `%ProgramData%\i3t`。安装脚本建它。
 #[must_use]
@@ -26,11 +26,11 @@ pub fn system_state_dir() -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     /// Unix 上是套接字文件，Windows 上是管道名。
-    pub(crate) path: PathBuf,
+    path: PathBuf,
     /// 状态目录的绝对路径。
-    pub(crate) state_dir: PathBuf,
+    state_dir: PathBuf,
     /// 状态目录是系统服务的那一个。
-    pub(crate) system: bool,
+    system: bool,
 }
 
 impl Endpoint {
@@ -40,6 +40,24 @@ impl Endpoint {
         let absolute = std::path::absolute(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
         let system = system_state_dir().is_some_and(|system| same_dir(&system, &absolute));
         Self { path: platform::endpoint_path(&absolute, system), state_dir: absolute, system }
+    }
+
+    /// Unix 上是套接字文件，Windows 上是管道名。
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 状态目录的绝对路径。
+    #[must_use]
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// 状态目录是系统服务的那一个（[`system_state_dir`]）。
+    #[must_use]
+    pub fn is_system(&self) -> bool {
+        self.system
     }
 }
 

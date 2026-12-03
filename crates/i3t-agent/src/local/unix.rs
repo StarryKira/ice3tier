@@ -1,4 +1,4 @@
-//! Unix 上的本机 RPC：Unix 域套接字。
+//! Unix 上的本机 RPC，Core 一侧：在 Unix 域套接字上监听、取对端身份。端点在哪里、客户端怎么连在 `i3t-local` 里。
 //!
 //! - 系统服务的套接字在 `/run/i3t`（Linux，systemd 单元的 `RuntimeDirectory=i3t` 建它，属主是服务账户）或者
 //!   `/var/run/i3t`（其它系统，Core 自己建，0755）。这个目录只有 Core 的账户（或者 root）能写，别人放不进同名的文件；
@@ -6,7 +6,6 @@
 //! - 套接字文件本身 0666：谁能连由 Core 在握手时按对端身份决定。
 //! - 对端身份：`peer_cred`（Linux 是 `SO_PEERCRED`，macOS 是 `getpeereid`）得到 uid 和主组，附加组按用户名用
 //!   `getgrouplist` 查。只有 `[local]` 里写了组时才查组：查组可能要问目录服务，慢。
-//! - 客户端连上之后先看对面的 uid：要是 root、自己，或者状态目录的属主，否则就是别人冒充的，不发任何东西。
 
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -19,32 +18,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
+use i3t_local::Endpoint;
+use i3t_local::unix::{SUN_PATH, effective_uid, peer, too_long};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
 
 use super::access::{Account, Identity};
-use super::client::ConnectError;
-use super::endpoint::Endpoint;
 use super::server::{self, Backend, Server};
 
-/// 套接字文件的名字。
-const SOCKET: &str = "local.sock";
-
-/// 系统服务的套接字所在的目录。
-const SYSTEM_RUN_DIR: &str = if cfg!(target_os = "linux") { "/run/i3t" } else { "/var/run/i3t" };
-
-/// 套接字路径最多这么多字节（`sockaddr_un` 的 `sun_path`，含结尾的 0）。
-const SUN_PATH: usize = if cfg!(any(target_os = "linux", target_os = "android")) { 108 } else { 104 };
-
+/// Core 接受的一条连接。
 pub(crate) type Stream = UnixStream;
-
-pub(crate) fn endpoint_path(state_dir: &Path, system: bool) -> PathBuf {
-    if system { Path::new(SYSTEM_RUN_DIR).join(SOCKET) } else { state_dir.join(SOCKET) }
-}
-
-fn too_long(path: &Path) -> bool {
-    path.as_os_str().len() >= SUN_PATH
-}
 
 /// 监听着的套接字。丢弃时删掉套接字文件（还是自己建的那一个的话）。
 pub(crate) struct Listener {
@@ -61,9 +44,9 @@ impl Listener {
     ///
     /// 系统服务的目录不能用、路径太长、已经有另一个 Core 在听，或者绑定失败。
     pub(crate) fn bind(endpoint: &Endpoint) -> anyhow::Result<Self> {
-        let path = &endpoint.path;
+        let path = endpoint.path();
         ensure!(!too_long(path), "本机接口的套接字路径 {} 超过系统允许的 {} 字节，请换一个短一些的状态目录", path.display(), SUN_PATH - 1);
-        if endpoint.system
+        if endpoint.is_system()
             && let Some(dir) = path.parent()
         {
             ensure_run_dir(dir)?;
@@ -72,7 +55,7 @@ impl Listener {
         let listener = UnixListener::bind(path).with_context(|| format!("在 {} 上监听", path.display()))?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o666)).with_context(|| format!("设置 {} 的权限", path.display()))?;
         let meta = fs::symlink_metadata(path).with_context(|| format!("查看 {}", path.display()))?;
-        Ok(Self { listener, path: path.clone(), file: (meta.dev(), meta.ino()) })
+        Ok(Self { listener, path: path.to_path_buf(), file: (meta.dev(), meta.ino()) })
     }
 
     pub(crate) async fn accept(&self) -> io::Result<Stream> {
@@ -167,12 +150,6 @@ fn remove_stale(path: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// 对端的 uid 和主组。
-pub(crate) fn peer(stream: &Stream) -> io::Result<(u32, u32)> {
-    let cred = stream.peer_cred()?;
-    Ok((cred.uid(), cred.gid()))
-}
-
 /// uid 为 `uid`、主组为 `gid` 的对端是谁。`groups` 为真时查它所在的附加组（可能要问目录服务）。
 pub(crate) fn identity(uid: u32, gid: u32, groups: bool) -> Identity {
     let name = if groups { user_name(uid).ok().flatten() } else { None };
@@ -187,38 +164,12 @@ pub(crate) fn identity(uid: u32, gid: u32, groups: bool) -> Identity {
     Identity { key: format!("u:{uid}"), display, principals, admin: uid == 0 || uid == effective_uid() }
 }
 
-/// 连上 `endpoint`，确认对面是 Core：root、自己，或者状态目录的属主。
-pub(crate) async fn connect(endpoint: &Endpoint) -> Result<Stream, ConnectError> {
-    if too_long(&endpoint.path) {
-        // Core 也绑不上这样的路径（它会记一条错误）：当作没有在运行，退回老的接口。
-        return Err(ConnectError::NotRunning);
-    }
-    let stream = match UnixStream::connect(&endpoint.path).await {
-        Ok(stream) => stream,
-        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
-            return Err(ConnectError::NotRunning);
-        }
-        Err(error) => return Err(ConnectError::Io(error)),
-    };
-    let (uid, _) = peer(&stream).map_err(ConnectError::Io)?;
-    let owner = fs::metadata(&endpoint.state_dir).ok().map(|meta| meta.uid());
-    if uid != 0 && uid != effective_uid() && owner != Some(uid) {
-        return Err(ConnectError::Impostor(format!("uid {uid}")));
-    }
-    Ok(stream)
-}
-
 /// `[local]` 里的一项解析成 `u:<uid>` 或者 `g:<gid>`。
 pub(crate) fn principal(account: &Account) -> io::Result<Option<String>> {
     match account {
         Account::User(name) => Ok(uid_of(name)?.map(|uid| format!("u:{uid}"))),
         Account::Group(name) => Ok(gid_of(name)?.map(|gid| format!("g:{gid}"))),
     }
-}
-
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid 不会失败，不碰内存。
-    unsafe { libc::geteuid() }
 }
 
 /// 名字写成 C 字符串；中间有 0 的名字不可能是账户。
@@ -304,6 +255,8 @@ fn groups_of(name: &str, gid: u32) -> io::Result<Vec<u32>> {
 
 #[cfg(test)]
 mod tests {
+    use i3t_local::{ConnectError, connect};
+
     use super::*;
 
     #[test]
@@ -327,29 +280,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = Endpoint::of(dir.path());
         let listener = Listener::bind(&endpoint).unwrap();
-        let mode = fs::metadata(&endpoint.path).unwrap().mode() & 0o777;
+        let mode = fs::metadata(endpoint.path()).unwrap().mode() & 0o777;
         assert_eq!(mode, 0o666);
         let client = connect(&endpoint).await.expect("自己连自己");
         let server = listener.accept().await.unwrap();
         assert_eq!(peer(&server).unwrap().0, effective_uid());
         drop((client, server));
         assert!(Listener::bind(&endpoint).is_err(), "已经有人在听");
-        assert!(endpoint.path.exists(), "别人的不删");
+        assert!(endpoint.path().exists(), "别人的不删");
         drop(listener);
-        assert!(!endpoint.path.exists(), "丢弃时删掉");
+        assert!(!endpoint.path().exists(), "丢弃时删掉");
         assert!(matches!(connect(&endpoint).await, Err(ConnectError::NotRunning)));
 
         // 被杀掉的 Core 留下的文件：没有人在听。
-        let stale = std::os::unix::net::UnixListener::bind(&endpoint.path).unwrap();
+        let stale = std::os::unix::net::UnixListener::bind(endpoint.path()).unwrap();
         drop(stale);
         assert!(matches!(connect(&endpoint).await, Err(ConnectError::NotRunning)), "残留的文件当作没有在运行");
         let _listener = Listener::bind(&endpoint).expect("删掉残留的重建");
 
         let other = tempfile::tempdir().unwrap();
         let file = Endpoint::of(other.path());
-        fs::write(&file.path, b"not a socket").unwrap();
+        fs::write(file.path(), b"not a socket").unwrap();
         assert!(Listener::bind(&file).is_err(), "不是套接字的不删");
-        assert!(file.path.exists());
+        assert!(file.path().exists());
     }
 
     #[test]

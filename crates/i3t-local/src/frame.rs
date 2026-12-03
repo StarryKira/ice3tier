@@ -1,6 +1,8 @@
 //! 本机 RPC 的帧：4 字节大端长度（不含它自己），后面是 UTF-8 的 JSON 对象。和节点与 controller 之间的一样，
 //! 只是两个方向的上限不同（[`MAX_REQUEST_LEN`](i3t_model::local::MAX_REQUEST_LEN)、
 //! [`MAX_RESPONSE_LEN`](i3t_model::local::MAX_RESPONSE_LEN)），所以单独写，不用 `control` 里那一份。
+//!
+//! Core 和客户端用的是同一份。
 
 use std::io;
 
@@ -12,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// # Errors
 ///
 /// 读失败，或者对端说的长度超过 `limit`（这时不读内容，调用方应当断开）。
-pub(crate) async fn read<R: AsyncRead + Unpin>(reader: &mut R, limit: usize) -> io::Result<Option<Vec<u8>>> {
+pub async fn read<R: AsyncRead + Unpin>(reader: &mut R, limit: usize) -> io::Result<Option<Vec<u8>>> {
     let len = match reader.read_u32().await {
         Ok(len) => usize::try_from(len).map_err(|_| too_long(usize::MAX, limit))?,
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -35,7 +37,7 @@ fn too_long(len: usize, limit: usize) -> io::Error {
 /// # Errors
 ///
 /// 序列化失败，或者超过 `limit`。
-pub(crate) fn encode<T: Serialize + ?Sized>(message: &T, limit: usize) -> io::Result<Vec<u8>> {
+pub fn encode<T: Serialize + ?Sized>(message: &T, limit: usize) -> io::Result<Vec<u8>> {
     let mut frame = vec![0; size_of::<u32>()];
     serde_json::to_writer(&mut frame, message).map_err(io::Error::other)?;
     let len = frame.len() - size_of::<u32>();
@@ -48,7 +50,11 @@ pub(crate) fn encode<T: Serialize + ?Sized>(message: &T, limit: usize) -> io::Re
 }
 
 /// 写一整帧（[`encode`] 的结果）。
-pub(crate) async fn write<W: AsyncWrite + Unpin>(writer: &mut W, frame: &[u8]) -> io::Result<()> {
+///
+/// # Errors
+///
+/// 写失败。
+pub async fn write<W: AsyncWrite + Unpin>(writer: &mut W, frame: &[u8]) -> io::Result<()> {
     writer.write_all(frame).await?;
     writer.flush().await
 }
