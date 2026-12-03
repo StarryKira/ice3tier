@@ -74,7 +74,7 @@ MB = 1_000_000
 
 
 def i3t(node: Node, *args: str) -> subprocess.CompletedProcess:
-    return node.host.run(binary("i3t"), "--state-dir", str(node.state), *args, check=False)
+    return node.i3t(*args)
 
 
 def ping(node: Node, address: str, *args: str, count: int = 3) -> subprocess.CompletedProcess:
@@ -689,13 +689,12 @@ def leftover(lab: Lab, work: Path, t: Checks) -> None:
     a.host.stop(a.proc, signal.SIGKILL)
     a.proc = None
     switched = i3t(a, "set", "network", "off")
-    t.check("节点没运行时 i3t set network off 拆掉留下的", "已清理上次遗留的" in switched.stdout, switched.stdout + switched.stderr)
-    after = system_snapshot(a.host)
-    t.check("拆掉之后和装之前一样", comparable(after) == comparable(before), snapshot_difference(before, after))
+    t.check("i3t set network off：写下了", switched.returncode == 0 and "network" in switched.stdout, switched.stdout + switched.stderr)
     a.log.write_text("")
     a.start_static(netmap)
     time.sleep(1.5)
-    t.check("关着启动：什么都不装", comparable(system_snapshot(a.host)) == comparable(before), snapshot_difference(before, system_snapshot(a.host)))
+    after = system_snapshot(a.host)
+    t.check("关着启动：拆掉上次留下的，什么都不装，和装之前一样", comparable(after) == comparable(before), snapshot_difference(before, after))
     t.check("关着：状态说关着", "已关闭" in i3t(a, "status").stdout)
     if t.failures:
         print(tail(a.read_log(), 30))
@@ -727,13 +726,15 @@ def restart(lab: Lab, work: Path, t: Checks) -> None:
 def mtu(lab: Lab, work: Path, t: Checks) -> None:
     """a 把网卡的 MTU 设成允许的最大值 1500（`i3t set mtu`），b 用默认的 1280：两头设得不一样也通，满长的包也送得到。"""
     a, b = pair(lab, work)
+    start_pair(a, b)
     for bad in ("575", "1501", "big"):
         refused = i3t(a, "set", "mtu", bad)
         t.check(f"i3t set mtu {bad}：不收，说得出范围", refused.returncode != 0 and "576" in refused.stderr and "1500" in refused.stderr,
                 refused.stdout + refused.stderr)
+    # 节点在运行：它自己重启使新的 MTU 生效，命令等它回来才返回。
     done = i3t(a, "set", "mtu", "1500")
-    t.check("i3t set mtu 1500：写下了", done.returncode == 0 and "1500" in done.stdout, done.stdout + done.stderr)
-    start_pair(a, b)
+    t.check("i3t set mtu 1500：写下了，节点自己重启", done.returncode == 0 and "1500" in done.stdout and "已重启" in done.stdout,
+            done.stdout + done.stderr)
     if not installed(t, a, b):
         return
 

@@ -124,7 +124,7 @@ for program in i3t i3t-controller i3tctl; do
     expect "$program --version" "$out/$program-version.txt" "^$program [0-9]+\.[0-9]+\.[0-9]+" run_program "$program" --version
     expect "$program --help" "$out/$program-help.txt" '^Usage:' run_program "$program" --help
 done
-expect "i3t key without --state-dir" "$out/default-key.txt" '^[A-Za-z0-9_-]{43}$' run_program i3t key
+expect "i3t init without --state-dir" "$out/default-key.txt" '^[A-Za-z0-9_-]{43}$' run_program i3t init
 check "  ... writes the key into the platform's default directory ($default_dir)" 'ls -la "$default_dir"' test -s "$default_dir/node.key"
 
 # controller 的数据库：在容器里起一个测试用的 PostgreSQL，在上面建一个空库。经回环的端口连：Windows 版的程序不认 Unix 套接字。
@@ -198,10 +198,14 @@ for node in a b; do
     case $node in a) port=20341 ;; b) port=20351 ;; esac
     printf 'port = %s\n[metrics]\nlisten = "127.0.0.1:%s"\n[log]\nlevel = "debug"\n' "$port" "$((port + 2))" > "$(hostpath "$node")/config.toml"
 done
-expect "node a joins" "$out/join-a.txt" '' run_program i3t --state-dir "$(winpath a)" join <<< "$enroll_a"
-expect "node b joins, declaring it can be an exit" "$out/join-b.txt" '' run_program i3t --state-dir "$(winpath b)" join --can-exit <<< "$enroll_b"
+# 节点程序先起来（这时还没有加入网络，只开着本机接口），加入是请它去做的。
 start_node a 1
 start_node b 1
+answers() { run_program i3t --state-dir "$(winpath "$1")" key > /dev/null 2>&1; }
+check "node a's program is up before joining" 'tail -5 "$out/node-a-1.log"' wait_for 60 answers a
+check "node b's program is up before joining" 'tail -5 "$out/node-b-1.log"' wait_for 60 answers b
+expect "node a joins" "$out/join-a.txt" '' run_program i3t --state-dir "$(winpath a)" join <<< "$enroll_a"
+expect "node b joins, declaring it can be an exit" "$out/join-b.txt" '' run_program i3t --state-dir "$(winpath b)" join --can-exit <<< "$enroll_b"
 check "both nodes come online" 'ctl node list; tail -2 "$out/node-a-1.log"' wait_for 90 online
 nodes_running first 1
 ids=$(ctl --json node list | json '" ".join(str(n["id"]) for n in sorted(d, key=lambda n: n["id"]))')

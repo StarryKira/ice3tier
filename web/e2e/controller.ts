@@ -55,6 +55,42 @@ function binDir(): string {
  */
 const SUPERVISOR = `while :; do "$PROGRAM" --state-dir "$STATE" run; code=$?; [ "$code" -eq 75 ] || exit "$code"; done`
 
+/**
+ * 在一个节点上执行一条 `i3t` 命令（\`$COMMAND\`，原样交给 shell）。
+ *
+ * `i3t` 的命令都是请节点程序去做的，自己不碰状态目录。节点程序已经在运行时直接执行；没有在运行时（刚建的状态目录、
+ * 还没有 `run` 的节点）把它临时起来，做完再停下。临时起来的这一个让节点停着（状态目录里的 `down`），只开本机接口：
+ * 加入之后不会马上连 controller、占端口，那是之后 `run` 的事。
+ */
+const WITH_NODE_PROGRAM = `
+if "$PROGRAM" --state-dir "$STATE" key >/dev/null 2>&1; then
+  eval "$COMMAND"
+  exit $?
+fi
+was_down=0
+[ -e "$STATE/down" ] && was_down=1
+: >"$STATE/down"
+"$PROGRAM" --state-dir "$STATE" run >"$STATE/core.log" 2>&1 &
+core=$!
+i=0
+until grep -q "本机接口已启动" "$STATE/core.log" 2>/dev/null; do
+  i=$((i + 1))
+  if [ "$i" -ge 200 ] || ! kill -0 "$core" 2>/dev/null; then
+    echo "节点程序没有起来：" >&2
+    cat "$STATE/core.log" >&2
+    kill "$core" 2>/dev/null
+    exit 1
+  fi
+  sleep 0.05
+done
+( eval "$COMMAND" )
+code=$?
+kill "$core" 2>/dev/null
+wait "$core" 2>/dev/null
+[ "$was_down" -eq 1 ] || rm -f "$STATE/down"
+exit "$code"
+`
+
 export interface RunOptions {
   /** 用这个程序文件，而不是共用的那一个。自己更新的节点会替换它，所以不能是共用的。 */
   program?: string
@@ -444,22 +480,30 @@ export class Controller {
     return dir
   }
 
+  /** 在状态目录 `dir` 的节点上执行一条命令行，见 {@link WITH_NODE_PROGRAM}。 */
+  private onNode(dir: string, command: string) {
+    return spawnSync('sh', ['-c', WITH_NODE_PROGRAM], {
+      env: {
+        ...process.env,
+        PATH: `${this.sudoDir()}:${this.bins}:${process.env.PATH ?? ''}`,
+        I3T_STATE_DIR: dir,
+        PROGRAM: join(this.bins, 'i3t'),
+        STATE: dir,
+        COMMAND: command,
+      },
+      encoding: 'utf8',
+    })
+  }
+
   /**
    * 在一个新的状态目录里执行界面上给出的那一行加入命令（`echo <令牌> | sudo i3t join …`），原样交给 shell。
-   * join 只和 controller 说话，不需要把节点跑起来。
+   * 加入是节点程序去做的：这里把它临时起来，加入之后停下，节点留到 `run` 时才跑起来。
    */
   join(command: string): NodeHandle {
     this.nodeCount += 1
     const dir = join(this.dir, `node-${this.nodeCount}`)
     mkdirSync(dir, { recursive: true })
-    const result = spawnSync('sh', ['-c', command], {
-      env: {
-        ...process.env,
-        PATH: `${this.sudoDir()}:${this.bins}:${process.env.PATH ?? ''}`,
-        I3T_STATE_DIR: dir,
-      },
-      encoding: 'utf8',
-    })
+    const result = this.onNode(dir, command)
     if (result.status !== 0)
       throw new Error(`加入命令失败（${result.status}）：${command}\n${result.stdout}\n${result.stderr}`)
     return { dir, output: result.stdout }
@@ -475,10 +519,8 @@ export class Controller {
 
   /** 在节点上改本地声明，和用户在那台机器上敲 `i3t set …` 一样。 */
   set(node: NodeHandle, capability: 'can-exit' | 'can-relay' | 'can-forward', on: boolean): void {
-    const result = spawnSync(join(this.bins, 'i3t'), ['--state-dir', node.dir, 'set', capability, on ? 'on' : 'off'], {
-      encoding: 'utf8',
-    })
-    if (result.status !== 0) throw new Error(`i3t set 失败：${result.stderr}`)
+    const result = this.onNode(node.dir, `i3t set ${capability} ${on ? 'on' : 'off'}`)
+    if (result.status !== 0) throw new Error(`i3t set 失败：${result.stdout}\n${result.stderr}`)
   }
 
   /**
@@ -561,6 +603,11 @@ export class Controller {
       await waitFor(`节点 ${node.dir} 启动`, () => {
         if (running.exited !== null) {
           const message = `节点 ${node.dir} 启动后就退出了（${running.exited}）：\n${stderr}`
+          throw isPortTaken(stderr) ? new PortTaken(message) : new Error(message)
+        }
+        // 节点程序自己不因为起不来而退出，它过一会儿再试：端口被占时换一组端口重来，不等它。
+        if (stderr.includes('节点没能起来')) {
+          const message = `节点 ${node.dir} 没能起来：\n${stderr}`
           throw isPortTaken(stderr) ? new PortTaken(message) : new Error(message)
         }
         // `Endpoint::bind` 成功后会立刻打出“数据面启动”；随后本地状态接口写出 `local.json`（调高日志级别时也会写）。

@@ -102,9 +102,11 @@ def backup_and_restore(lab: Lab, work: Path, t: Checks) -> None:
     t.check("备份之后加入的 c 不在节点列表里", names == ["a", "b"], str(names))
     groups = [group["name"] for group in restored.ctl("group", "list")]
     t.check("备份之后建的分组不在，之前的在", "later" not in groups and "laptop" in groups, str(groups))
-    stopped = waited(lambda: c.proc.poll() is not None, 90, "c 退出")
-    t.check("c 被当成不认识的节点拒绝，不再重连，进程退出并说明要重新加入",
-            stopped and "被 controller 拒绝" in c.read_log() and "i3t join" in c.read_log(), tail(c.read_log(), 5))
+    refused = waited(lambda: "被 controller 拒绝" in c.read_log() and c.i3t("status").returncode == 3, 90, "c 被拒绝")
+    status = c.i3t("status")
+    t.check("c 被当成不认识的节点拒绝，不再重连；节点程序留着，状态说明要重新加入",
+            refused and c.proc.poll() is None and status.returncode == 3 and "i3t join" in status.stdout,
+            tail(c.read_log(), 5) + status.stdout + status.stderr)
     t.check("controller 的日志里有拒绝的原因", "这把公钥没有注册" in restored.log.read_text(errors="replace"))
     if t.failures:
         print(tail(a.read_log()), tail(c.read_log()), tail(restored.log.read_text(errors="replace")), sep="\n  ---\n")
