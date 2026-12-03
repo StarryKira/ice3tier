@@ -169,9 +169,12 @@ else
 fi
 service_running || fail "the service does not run before joining"
 code=0
-sudo i3t status >"$work/unjoined.out" 2>&1 || code=$?
-[ "$code" -eq 3 ] || fail "i3t status before joining exited $code, not 3: $(cat "$work/unjoined.out")"
-grep -q 'Not joined' "$work/unjoined.out" || fail "i3t status does not say the node has not joined: $(cat "$work/unjoined.out")"
+unjoined=$(sudo i3t status 2>&1) || code=$?
+[ "$code" -eq 3 ] || fail "i3t status before joining exited $code, not 3: $unjoined"
+case "$unjoined" in
+    *'Not joined'*) ;;
+    *) fail "i3t status does not say the node has not joined: $unjoined" ;;
+esac
 [ -n "$(sudo i3t key)" ] || fail "the node has no key before joining"
 
 step "sudo i3t run points at the service"
