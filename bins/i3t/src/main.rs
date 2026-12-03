@@ -26,6 +26,7 @@ use i3t_agent::{RESTART_EXIT_CODE, Version, local, selfcheck};
 use i3t_cli::texts::{self, texts};
 use i3t_cli::{Service, Target, commands};
 use i3t_lang::Lang;
+use i3t_model::local::Identity;
 use i3t_update::SelfCheckFailure;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -113,6 +114,9 @@ enum Command {
         remove: bool,
     },
     SelfCheck,
+    // 建好状态目录和节点的密钥，打印公钥。安装的那一层用（安装脚本、测试）；平时节点程序启动时自己做，不是给人的操作。
+    #[command(hide = true)]
+    Init,
     Local {
         #[command(subcommand)]
         command: LocalCommand,
@@ -302,7 +306,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Network { command: NetworkCommand::Status } => {
-            let (identity, live) = current_thread()?.block_on(commands::network(&target))?;
+            // 看的是这台机器上现在有什么。节点程序不在时也要能看：它被杀掉之后留下的规则就是这时候来查的。
+            let (identity, live) = current_thread()?.block_on(commands::network(&target)).unwrap_or_else(|error| {
+                eprintln!("i3t: {}", i3t_lang::current().chain(error.chain()));
+                (Identity::default(), None)
+            });
             network::status(identity.network_cidr, live.as_ref());
             Ok(ExitCode::SUCCESS)
         }
@@ -325,6 +333,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 // 程序文件换过了：请看护程序（systemd 之类）把进程重新拉起来。
                 Outcome::Restart => ExitCode::from(RESTART_EXIT_CODE),
             })
+        }
+        Command::Init => {
+            // 和节点程序启动时做的一样：目录只有节点程序的账户进得去，已有的目录属主不可信就不用它。
+            println!("{}", StateDir::open(dir)?.key_or_generate()?.public());
+            Ok(ExitCode::SUCCESS)
         }
         Command::SelfCheck => {
             let state = StateDir::open(dir)?;

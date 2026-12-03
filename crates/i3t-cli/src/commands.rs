@@ -35,6 +35,8 @@ const CHANGE_WAIT: Duration = Duration::from_secs(30);
 const JOIN_WAIT: Duration = Duration::from_secs(60);
 /// 节点重启之后等它回到运行，最多这么久。
 const SETTLE_WAIT: Duration = Duration::from_secs(20);
+/// 节点自己停下（被吊销、出了错）到 Core 定下它在哪个阶段之间有一小段：`status` 正好问在这一段时最多等这么久。
+const BETWEEN_WAIT: Duration = Duration::from_secs(5);
 
 /// 连上 Core，给只有它做得了的命令用。没有人在听、状态目录里却有老节点的记录时，说正在运行的是老的节点。
 async fn open(target: &Target) -> anyhow::Result<Session> {
@@ -65,16 +67,25 @@ pub async fn status(target: &Target) -> anyhow::Result<ExitCode> {
         Err(error) => return Err(explain(error)),
     };
     show::local(target.state_dir(), &identity, settings.as_ref());
-    match session.try_call::<LiveStatus>(method::STATUS, Value::Null, QUICK).await {
-        Ok(live) => {
-            show::status(&live);
-            Ok(ExitCode::SUCCESS)
+    let deadline = Instant::now() + BETWEEN_WAIT;
+    loop {
+        match session.try_call::<LiveStatus>(method::STATUS, Value::Null, QUICK).await {
+            Ok(live) => {
+                show::status(&live);
+                return Ok(ExitCode::SUCCESS);
+            }
+            // 节点刚停下、Core 还没有定下它接下来在哪个阶段（它在收拾）：等一下再问，免得说不清。
+            Err(CallError::Failed(failure))
+                if failure.code == ErrorCode::WrongState && failure.state == Some(CoreState::Running) && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(CallError::Failed(failure)) if failure.code == ErrorCode::WrongState => {
+                println!("\n{}", describe(&failure.state.unwrap_or_default()));
+                return Ok(ExitCode::from(NOT_RUNNING));
+            }
+            Err(error) => return Err(explain(error)),
         }
-        Err(CallError::Failed(failure)) if failure.code == ErrorCode::WrongState => {
-            println!("\n{}", describe(&failure.state.unwrap_or_default()));
-            Ok(ExitCode::from(NOT_RUNNING))
-        }
-        Err(error) => Err(explain(error)),
     }
 }
 
