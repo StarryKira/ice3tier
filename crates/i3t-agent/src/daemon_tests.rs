@@ -6,7 +6,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::control::testing::{FakeController, expect, netmap};
-use crate::control::write_message;
+use crate::control::{read_message, write_message};
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -357,6 +357,8 @@ async fn a_revoked_node_stays_up_and_can_leave() {
         let (mut stream, _) = controller.accept().await;
         let _: ToController = expect(&mut stream).await;
         write_message(&mut stream, &ToNode::Revoked).await.unwrap();
+        // 节点这时可能正好在发上报，把它读掉，直到连接被节点关闭：留着没读的就关，对面收到的是连接被重置，不是这句话。
+        while read_message::<_, ToController>(&mut stream).await.is_ok_and(|message| message.is_some()) {}
         controller
     });
     let mut client = core.client().await;
@@ -415,6 +417,18 @@ async fn a_broken_configuration_is_reported_and_repaired_through_set() {
     assert_eq!(core.shut_down().await, Outcome::Stopped);
 }
 
+/// 节点没能起来：停在 `backoff`，说得出原因和什么时候再试，本机接口照常能用。
+async fn held_back(client: &mut Client) {
+    let state = wait_for(client, |state| matches!(state, CoreState::Backoff { .. })).await;
+    let CoreState::Backoff { message, retry_at } = state else { unreachable!() };
+    assert!(!message.is_empty());
+    assert!(parse_timestamp(&retry_at).is_some(), "{retry_at}");
+    assert_eq!(refused(client, method::STATUS, Value::Null).await.0, ErrorCode::WrongState);
+    assert!(call::<Settings>(client, method::SETTINGS, Value::Null).await.is_ok(), "本机接口一直能用");
+}
+
+// Windows 上节点绑得上别的套接字占着的端口，造不出这种失败。
+#[cfg(unix)]
 #[tokio::test]
 async fn a_port_in_use_is_retried_until_it_is_free() {
     // 两个通配地址都占上：节点绑的是双栈的端口（系统允许的话），各个系统上它和哪一个冲突不一样。
@@ -423,13 +437,26 @@ async fn a_port_in_use_is_retried_until_it_is_free() {
     let taken = (taken, std::net::UdpSocket::bind(("0.0.0.0", port)).ok());
     let core = Running::fixed(port);
     let mut client = core.client().await;
-    let state = wait_for(&mut client, |state| matches!(state, CoreState::Backoff { .. })).await;
-    let CoreState::Backoff { message, retry_at } = state else { unreachable!() };
-    assert!(!message.is_empty());
-    assert!(parse_timestamp(&retry_at).is_some(), "{retry_at}");
-    assert_eq!(refused(&mut client, method::STATUS, Value::Null).await.0, ErrorCode::WrongState);
-    assert!(call::<Settings>(&mut client, method::SETTINGS, Value::Null).await.is_ok(), "本机接口一直能用");
+    held_back(&mut client).await;
     drop(taken);
+    running(&mut client).await;
+    drop(client);
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+}
+
+#[tokio::test]
+async fn a_node_that_cannot_start_is_retried_until_it_can() {
+    // 静态模式的 netmap 文件还不在：读不到它不是配置有误，过一会儿再试。
+    let core = Running::fixed(free_port());
+    let file = core.dir.path().join("static.json");
+    let netmap = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let mut client = core.client().await;
+    held_back(&mut client).await;
+    // 有人要它马上再试，也还是起不来。
+    assert_eq!(ok(&mut client, method::RESTART, Value::Null).await, json!({}));
+    held_back(&mut client).await;
+    std::fs::write(&file, netmap).unwrap();
     running(&mut client).await;
     drop(client);
     assert_eq!(core.shut_down().await, Outcome::Stopped);
