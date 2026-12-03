@@ -15,7 +15,8 @@ use crate::texts::texts;
 const START_SERVICE: &str = if cfg!(windows) {
     "Start-Service i3t"
 } else if cfg!(target_os = "macos") {
-    "sudo launchctl kickstart system/com.github.fuqiuluo.ice3tier"
+    // 停着的服务通常是被卸下了（bootout），要重新装载；装载着的由 launchd 自己拉起来。
+    "sudo launchctl bootstrap system /Library/LaunchDaemons/com.github.fuqiuluo.ice3tier.plist"
 } else {
     "sudo systemctl start i3t"
 };

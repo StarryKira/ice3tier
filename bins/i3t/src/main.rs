@@ -389,9 +389,14 @@ fn service_probe() -> Service {
             return Service::Unknown;
         };
         if !printed.status.success() {
-            // 没有这个服务时它说 "Could not find service"；别的失败说不清。
+            // launchd 里没有这个服务时它说 "Could not find service"：装了、被卸下（bootout）了的也是这样，
+            // 所以再看服务的定义在不在。别的失败说不清。
             let said = String::from_utf8_lossy(&printed.stderr);
-            return if said.contains("Could not find service") { Service::NotInstalled } else { Service::Unknown };
+            if !said.contains("Could not find service") {
+                return Service::Unknown;
+            }
+            let defined = Path::new("/Library/LaunchDaemons/com.github.fuqiuluo.ice3tier.plist").exists();
+            return if defined { Service::Stopped } else { Service::NotInstalled };
         }
         let running = String::from_utf8_lossy(&printed.stdout).lines().any(|line| line.trim() == "state = running");
         if running { Service::Running } else { Service::Stopped }

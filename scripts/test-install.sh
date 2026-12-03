@@ -208,6 +208,33 @@ sudo i3t local deny "$(id -un)"
 if i3t status >"$work/local.out" 2>&1; then fail "a denied account still got the status: $(cat "$work/local.out")"; fi
 wait_online
 
+step "with the service stopped, i3t says so and how to start it; it does not touch the state directory"
+if [ "$os" = "Linux" ]; then
+    sudo systemctl stop i3t
+else
+    sudo launchctl bootout "system/$label"
+    i=0
+    while pgrep -x i3t >/dev/null; do
+        i=$((i + 1))
+        [ "$i" -lt 30 ] || fail "the node is still running 30 s after it was told to stop"
+        sleep 1
+    done
+fi
+code=0
+stopped=$(sudo i3t status 2>&1) || code=$?
+[ "$code" -eq 1 ] || fail "i3t status with the service stopped exited $code, not 1: $stopped"
+case "$stopped" in
+    *'service is stopped'*) ;;
+    *) fail "i3t status does not say the service is stopped: $stopped" ;;
+esac
+if sudo i3t set can-exit on >"$work/stopped.out" 2>&1; then fail "i3t set went through with the service stopped: $(cat "$work/stopped.out")"; fi
+if [ "$os" = "Linux" ]; then
+    sudo systemctl start i3t
+else
+    sudo launchctl bootstrap system "/Library/LaunchDaemons/$label.plist"
+fi
+wait_online
+
 step "asking for help leaves the service alone"
 before=$(pgrep -x i3t) || fail "no node process"
 sudo i3t join --help >/dev/null
@@ -279,6 +306,13 @@ for path in /usr/local/bin/i3t /usr/local/libexec/i3t /etc/systemd/system/i3t.se
 done
 if pgrep -x i3t >/dev/null; then fail "an i3t process is still running after --uninstall"; fi
 sudo test -f /var/lib/i3t/controller.json || fail "state was deleted without --purge"
+code=0
+gone=$(sudo "$dir/i3t" status 2>&1) || code=$?
+[ "$code" -eq 1 ] || fail "i3t status with the service uninstalled exited $code, not 1: $gone"
+case "$gone" in
+    *"isn't installed"*) ;;
+    *) fail "i3t status does not say the service is not installed: $gone" ;;
+esac
 
 if [ -x "$dir/i3t-release" ]; then
     step "reinstall from a local signed HTTPS release and verify tamper/HTTP rejections"
