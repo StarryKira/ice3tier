@@ -192,8 +192,12 @@ class SupervisedNode(Node):
     def count(self, text: str) -> int:
         return self.read_log().count(text)
 
-    def i3t(self, *args: str) -> subprocess.CompletedProcess:
-        return self.host.run(str(self.program), "--state-dir", str(self.state), *args, check=False)
+    def i3t(self, *args: str, check: bool = False, input: str | None = None, timeout: float = 60) -> subprocess.CompletedProcess:
+        """节点在运行时用它自己的那一份程序问它（更新换的就是这一份）；还没有运行时（加入的时候）按 `Node.i3t` 的做法，
+        把节点程序临时起来。"""
+        if self.proc is None:
+            return super().i3t(*args, check=check, input=input, timeout=timeout)
+        return self.host.run(str(self.program), "--state-dir", str(self.state), *args, check=check, input=input, timeout=timeout)
 
     def block_controller(self, controller: Controller, blocked: bool = True) -> None:
         """这台机器连不上 controller（别的流量不受影响）：连接被直接拒绝。"""
