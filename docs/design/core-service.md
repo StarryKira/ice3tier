@@ -356,6 +356,7 @@
 - **`--join-token-file`**：连不上 controller 时退避着重试（1 秒起，最长 60 秒）；令牌写法不对、被 controller 拒绝时不再试，
   停在 `unjoined` 等 `i3t join`。读不了文件时记一条错误，Core 照样起来。
 - **`backoff`**：节点运行满 30 秒才把下次的间隔放回 1 秒。读状态目录出错（比如 `netmap.json` 坏了）也算在里面。
+  Windows 上节点绑得上别的程序占着的端口，那里端口被占不是起不来的原因。
 - **`set`**：所有设置现在都要重启才生效，所以节点在运行时 `restarted` 总是 `true`。配置本来就不合法时照样写进去
   （一项一项地修），原来合法的不许改成不合法；不是 TOML 的文件改不了。`can-forward` 照收、什么也不改。
 - **`settings`** 多了三项只读的：`port`（`i3t tune` 要）、`down`、`config_path`。**`identity`** 多了 `controller`、
