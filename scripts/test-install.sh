@@ -1,9 +1,10 @@
 #!/bin/sh
 # Runs deploy/install.sh for real on a throwaway machine (CI): installs the node from DIR as a system service (systemd
-# on Linux, launchd on macOS), joins it to a controller started here on loopback with `sudo i3t join`, checks that it
-# comes online, that `sudo i3t run` points at the service and that asking for help does not restart it, installs over
-# it, then uninstalls and checks nothing is left. Needs passwordless sudo and changes the machine: do not run it on
-# yours.
+# on Linux, launchd on macOS), checks that the service runs and waits before the node has joined, joins it to a
+# controller started here on loopback with `sudo i3t join`, checks that it comes online, that accounts the node allows
+# use it without sudo, that `sudo i3t run` points at the service and that asking for help does not restart it,
+# installs over it, then uninstalls and checks nothing is left. Needs passwordless sudo and changes the machine: do
+# not run it on yours.
 #
 # The controllers need a PostgreSQL: start the test one first (scripts/test-postgres.sh start) and export what it prints.
 #
@@ -159,21 +160,26 @@ export I3T_ADMIN_TOKEN I3T_ADMIN_URL
 ctl network create ci >/dev/null
 token=$(ctl token create --expires 30m | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["token"])')
 
-step "install without a token"
+step "install without a token: the service runs and waits to be joined"
 sudo sh "$repo/deploy/install.sh" --from "$dir"
 if [ "$os" = "Linux" ]; then
     [ "$(systemctl is-enabled i3t)" = "enabled" ] || fail "i3t.service is not enabled"
-    if systemctl is-active -q i3t; then fail "i3t.service runs before joining"; fi
 else
     [ -f "/Library/LaunchDaemons/$label.plist" ] || fail "no launchd plist"
 fi
+service_running || fail "the service does not run before joining"
+code=0
+sudo i3t status >"$work/unjoined.out" 2>&1 || code=$?
+[ "$code" -eq 3 ] || fail "i3t status before joining exited $code, not 3: $(cat "$work/unjoined.out")"
+grep -q 'Not joined' "$work/unjoined.out" || fail "i3t status does not say the node has not joined: $(cat "$work/unjoined.out")"
+[ -n "$(sudo i3t key)" ] || fail "the node has no key before joining"
 
 step "sudo i3t run points at the service"
 points_at_service i3t run
 points_at_service i3t --state-dir /var/lib/i3t/ run
 points_at_service env I3T_STATE_DIR="$work/elsewhere" i3t --state-dir /var/lib/i3t run
 
-step "sudo i3t join joins and starts the service"
+step "sudo i3t join joins through the running service"
 printf '%s\n' "$token" | sudo i3t join --can-relay
 wait_online
 wait_vnet
@@ -183,26 +189,20 @@ if [ "$os" = "Linux" ]; then
     [ "$(ps -o user= -p "$pid" | tr -d ' ')" = "i3t" ] || fail "the node does not run as user i3t"
 fi
 
-step "an account not listed in [local] is refused; once listed it sees the status without sudo"
+step "an account not listed in [local] is refused; once listed it uses the node without sudo, at once"
 if i3t status >"$work/local.out" 2>&1; then fail "an unlisted account got the status: $(cat "$work/local.out")"; fi
 grep -q 'local allow' "$work/local.out" || fail "the refusal does not say how to allow the account: $(cat "$work/local.out")"
 sudo i3t local allow "$(id -un)"
 sudo i3t local list
-if [ "$os" = "Linux" ]; then
-    sudo systemctl restart i3t
-else
-    sudo launchctl kickstart -k "system/$label"
-fi
-# `i3t routes` fails while no node answers (`i3t status` then only says so); wait for the restarted node with it.
-i=0
-until i3t routes >"$work/local.out" 2>&1; do
-    i=$((i + 1))
-    [ "$i" -lt 30 ] || fail "a listed reader still cannot see the routes: $(cat "$work/local.out")"
-    sleep 1
-done
 i3t status >"$work/local.out" 2>&1 || fail "a listed reader cannot see the status: $(cat "$work/local.out")"
 grep -q '^controller ' "$work/local.out" || fail "i3t status did not show the running node: $(cat "$work/local.out")"
+i3t routes >"$work/local.out" 2>&1 || fail "a listed reader cannot see the routes: $(cat "$work/local.out")"
+if i3t restart >"$work/local.out" 2>&1; then fail "a reader restarted the node: $(cat "$work/local.out")"; fi
+sudo i3t local allow "$(id -un)" --operator
+i3t restart >"$work/local.out" 2>&1 || fail "a listed operator cannot restart the node: $(cat "$work/local.out")"
+wait_online
 sudo i3t local deny "$(id -un)"
+if i3t status >"$work/local.out" 2>&1; then fail "a denied account still got the status: $(cat "$work/local.out")"; fi
 wait_online
 
 step "asking for help leaves the service alone"

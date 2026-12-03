@@ -24,7 +24,8 @@ RestartSec=2
 # 就算以后有人把上面的 Restart= 改成 on-failure，这个退出码也照样重启，更新才不会停在半路。
 SuccessExitStatus=75
 RestartForceExitStatus=75
-# 配置文件有错、还没有加入网络，或者被 controller 吊销、拒绝时以 78（EX_CONFIG）退出：重启也救不了，直接停下。
+# 以前的版本在配置文件有错、还没有加入网络，或者被 controller 吊销、拒绝时以 78（EX_CONFIG）退出：重启也救不了，直接停下。
+# 现在的版本这时不退出：节点程序开着本机接口等人来修、来加入（i3t status 说得出是哪一种）。这一行留给换回旧版本的时候。
 RestartPreventExitStatus=78
 LimitNOFILE=1048576
 

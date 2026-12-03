@@ -21,7 +21,7 @@ Settings are environment variables, set before the command. They apply to one ru
 What it installs:
   %ProgramFiles%\ice3tier   i3t.exe and wintun.dll (the virtual adapter's driver), added to the machine PATH
   %ProgramData%\i3t         the node's key and settings, readable by SYSTEM and Administrators only; the log is i3t.log
-  service "i3t"             starts at boot, restarts when it fails; `i3t join` starts it
+  service "i3t"             starts at boot, restarts when it fails; runs before joining and waits for `i3t join`
 #>
 
 # Everything runs in a child scope: piped into iex, this script shares the caller's session and must not leave its
@@ -1093,23 +1093,38 @@ namespace Ice3tier.Installer
         # This window too, so that `i3t` works in it right away.
         if (@($env:Path -split ';') -notcontains $dir) { $env:Path = $env:Path.TrimEnd(';') + ';' + $dir }
 
+        # The service always runs: before the node has joined it keeps its local pipe open and waits for `i3t join`.
+        # The node program is the one that changes the node; `i3t join` and the rest ask it, so wait until it answers.
+        $joined = Test-Path -LiteralPath (Join-Path $state 'controller.json')
+        Say "Starting the $service service"
+        Start-Service -Name $service
+        $answered = $false
+        for ($i = 0; ($i -lt 30) -and (-not $answered); $i++) {
+            # Through cmd.exe: Windows PowerShell turns a native program's redirected error output into errors.
+            & cmd.exe /c "`"$exe`" key > nul 2>&1"
+            if ($LASTEXITCODE -eq 0) { $answered = $true } else { Start-Sleep -Seconds 1 }
+        }
+        if (-not $answered) { throw "the $service service did not answer within 30 s; see $(Join-Path $state 'i3t.log')" }
+
         if ($token) {
             Say 'Joining the network'
+            # A node that has joined before leaves first, so that installing again with a token joins anew.
+            if ($joined) {
+                & $exe leave | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw 'i3t leave failed' }
+            }
             $arguments = @('join')
             if ($relay) { $arguments += '--can-relay' }
             if ($canExit) { $arguments += '--can-exit' }
-            # `i3t join` starts the service once the node has joined.
             $token | & $exe @arguments
             if ($LASTEXITCODE -ne 0) { throw 'i3t join failed' }
             Say 'i3t is running (check with: i3t status)'
-        } elseif (Test-Path -LiteralPath (Join-Path $state 'controller.json')) {
-            Say "This node has already joined; starting the $service service"
-            Start-Service -Name $service
-            Say 'i3t upgraded and running (check with: i3t status)'
+        } elseif ($joined) {
+            Say 'This node has already joined; i3t upgraded and running (check with: i3t status)'
         } else {
             Say 'Installation complete!'
             Write-Host ''
-            Write-Host 'Next step (joins and starts the service):'
+            Write-Host 'Next step:'
             Write-Host '  echo <enrollment-token> | i3t join   # add --can-relay or --can-exit if needed'
         }
     } finally {
