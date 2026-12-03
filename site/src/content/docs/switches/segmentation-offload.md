@@ -19,7 +19,7 @@ i3tctl network set --vnet-offload off
 
 保存之后，节点收到就把虚拟网卡重装一遍，不用重启。
 
-一台机器可以自己关掉，改完重启节点：
+一台机器可以自己关掉，节点自己重启使它生效：
 
 ```sh
 sudo i3t set offload off

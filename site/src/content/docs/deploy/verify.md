@@ -12,17 +12,19 @@ ping <虚拟 IP>               # 经虚拟网卡
 ssh <节点>.<网络>.i3t        # 按名字，比如 nas.home.i3t
 ```
 
-## 不用 sudo 查看
+## 不用 sudo
 
-`i3t status`、`i3t routes`、`i3t ping` 经节点的本机接口问正在运行的节点。root 和运行节点的账户总是可以，别的账户要由管理员先允许，节点重启之后生效：
+`i3t` 的命令都是经本机接口请节点程序去做的：看状态、量往返，加入网络、改设置、重启也是。root 和运行节点的账户总是可以，别的账户要由管理员先允许，允许了立刻生效：
 
 ```sh
-sudo i3t local allow alice       # 或者 group:staff：这个组的成员
-sudo systemctl restart i3t       # macOS：sudo launchctl kickstart -k system/com.github.fuqiuluo.ice3tier
-i3t status                       # alice 不用 sudo
+sudo i3t local allow alice              # 只看：status、routes、ping。或者 group:staff：这个组的成员
+sudo i3t local allow alice --operator   # 还能加入和离开网络、改设置、重启节点
+i3t status                              # alice 不用 sudo
 ```
 
-`sudo i3t local list` 列出允许了谁，`sudo i3t local deny alice` 撤销。名单在状态目录的 `config.toml` 的 `[local]` 里。Windows 上在管理员终端里执行 `i3t local allow <账户>`，再 `Restart-Service i3t`。
+`sudo i3t local list` 列出允许了谁，`sudo i3t local deny alice` 撤销。名单在状态目录的 `config.toml` 的 `[local]` 里。Windows 上在管理员终端里执行 `i3t local allow <账户>`。
+
+节点程序（系统服务）一直开着，节点有没有加入网络、配置对不对都一样。`i3t status` 说得出它现在怎么了：还没有加入、被 `i3t down` 停下了、配置有误、没能启动正在重试。它的退出码是 0（节点在运行）、3（节点程序在，节点没有在运行）或 1（连不上节点程序）。
 
 ## 名字
 

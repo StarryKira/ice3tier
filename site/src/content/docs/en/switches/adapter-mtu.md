@@ -19,7 +19,7 @@ i3tctl network set --vnet-mtu 1400
 
 Nodes reinstall their virtual adapter as soon as they get the setting. No restart is needed.
 
-A machine can set its own; restart the node afterwards:
+A machine can set its own; the node restarts itself to apply it:
 
 ```sh
 sudo i3t set mtu 1200

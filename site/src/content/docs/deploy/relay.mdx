@@ -24,20 +24,11 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components'
 
    已经加入的节点：
 
-   <Tabs syncKey="service">
-     <TabItem label="Linux">
-       ```sh
-       sudo i3t set can-relay on
-       sudo systemctl restart i3t
-       ```
-     </TabItem>
-     <TabItem label="macOS">
-       ```sh
-       sudo i3t set can-relay on
-       sudo launchctl kickstart -k system/com.github.fuqiuluo.ice3tier
-       ```
-     </TabItem>
-   </Tabs>
+   ```sh
+   sudo i3t set can-relay on
+   ```
+
+   节点自己重启使它生效，不用再重启服务。
 
 2. **放行端口。** 在服务器上放行 UDP 20330 和 TCP 20330。
 
@@ -62,7 +53,7 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components'
 
 ## 中继的地址
 
-中继的地址是自动找出来的。只有机房或路由器把另一个 IP 上的端口映射到这台机器时才需要写明，写完重启节点：
+中继的地址是自动找出来的。只有机房或路由器把另一个 IP 上的端口映射到这台机器时才需要写明，节点自己重启使它生效：
 
 ```sh
 sudo i3t set relay-address <IP>:<端口>
