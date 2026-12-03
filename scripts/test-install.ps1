@@ -178,7 +178,8 @@ try {
     Wait-Vnet
 
     Step 'the service comes back after its process is killed'
-    $killed = $node.ProcessId
+    # Asked again: the service was stopped and started in the step before.
+    $killed = (Get-CimInstance Win32_Service -Filter "Name='i3t'").ProcessId
     Stop-Process -Id $killed -Force
     $revived = 0
     for ($i = 0; ($i -lt 30) -and (($revived -eq 0) -or ($revived -eq $killed)); $i++) {
