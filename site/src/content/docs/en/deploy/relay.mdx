@@ -24,20 +24,11 @@ The server that runs the controller is usually the right place for one.
 
    For a node that has already joined:
 
-   <Tabs syncKey="service">
-     <TabItem label="Linux">
-       ```sh
-       sudo i3t set can-relay on
-       sudo systemctl restart i3t
-       ```
-     </TabItem>
-     <TabItem label="macOS">
-       ```sh
-       sudo i3t set can-relay on
-       sudo launchctl kickstart -k system/com.github.fuqiuluo.ice3tier
-       ```
-     </TabItem>
-   </Tabs>
+   ```sh
+   sudo i3t set can-relay on
+   ```
+
+   The node restarts itself to apply it; the service needs no restart.
 
 2. **Open the ports.** Open UDP 20330 and TCP 20330 on the server.
 
@@ -62,7 +53,7 @@ Declaring and enabling are both needed: the machine says it may relay, and the a
 
 ## Relay addresses
 
-Relay addresses are found automatically. Only when a provider or router maps a port on another IP address to the machine do you have to name it, then restart the node:
+Relay addresses are found automatically. Only when a provider or router maps a port on another IP address to the machine do you have to name it; the node restarts itself to apply it:
 
 ```sh
 sudo i3t set relay-address <ip>:<port>

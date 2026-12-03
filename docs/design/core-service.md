@@ -1,6 +1,6 @@
 # 节点服务模型：Core 常驻，命令行和 GUI 都是客户端（SPEC 草案）
 
-状态：草案，待讨论。建立在 [`local-rpc.md`](local-rpc.md)（本机 RPC，issue #102）之上，并改动了其中几节，见第 11 节。合并之前以 issue 里的结论为准。
+状态：方向已定（2026-12-03），阶段 A 已按本文实现（分支 `feat/local-rpc-issue-102`），实现时定下的细节和与前文不同的地方见第 16 节；阶段 B、C 还没有做。建立在 [`local-rpc.md`](local-rpc.md)（本机 RPC，issue #102）之上，并改动了其中几节，见第 11 节。
 
 下文的 **Core** 指节点进程（`i3t run`，通常由系统服务拉起），**服务** 指把 Core 登记到服务管理器（systemd、launchd、SCM）的那一份定义，**客户端** 指命令行 `i3t` 和桌面 GUI。
 
@@ -263,6 +263,9 @@
 
 ## 12. 待定的问题
 
+下面标着"本文"的做法都已经按本文定下（2026-12-03）。第 1 问定了：只当叫法，程序名和服务名都不改。第 2、4、7 问里
+没有"本文"的那一半还开着：`leave` 现在不通知 controller、不换密钥；令牌只从文件来；Linux 的 GUI 先做 deb/rpm。
+
 1. **名字**：只把"ice3tierd"当作叫法（本文），还是改程序名或服务名？
 2. **`leave`**：要不要通知 controller，让它把这个节点标成离开？离开时要不要换一把新密钥？
 3. **`down` 的持久化**：重启进程之后还是 `down`（本文，同 Tailscale），还是每次启动都回到运行？
@@ -318,3 +321,71 @@
 - `deploy/install.sh`、`deploy/install.ps1`、`deploy/systemd/i3t.service`：变薄，调用 `i3t service install`；包装脚本改为执行 root 所有的那份。
 - `tests/e2e/harness.py`、`tests/e2e/test_backup.py`、`scripts/test-install.sh`。
 - 文档站：服务模型、`i3t service`、`[local]`、`i3t status` 的退出码。
+
+## 15. crates 的划分
+
+节点的代码按"谁碰得到状态目录"分开。产物仍然是一个程序 `i3t`（第 10 节）。
+
+| crate | 内容 | 依赖 |
+|---|---|---|
+| `i3t-model`（`local` 模块） | 本机 RPC 的消息、状态、参数和结果 | — |
+| `i3t-local` | 客户端一侧：端点在哪里、帧、连上并确认对面是 Core、握手、调用，出的错带类型、不带界面文字。Windows 上两端都要用的几个安全对象小工具也在这里 | `i3t-model` |
+| `i3t-cli` | 命令行的前端：连不上时的诊断、各个经 RPC 的命令、状态的样子、`i3t` 的全部文字 | `i3t-local`、`i3t-model`、`i3t-lang` |
+| `i3t-agent` | Core：常驻的循环（`daemon`）、本机 RPC 的服务端（`local`）、节点本身 | `i3t-local`（端点和帧）及各层 |
+| `bins/i3t` | 一个程序：命令行的定义；`run`、`self-check`、`init` 是 Core 一侧的；`service`、`hosts --apply`、`tune`、`network cleanup`、`network status` 的本机勘查是改机器、看机器的；其余交给 `i3t-cli` | 以上全部，加 `i3t-vnet`、`i3t-underlay` |
+| 桌面程序（阶段 C） | GUI | `i3t-local`、`i3t-model`、`i3t-lang` |
+
+- `i3t-cli` 和桌面程序不依赖 `i3t-agent`：它们打不开状态目录，对节点的操作只能请 Core 去做（原则 2）。
+- 改机器的命令要 `i3t-vnet`（网卡、防火墙规则、hosts 区块）和 `i3t-underlay`（内核参数），所以留在 `bins/i3t`，不进 `i3t-cli`。
+  它们要的节点那一半（hosts 条目、节点的端口、网卡的状态）经 RPC 问来。
+- 客户端用 tokio：Windows 上同步打开的管道句柄读写互相排队，订阅和调用并行不了。桌面程序在后台线程上跑一个运行时。
+- 桌面程序放在自己的 workspace（`desktop/`，自己的 `Cargo.lock`）里：GUI 框架的依赖不进节点的锁文件，也不进 `cargo test --workspace`。
+
+## 16. 实现（阶段 A）
+
+代码：`crates/i3t-agent/src/daemon.rs`（常驻的循环）、`crates/i3t-agent/src/local/`（服务端，`log.rs` 是日志订阅）、
+`crates/i3t-local/`、`crates/i3t-cli/`、`bins/i3t/src/main.rs`。和前面各节不同、或者前面没写到的：
+
+- **进程的结构**（4.1）：主线程上一个单线程的运行时，跑本机 RPC 和看护节点的循环；节点在自己的线程和运行时里，
+  每次进程内重启都丢掉重建。问节点的事（`ping`）放到节点的运行时上做，运行时没了就算没问到。
+- **看一轮该做什么的顺序**：配置有误（`config_error`）→ 没加入（`unjoined`）→ `down` → controller 的裁决（`revoked`、
+  `rejected`）→ 运行。所以没加入时 `down` 只是记下开关，阶段仍是 `unjoined`；加入之后节点停着。
+- **静态模式**（`run --static`）：没有 controller，没有 `unjoined`；`join`、`leave` 回 `wrong_state`，说明里写原因。
+- **`revoked`、`rejected`** 记在进程里，不落盘：重启进程之后节点再连一次 controller，再被告知一次。`restart` 让它重试；
+  `up` 不重试。被吊销过的节点不拿 `--join-token-file` 的令牌加入回来（状态目录里还有加入过的记录）。
+- **`--join-token-file`**：连不上 controller 时退避着重试（1 秒起，最长 60 秒）；令牌写法不对、被 controller 拒绝时不再试，
+  停在 `unjoined` 等 `i3t join`。读不了文件时记一条错误，Core 照样起来。
+- **`backoff`**：节点运行满 30 秒才把下次的间隔放回 1 秒。读状态目录出错（比如 `netmap.json` 坏了）也算在里面。
+- **`set`**：所有设置现在都要重启才生效，所以节点在运行时 `restarted` 总是 `true`。配置本来就不合法时照样写进去
+  （一项一项地修），原来合法的不许改成不合法；不是 TOML 的文件改不了。`can-forward` 照收、什么也不改。
+- **`settings`** 多了三项只读的：`port`（`i3t tune` 要）、`down`、`config_path`。**`identity`** 多了 `controller`、
+  `network_cidr`、`netmap`（版本、对端数、relay 数）：`i3t status` 开头那一段用它们，不读状态目录。
+- **`down`、`leave`** 在节点收拾完之后才回应答，收拾期间阶段是 `restarting`（`requested`）；`set`、`restart`、`up`、`join`
+  先回应答再重启。命令行的 `set`、`restart`、`up` 等节点回到 `running` 才返回，停在别的阶段时说它怎么了、以非 0 退出。
+- **日志订阅**：只推 Core 自己记下来的级别（配置是 `info` 时要不到 `debug`）。参数 `backlog` 先补发最近若干条（最多 200）。
+  每个订阅最多排 64 条没写出去的，落下的丢掉，丢了几条写在下一条的 `dropped` 里。握手的 `caps` 现在是
+  `subscribe`、`set`、`join`、`local`、`log`。
+- **日志级别**跟着配置走：进程内重启时按新读到的 `[log] level` 调整；`I3T_LOG` 给了的话一直用它。
+- **同一个状态目录的第二个 Core**：Unix 上套接字有人在听，直接以错误退出。Windows 上管道被占时（可能是别的程序抢先建的）
+  记一条错误、不开本机 RPC、节点照常运行：不能让一个普通用户占住管道名就把节点停掉。
+- **连不上时的报错**（6.1）：`i3t service …` 还没有（阶段 B），所以"服务已停止"给的是各平台自己的启动命令
+  （`systemctl start i3t`、`launchctl kickstart …`、`Start-Service i3t`），"没有安装"指向安装脚本。套接字路径太长
+  （Unix 上约 100 字节）时单独说明。
+- **`i3t status`** 正好问在"节点刚自己停下、Core 还没定下阶段"的那一小段时等一下再问（最多 5 秒）。
+- **`i3t network status`** 连不上 Core 时照样做本机的勘查：节点被杀掉之后留下的规则就是这时候来查的。
+- **`i3t init`**（不在帮助里）：建好状态目录和密钥、打印公钥，和 Core 启动时做的一样。安装的那一层和测试用；
+  阶段 B 的 `i3t service install` 第一步就是它。它不是哪个客户端命令的退路。
+- **老的状态接口**：`status`、`routes`、`ping` 在本机 RPC 上没有人听时读状态目录里的 `local.json` 去问（只读，读得了
+  状态目录的账户才行，地址必须是回环地址）；别的命令这时说"正在运行的是旧版本的节点程序"。
+- **安装脚本**（阶段 A 只改到够用，变薄留给阶段 B）：服务装好就启动，没加入时也开着；带了令牌时等 Core 回应之后经它加入，
+  已经加入过的先 `leave`；`--no-vnet` 的 `set network off` 也在启动之后经 Core 做。`/usr/local/bin/i3t` 包装脚本：
+  别的账户执行除 `run`、`self-check` 之外的命令时用 root 所有的那一份（它们都是 Core 的客户端）；root 的 `join` 先确保服务在运行。
+  没有 systemd 的 Linux 上不替人加入：把令牌留在状态目录里，提示用 `i3t run --join-token-file` 启动。
+- **第 12 节里还开着的**，现在的做法：`leave` 不通知 controller、不换密钥；`local.list` 要 admin；`status` 的退出码用 3。
+- **还没有做的**（阶段 A 之外）：三个平台的 `i3t service`、包装脚本改为总是执行 root 所有的那一份、GUI。
+  `service install` 重复执行时只在种子程序不比已装的 Core 旧的时候才覆盖程序（Core 会自己更新，不能被装回旧的）。
+  GUI 第一版不做改机器的那几条命令的界面；Linux 上没有 `pkexec` 时不替人调 `sudo`，把要执行的命令给人复制。
+- **验收**：`cargo test`（`daemon` 的测试用真的套接字、假的 controller，把第 13 节阶段 A 的各条走了一遍；
+  `tests/restarts.rs` 数进程内重启前后打开的文件和线程，平时 20 次，`I3T_TEST_RESTARTS=100` 是 100 次）；
+  `tests/e2e`、`scripts/test-install.sh`、`scripts/test-install.ps1` 跟着改了。开工前的那一项（Windows 标准用户连
+  `\\.\pipe\i3t`）在 fork 的 CI 上跑过，windows-2022 和 windows-2025 都通过。

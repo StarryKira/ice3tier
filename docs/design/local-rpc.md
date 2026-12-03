@@ -318,7 +318,7 @@ operators = []
 
 ## 13. 实现（第一阶段）
 
-代码：`crates/i3t-model/src/local.rs`（消息）、`crates/i3t-agent/src/local/`（`server.rs` 握手和分发，`client.rs` 命令行的客户端，`access.rs` 授权，`unix.rs`、`windows.rs` 端点和对端身份）。和前面各节不同、或者前面没写到的：
+代码：`crates/i3t-model/src/local.rs`（消息）、`crates/i3t-agent/src/local/`（`server.rs` 握手和分发，`access.rs` 授权，`unix.rs`、`windows.rs` 监听和对端身份）、`crates/i3t-local/`（端点、帧、客户端；后来从 `i3t-agent` 里分出来的，见 `core-service.md` 第 15 节）。和前面各节不同、或者前面没写到的：
 
 - **Windows 客户端确认对面是 Core**：看管道的属主，不看服务端进程的令牌（5.3）。
 - **`ping` 找不到对端**：照旧回 `PingReport`，`outcome` 是 `unknown_node`，不另设 `unknown_peer` 错误码（6.5、6.8）。

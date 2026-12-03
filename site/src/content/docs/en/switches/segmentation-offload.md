@@ -19,7 +19,7 @@ i3tctl network set --vnet-offload off
 
 Nodes reinstall their virtual adapter as soon as they get the setting. No restart is needed.
 
-A machine can turn it off for itself; restart the node afterwards:
+A machine can turn it off for itself; the node restarts itself to apply it:
 
 ```sh
 sudo i3t set offload off
