@@ -227,7 +227,7 @@ case "$stopped" in
     *'service is stopped'*) ;;
     *) fail "i3t status does not say the service is stopped: $stopped" ;;
 esac
-if sudo i3t set can-exit on >"$work/stopped.out" 2>&1; then fail "i3t set went through with the service stopped: $(cat "$work/stopped.out")"; fi
+if refused=$(sudo i3t set can-exit on 2>&1); then fail "i3t set went through with the service stopped: $refused"; fi
 if [ "$os" = "Linux" ]; then
     sudo systemctl start i3t
 else
