@@ -1,6 +1,5 @@
 //! 加入网络：`i3t join` 做的事。
 
-use anyhow::anyhow;
 use i3t_model::Netmap;
 use i3t_model::control::{EnrollToken, Hello, PROTOCOL_REVISION};
 
@@ -8,6 +7,17 @@ use crate::config::{Capability, Config};
 use crate::control;
 use crate::program::Program;
 use crate::state::{ControllerInfo, StateDir};
+
+/// 加入没有成的原因里，重试也没有用的两种：别的（连不上 controller、它暂时有故障）过一会儿可能就好了。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum JoinRefusal {
+    /// 给的那段文字不是注册令牌。
+    #[error("{0}")]
+    NotAToken(String),
+    /// controller 拒绝了这个令牌（用过了、过期了、不认识）。
+    #[error("{0}")]
+    Rejected(String),
+}
 
 /// 加入时在命令行上给出的本地声明。没有给的保持配置文件里原来的值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -23,10 +33,10 @@ pub struct JoinOptions {
 ///
 /// # Errors
 ///
-/// 令牌无效、状态目录不可写、无法连接 controller，或 controller 拒绝注册。
+/// 令牌无效、状态目录不可写、无法连接 controller，或 controller 拒绝注册。令牌无效和被拒绝是 [`JoinRefusal`]。
 pub async fn join(state: &StateDir, token: &str, options: JoinOptions, program: &Program) -> anyhow::Result<Netmap> {
     // 令牌解析的细节（模型里的原话）对使用者没有用：说清楚它不是令牌、令牌从哪里来就够了。
-    let token: EnrollToken = token.parse().map_err(|_| anyhow!(crate::texts::texts().not_a_token))?;
+    let token: EnrollToken = token.trim().parse().map_err(|_| JoinRefusal::NotAToken(crate::texts::texts().not_a_token.to_owned()))?;
     let key = state.key_or_generate()?;
 
     let config_path = state.config_path();
@@ -132,6 +142,7 @@ mod tests {
         let state = StateDir::open(dir.path()).unwrap();
         let error = join(&state, &token, JoinOptions::default(), &program()).await.unwrap_err();
         assert!(format!("{error:#}").contains("令牌过期"));
+        assert!(matches!(error.downcast_ref(), Some(JoinRefusal::Rejected(_))), "{error:?}");
         assert_eq!(state.controller().unwrap(), None);
         assert!(state.netmap().unwrap().is_none());
     }
@@ -142,5 +153,6 @@ mod tests {
         let state = StateDir::open(dir.path()).unwrap();
         let error = join(&state, "hello", JoinOptions::default(), &program()).await.unwrap_err();
         assert!(format!("{error:#}").contains("i3t-"));
+        assert!(matches!(error.downcast_ref(), Some(JoinRefusal::NotAToken(_))), "{error:?}");
     }
 }

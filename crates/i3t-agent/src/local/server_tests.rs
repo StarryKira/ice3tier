@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use i3t_local::{CallError, Client, Greeting, OpenError};
 use i3t_model::local::{PingOutcome, PingPeer};
@@ -8,24 +8,39 @@ use tokio::task::JoinHandle;
 
 use super::*;
 
-/// 假的 Core：状态里的 `uptime_secs` 每问一次加一，`ping` 照着参数回。
+/// 假的 Core：状态里的 `uptime_secs` 每问一次加一，`ping` 照着参数回；`down` 时节点算作没有在运行。
+/// 别的方法把问的原样回去，只有 `restart` 说阶段不对。
 #[derive(Default)]
 struct Fake {
     asked: AtomicU64,
+    down: AtomicBool,
 }
 
 impl Backend for Fake {
-    fn status(&self) -> LiveStatus {
-        LiveStatus { version: "test".into(), uptime_secs: self.asked.fetch_add(1, Ordering::Relaxed) + 1, ..LiveStatus::default() }
+    fn status(&self) -> Option<LiveStatus> {
+        let up = !self.down.load(Ordering::Relaxed);
+        up.then(|| LiveStatus {
+            version: "test".into(),
+            uptime_secs: self.asked.fetch_add(1, Ordering::Relaxed) + 1,
+            ..LiveStatus::default()
+        })
     }
 
-    fn ping(&self, peer: String, count: u32) -> impl Future<Output = PingReport> + Send + 'static {
-        std::future::ready(PingReport {
+    fn ping(&self, peer: String, count: u32) -> impl Future<Output = Option<PingReport>> + Send + 'static {
+        let up = !self.down.load(Ordering::Relaxed);
+        std::future::ready(up.then(|| PingReport {
             peer: Some(PingPeer { id: 2, name: peer, virtual_ip: "10.66.0.2".parse().unwrap() }),
             outcome: PingOutcome::Done,
             sent: count,
             received: count,
             ..PingReport::default()
+        }))
+    }
+
+    fn ask(&self, asked: Asked) -> impl Future<Output = Result<Value, Refusal>> + Send + 'static {
+        std::future::ready(match asked.method.as_str() {
+            method::RESTART => Err((ErrorCode::WrongState, "not now".to_owned())),
+            _ => Ok(json!({"method": asked.method, "params": asked.params, "who": asked.who})),
         })
     }
 }
@@ -33,6 +48,10 @@ impl Backend for Fake {
 fn server(access: Access) -> (Arc<Server<Fake>>, watch::Sender<CoreState>) {
     let (state, states) = watch::channel(CoreState::Running);
     (Arc::new(Server::new(Fake::default(), access, "0.1.99".into(), Some(Supervisor::Systemd), states)), state)
+}
+
+fn operator() -> Identity {
+    someone(&["u:1002", "g:100"], false)
 }
 
 fn someone(principals: &[&str], admin: bool) -> Identity {
@@ -93,7 +112,7 @@ async fn a_listed_reader_is_welcomed_and_can_ask_for_the_status() {
     let (mut client, welcome) = greeted(&server, reader()).await;
     assert_eq!(
         welcome,
-        json!({"type": "welcome", "api": 1, "version": "0.1.99", "caps": ["subscribe"], "role": "reader",
+        json!({"type": "welcome", "api": 1, "version": "0.1.99", "caps": ["subscribe", "set", "join", "local"], "role": "reader",
                "state": {"state": "running"}, "supervisor": "systemd"})
     );
     send(&mut client, &json!({"type": "call", "id": 7, "method": "status"})).await;
@@ -331,4 +350,159 @@ async fn the_client_explains_a_refusal() {
     let OpenError::Refused(refused) = &error else { panic!("{error}") };
     assert_eq!(refused.code, ErrorCode::Unauthorized);
     assert!(refused.message.contains("u:1234"), "{error}");
+}
+
+#[tokio::test]
+async fn methods_need_their_role_and_the_rest_go_to_the_core() {
+    let (server, _state) = server(Access::of(&["u:1001"], &["u:1002"]));
+    let (mut reader_side, _) = greeted(&server, reader()).await;
+    send(&mut reader_side, &json!({"type": "call", "id": 1, "method": "identity"})).await;
+    assert_eq!(recv(&mut reader_side).await.unwrap()["value"]["method"], "identity");
+    for (id, operators_only) in ["set", "restart", "down", "up", "join", "leave"].into_iter().enumerate() {
+        send(&mut reader_side, &json!({"type": "call", "id": id + 2, "method": operators_only})).await;
+        assert_eq!(recv(&mut reader_side).await.unwrap()["code"], "unauthorized", "{operators_only}");
+    }
+
+    let (mut operator_side, welcome) = greeted(&server, operator()).await;
+    assert_eq!(welcome["role"], "operator");
+    let changes = json!({"changes": [{"setting": "mtu", "value": "1400"}]});
+    send(&mut operator_side, &json!({"type": "call", "id": 1, "method": "set", "params": changes})).await;
+    let answer = recv(&mut operator_side).await.unwrap();
+    assert_eq!(answer["value"], json!({"method": "set", "params": changes, "who": "test u:1002"}), "原样交给 Core，带着是谁");
+    for (id, admins_only) in ["local.list", "local.allow", "local.deny"].into_iter().enumerate() {
+        send(&mut operator_side, &json!({"type": "call", "id": id + 2, "method": admins_only})).await;
+        assert_eq!(recv(&mut operator_side).await.unwrap()["code"], "unauthorized", "{admins_only}");
+    }
+
+    let (mut admin_side, _) = greeted(&server, someone(&["u:0"], true)).await;
+    send(&mut admin_side, &json!({"type": "call", "id": 1, "method": "local.allow", "params": {"account": "alice", "role": "reader"}}))
+        .await;
+    assert_eq!(recv(&mut admin_side).await.unwrap()["value"]["method"], "local.allow");
+}
+
+#[tokio::test]
+async fn a_method_that_cannot_be_used_now_is_answered_with_the_state() {
+    let (server, state) = server(Access::of(&[], &["u:1002"]));
+    let (mut client, _) = greeted(&server, operator()).await;
+    send(&mut client, &json!({"type": "call", "id": 1, "method": "restart"})).await;
+    assert_eq!(
+        recv(&mut client).await.unwrap(),
+        json!({"type": "error", "id": 1, "code": "wrong_state", "message": "not now", "state": {"state": "running"}})
+    );
+
+    // 节点停着：状态和 ping 问不到，说出现在的阶段；Core 在哪个阶段照样问得到。
+    server.backend.down.store(true, Ordering::Relaxed);
+    state.send_replace(CoreState::Unjoined);
+    for (id, method) in [(2, json!({"method": "status"})), (3, json!({"method": "ping", "params": {"peer": "nas"}}))] {
+        let mut call = json!({"type": "call", "id": id});
+        call.as_object_mut().unwrap().extend(method.as_object().unwrap().clone());
+        send(&mut client, &call).await;
+        let error = recv(&mut client).await.unwrap();
+        assert_eq!((error["code"].as_str(), &error["state"]), (Some("wrong_state"), &json!({"state": "unjoined"})), "{error}");
+        assert!(error["message"].as_str().unwrap().contains("unjoined"), "{error}");
+    }
+    send(&mut client, &json!({"type": "call", "id": 4, "method": "state"})).await;
+    assert_eq!(recv(&mut client).await.unwrap()["value"], json!({"state": "unjoined"}));
+}
+
+#[tokio::test]
+async fn a_restart_inside_the_process_keeps_connections_and_shows_every_state() {
+    let (server, state) = server(readers());
+    let (mut client, _) = greeted(&server, reader()).await;
+    send(&mut client, &json!({"type": "subscribe", "id": 1, "topic": "state"})).await;
+    assert_eq!(recv(&mut client).await.unwrap()["value"], json!({"state": "running"}));
+    send(&mut client, &json!({"type": "subscribe", "id": 2, "topic": "status", "params": {"interval_ms": 500}})).await;
+    assert_eq!(recv(&mut client).await.unwrap()["topic"], "status");
+
+    // 改了设置：节点在进程内重启，连接留着。节点停着的这一段不推状态。
+    server.backend.down.store(true, Ordering::Relaxed);
+    for (next, written) in [
+        (CoreState::Restarting { reason: RestartReason::Settings }, json!({"state": "restarting", "reason": "settings"})),
+        (CoreState::Starting, json!({"state": "starting"})),
+    ] {
+        state.send_replace(next);
+        assert_eq!(recv(&mut client).await.unwrap(), json!({"type": "event", "id": 1, "topic": "state", "value": written}));
+    }
+    server.backend.down.store(false, Ordering::Relaxed);
+    state.send_replace(CoreState::Running);
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        let event = recv(&mut client).await.unwrap();
+        seen.push(event["topic"].as_str().unwrap().to_owned());
+    }
+    seen.sort();
+    assert_eq!(seen, ["state", "status"], "回到 running 之后接着推状态");
+    send(&mut client, &json!({"type": "call", "id": 3, "method": "state"})).await;
+    let mut answer = recv(&mut client).await.unwrap();
+    while answer["type"] == "event" {
+        answer = recv(&mut client).await.unwrap();
+    }
+    assert_eq!(answer, json!({"type": "result", "id": 3, "value": {"state": "running"}}), "连接还在");
+}
+
+#[tokio::test]
+async fn logs_go_to_operators_with_a_backlog_and_a_count_of_what_a_slow_reader_missed() {
+    let hub = LogHub::new();
+    let (_state, states) = watch::channel(CoreState::Running);
+    let access = Access::of(&["u:1001"], &["u:1002"]);
+    let server = Arc::new(Server::new(Fake::default(), access, "0.1.99".into(), None, states).with_logs(Some(Arc::clone(&hub))));
+    let log = |level: &str, message: String| {
+        tracing::subscriber::with_default(
+            tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), hub.layer()),
+            || match level {
+                "warn" => tracing::warn!("{message}"),
+                "debug" => tracing::debug!("{message}"),
+                _ => tracing::info!("{message}"),
+            },
+        );
+    };
+
+    let (mut reader_side, welcome) = greeted(&server, reader()).await;
+    assert!(welcome["caps"].as_array().unwrap().contains(&json!("log")), "{welcome}");
+    send(&mut reader_side, &json!({"type": "subscribe", "id": 1, "topic": "log"})).await;
+    assert_eq!(recv(&mut reader_side).await.unwrap()["code"], "unauthorized", "日志里有出口替别人连的目标地址");
+
+    log("info", "before one".into());
+    log("warn", "before two".into());
+    let (mut client, _) = greeted(&server, operator()).await;
+    send(&mut client, &json!({"type": "subscribe", "id": 2, "topic": "log", "params": {"level": "loud"}})).await;
+    assert_eq!(recv(&mut client).await.unwrap()["code"], "bad_request");
+    send(&mut client, &json!({"type": "subscribe", "id": 2, "topic": "log", "params": {"level": "warn", "backlog": 10}})).await;
+    let line = recv(&mut client).await.unwrap();
+    assert_eq!((line["topic"].as_str(), line["value"]["message"].as_str()), (Some("log"), Some("before two")), "只要 warn 以上的");
+    assert_eq!(line["value"]["level"], "warn");
+    assert!(line["value"].get("dropped").is_none(), "{line}");
+    log("info", "skipped".into());
+    log("warn", "after".into());
+    assert_eq!(recv(&mut client).await.unwrap()["value"]["message"], "after");
+
+    // 读得慢：排满之后推它的任务等着，落下的由广播丢掉，丢了几条写在下一条里。
+    let (mut slow, _) = connect(&server, operator(), 256);
+    send(&mut slow, &json!({"type": "hello", "api": API, "client": "test/1"})).await;
+    recv(&mut slow).await.unwrap();
+    send(&mut slow, &json!({"type": "subscribe", "id": 1, "topic": "log", "params": {"level": "debug"}})).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for index in 0..4000 {
+        log("debug", format!("burst {index}"));
+        if index % 500 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    log("warn", "last".into());
+    let (mut received, mut dropped) = (0u64, 0u64);
+    loop {
+        let event = recv(&mut slow).await.unwrap();
+        received += 1;
+        dropped += event["value"]["dropped"].as_u64().unwrap_or(0);
+        if event["value"]["message"] == "last" {
+            break;
+        }
+    }
+    assert!(dropped > 0, "读得慢的丢了一些");
+    assert_eq!(received + dropped, 4001, "收到的加上丢的就是全部");
+
+    send(&mut slow, &json!({"type": "unsubscribe", "id": 1})).await;
+    log("warn", "after unsubscribe".into());
+    send(&mut slow, &json!({"type": "call", "id": 9, "method": "state"})).await;
+    assert_eq!(recv(&mut slow).await.unwrap()["id"], 9, "取消之后不再推");
 }

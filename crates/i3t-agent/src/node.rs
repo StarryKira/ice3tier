@@ -1,4 +1,4 @@
-//! 把各层装成一个运行着的节点：`i3t run` 做的事。
+//! 把各层装成一个运行着的节点。什么时候运行它、它停下之后怎么办，由 Core 定（[`daemon`](crate::daemon)）。
 //!
 //! ```text
 //! controller 的长连接 ──▶ netmap ──▶ 按本机配置调整 ──▶ 数据面、入口、出口
@@ -14,7 +14,7 @@
 //! 3. controller 的指示交给 [`update`](crate::update)，包经长连接取，状态的每次变化马上上报。
 //! 4. 更新进入“排空中”阶段后不再接受新流（见 [`drain`](crate::drain)）：入口与出口均明确拒绝新请求，监听器保持开启；
 //!    对端不再在和本节点之间的 ice3proxy 上开新的流。
-//! 5. 程序文件换好之后把最后的状态报上去，然后返回 [`Outcome::Restart`]。
+//! 5. 程序文件换好之后把最后的状态报上去，然后返回 [`Outcome::Restart`]：这时要换一个进程。
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -42,7 +42,7 @@ use crate::exit_test::ExitTests;
 use crate::flows;
 use crate::join::hello;
 use crate::lanes::NodeLanes;
-use crate::local::{CoreState, LocalServers, RestartReason, RpcSetup, Supervisor};
+use crate::local::LocalServers;
 use crate::memory;
 use crate::performance::Performance;
 use crate::persist::{self, StatePorts};
@@ -67,13 +67,7 @@ pub enum Source {
     Static(PathBuf),
 }
 
-/// 无法通过重启恢复的退出码（sysexits 的 `EX_CONFIG`）：配置文件有误、尚未加入网络，或被 controller 吊销、拒绝。
-///
-/// systemd 单元里用 `RestartPreventExitStatus=78` 拦住它，免得 `Restart=always` 加 `StartLimitIntervalSec=0`
-/// 每两秒白白重启一次、刷日志或者反复打 controller。
-pub const NO_RESTART_EXIT_CODE: u8 = 78;
-
-/// 节点遇到了无法通过重启恢复的错误：在修正配置、重新加入网络或管理员处理之前，重复启动仍会同样失败。
+/// 节点遇到了再启动一次也不会好的情况：重新加入网络之前，重复启动仍会同样停下。Core 据此停在对应的阶段，不再重试。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum StopError {
     #[error("{NOT_JOINED}")]
@@ -84,7 +78,7 @@ pub enum StopError {
     Rejected,
 }
 
-/// 节点是怎么停下来的。
+/// 节点（或者整个 Core）是怎么停下来的。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// 被要求停止。
@@ -93,6 +87,22 @@ pub enum Outcome {
     /// 以 [`RESTART_EXIT_CODE`](i3t_update::RESTART_EXIT_CODE) 退出，由外部守护进程拉起。
     Restart,
 }
+
+/// 运行一次节点要的东西。
+pub(crate) struct Start {
+    pub(crate) state: StateDir,
+    pub(crate) source: Source,
+    pub(crate) program: Program,
+    /// 运行时实际的工作线程数（见 [`starting_performance`]）：档位换了、要的线程数和它不同时，上报里说要重启。
+    pub(crate) threads: usize,
+    /// 节点起来了（端口绑上了，各层装好了）时调用一次：从这时起可以问它的状态。
+    pub(crate) ready: Box<dyn FnOnce(Arc<Runtime>) + Send>,
+    /// 节点要停了、还没有开始收拾（拆虚拟网卡、关端口）时调用一次，说它是怎么停的。
+    pub(crate) ending: Ending,
+}
+
+/// 节点要停时调用的：参数是它怎么停的。
+pub(crate) type Ending = Box<dyn FnOnce(&anyhow::Result<Outcome>) + Send>;
 
 /// 进程启动时该用的性能档位设置：按本机配置文件，和 controller 上次下发的（或者静态 netmap 里写的）档位。
 /// 运行时要按它的线程数来建，所以在 [`run`] 之前单独算。
@@ -109,27 +119,18 @@ pub fn starting_performance(state: &StateDir, source: &Source) -> anyhow::Result
     Ok(Performance::resolve(netmap.and_then(|netmap| netmap.me.profile), &config.performance))
 }
 
-fn read_static(path: &Path) -> anyhow::Result<Netmap> {
+pub(crate) fn read_static(path: &Path) -> anyhow::Result<Netmap> {
     let text = std::fs::read(path).with_context(|| format!("读 netmap 文件 {}", path.display()))?;
     serde_json::from_slice(&text).with_context(|| format!("解析 netmap 文件 {}", path.display()))
 }
 
 /// 运行节点，直到 `shutdown` 完成、controller 吊销了这个节点，或者程序文件换过了需要重启。
 ///
-/// `threads` 是运行时实际的工作线程数（见 [`starting_performance`]）：档位换了、要的线程数和它不同时，上报里说要重启。
-/// `supervisor` 是谁在看护这个进程（退出之后谁把它拉起来），本机接口告诉客户端；终端里运行时没有。
-///
 /// # Errors
 ///
 /// 配置文件有误、尚未加入网络、端口绑定失败，或运行期间被 controller 吊销、拒绝。
-pub async fn run(
-    state: StateDir,
-    source: Source,
-    program: Program,
-    threads: usize,
-    supervisor: Option<Supervisor>,
-    shutdown: impl Future<Output = ()>,
-) -> anyhow::Result<Outcome> {
+pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> anyhow::Result<Outcome> {
+    let Start { state, source, program, threads, ready, ending } = start;
     let config = Config::load(&state.config_path())?;
     for section in config.retired() {
         tracing::info!(section, "配置文件中的该节已废弃（透明访问已由虚拟网卡取代，见 [network]），将忽略该配置，可安全删除");
@@ -296,8 +297,8 @@ pub async fn run(
         flows::publish(move || runtime.sample_flows(), flows_tx)
     });
     let follow_routes = tokio::spawn(runtime.history.clone().follow(endpoint.route_changes()));
-    let rpc = RpcSetup { access: &config.local, supervisor };
-    let local_servers = LocalServers::start(&runtime, &state, config.metrics.listen.addr(), &rpc).await;
+    let local_servers = LocalServers::start(&runtime, &state, config.metrics.listen.addr()).await;
+    ready(Arc::clone(&runtime));
 
     let outcome = match controller {
         Some(controller) => {
@@ -378,12 +379,9 @@ pub async fn run(
     };
 
     tracing::info!("节点停止");
-    // 先告诉本机的客户端（GUI 据此显示"正在重启"而不是"没有在运行"），再拆虚拟网卡。
-    let farewell = match &outcome {
-        Ok(Outcome::Restart) => CoreState::Restarting { reason: RestartReason::Update },
-        Ok(Outcome::Stopped) | Err(_) => CoreState::Stopping,
-    };
-    local_servers.stop(farewell).await;
+    // 先告诉本机的客户端（桌面程序据此显示"正在重启"而不是"没有在运行"），再拆虚拟网卡。
+    ending(&outcome);
+    drop(local_servers);
     vnet.stop().await;
     save_quota.abort();
     persist::save_quota_now(&state_for_quota, &exit);
@@ -698,7 +696,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = StateDir::open(dir.path()).unwrap();
         let program = Program { version: crate::Version::new(0, 1, 0), path: PathBuf::from("/usr/local/bin/i3t"), blocker: None };
-        let error = run(state, Source::Controller, program, 1, None, std::future::pending()).await.unwrap_err();
+        let start = Start {
+            state,
+            source: Source::Controller,
+            program,
+            threads: 1,
+            ready: Box::new(|_| panic!("没加入的节点起不来")),
+            ending: Box::new(|_| panic!("没起来的节点没有什么要收拾的")),
+        };
+        let error = run(start, std::future::pending()).await.unwrap_err();
         assert_eq!(error.downcast_ref::<StopError>(), Some(&StopError::NotJoined), "{error:#}");
     }
 }

@@ -1,18 +1,20 @@
 //! 节点在本机开的接口：
 //!
-//! - **本机 RPC**：`i3t status`、`i3t routes`、`i3t ping` 和以后的桌面 GUI 向正在运行的节点（Core）问状态、让它量往返。
-//!   Unix 上是 Unix 域套接字，Windows 上是命名管道（端点见 [`Endpoint`]），消息见 [`i3t_model::local`]。谁能用由 Core
-//!   按操作系统报告的对端身份决定：root、节点自己的账户（Windows 上还有 SYSTEM 和提权的管理员）总是可以，别的账户要在
-//!   `config.toml` 的 `[local]` 里列出（`i3t local allow`），所以普通用户不提权也能看状态。
+//! - **本机 RPC**：命令行 `i3t` 和桌面程序经它和节点进程（Core）说话：问状态、量往返，请它加入网络、改设置、重启。
+//!   Core 一启动就开着它（[`Rpc`]），节点有没有在运行都一样。Unix 上是 Unix 域套接字，Windows 上是命名管道（端点见
+//!   [`Endpoint`]），消息见 [`i3t_model::local`]，客户端一侧在 `i3t-local` 里。谁能用由 Core 按操作系统报告的对端身份
+//!   决定：root、节点自己的账户（Windows 上还有 SYSTEM 和提权的管理员）总是可以，别的账户要在 `config.toml` 的
+//!   `[local]` 里列出（`i3t local allow`），所以普通用户不提权也能用。
 //! - **指标**：`http://<配置里的地址>/metrics`，Prometheus 的文本格式，不带认证。里面只有计数和对端的名字，
 //!   没有密钥、令牌和目标地址。地址在 `config.toml` 的 `[metrics]` 里，写 `"off"` 就不开。
 //! - **老的本机状态接口**：回环地址上一个系统挑的端口，每个请求带每次启动生成的令牌（`/status`、`/ping`），
 //!   端口和令牌写在状态目录的 `local.json` 里，所以只有能读状态目录的账户问得了。本机 RPC 之前的命令行只认它，
 //!   所以再保留两个小版本：新的命令行连不上本机 RPC 时（问的是老的节点）也退回去用它。
 //!
-//! 这些接口都不是节点运行所必需的：启动失败只记日志，节点照常运行。
+//! 后两个是运行着的节点开的（[`LocalServers`]），不是节点运行所必需的：启动失败只记日志，节点照常运行。
 
 mod access;
+mod log;
 mod server;
 #[cfg(unix)]
 mod unix;
@@ -24,13 +26,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(crate) use access::Access;
 pub use access::{Account, Role, resolve};
 use anyhow::{Context, anyhow};
 use i3t_local::{CallError, Client, Greeting, OpenError};
 pub use i3t_local::{Endpoint, system_state_dir};
 use i3t_model::local::{ByeReason, method};
 pub use i3t_model::local::{CoreState, PingParams, RestartReason, Supervisor};
+pub use log::LogHub;
 use serde_json::Value;
+pub(crate) use server::{Asked, Backend, Refusal};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -39,9 +44,7 @@ use unix as platform;
 #[cfg(windows)]
 use windows as platform;
 
-use self::access::Access;
-use self::server::{Backend, Server};
-use crate::config::LocalAccess;
+use self::server::Server;
 use crate::http::{self, Request, Response};
 use crate::metrics;
 use crate::ping::{self, PingReport};
@@ -61,37 +64,63 @@ const STATUS_WAIT: Duration = Duration::from_secs(10);
 /// 等一次 `ping` 的结果最多这么久：节点那边最多做 [`ping::DEADLINE`]。
 const PING_WAIT: Duration = ping::DEADLINE.saturating_add(Duration::from_secs(5));
 
-/// 开着的本机接口。用完调用 [`LocalServers::stop`]；直接丢弃也会关掉，只是不向客户端告别。
-pub(crate) struct LocalServers {
-    state: StateDir,
-    tasks: Vec<JoinHandle<()>>,
-    rpc: Option<Rpc>,
-}
+/// 同一个端点上已经有另一个 Core 在听：同一个状态目录只能运行一个节点。
+#[derive(Debug, thiserror::Error)]
+#[error("{0} 上已经有另一个节点在听：同一个状态目录只能运行一个节点")]
+pub(crate) struct AlreadyServed(pub(crate) String);
 
-/// 开着的本机 RPC。
-struct Rpc {
-    server: Arc<Server<Node>>,
-    state: watch::Sender<CoreState>,
+/// 开着的本机 RPC。进程活多久它开多久，节点有没有在运行都一样。
+pub(crate) struct Rpc<B> {
+    server: Arc<Server<B>>,
     task: JoinHandle<()>,
 }
 
-/// 本机 RPC 怎么开。
-pub(crate) struct RpcSetup<'a> {
-    pub(crate) access: &'a LocalAccess,
-    pub(crate) supervisor: Option<Supervisor>,
+impl<B: Backend> Rpc<B> {
+    /// 在 `endpoint` 上开本机 RPC，问题交给 `backend` 答。一开始只有 root 和 Core 自己的账户（Windows 上还有提权的
+    /// 管理员）进得来，读到配置之后用 [`Rpc::set_access`] 换成 `[local]` 里写的。
+    ///
+    /// # Errors
+    ///
+    /// 端点建不出来。已经有另一个 Core 在听时是 [`AlreadyServed`]。
+    pub(crate) fn start(
+        endpoint: &Endpoint,
+        backend: B,
+        version: String,
+        supervisor: Option<Supervisor>,
+        state: watch::Receiver<CoreState>,
+        logs: Option<Arc<LogHub>>,
+    ) -> anyhow::Result<Self> {
+        let listener = platform::Listener::bind(endpoint)?;
+        let server = Arc::new(Server::new(backend, Access::default(), version, supervisor, state).with_logs(logs));
+        tracing::info!(%endpoint, ?supervisor, "本机接口已启动");
+        let task = tokio::spawn(platform::accept(listener, Arc::clone(&server)));
+        Ok(Self { server, task })
+    }
+
+    /// 换一份访问规则。之后握手的连接按它来，已经连着的保持握手时定下的角色。
+    pub(crate) fn set_access(&self, access: Access) {
+        self.server.set_access(access);
+    }
+
+    /// 关掉。调用之前先把 [`CoreState`] 设成要告别的阶段：客户端收到它和 `bye`，最多等 [`server::BYE_TIMEOUT`]。
+    pub(crate) async fn stop(self) {
+        self.server.drained(server::BYE_TIMEOUT).await;
+        self.task.abort();
+        // 等它真的结束：监听的套接字文件在它结束时删掉。
+        let _ = self.task.await;
+    }
+}
+
+/// 运行着的节点开的两个 HTTP 接口：老的本机状态接口和指标。丢弃时关掉。
+pub(crate) struct LocalServers {
+    state: StateDir,
+    tasks: Vec<JoinHandle<()>>,
 }
 
 impl LocalServers {
-    /// 启动本机 RPC、老的本机状态接口，以及（若配置未关闭）指标接口。
-    pub(crate) async fn start(runtime: &Arc<Runtime>, state: &StateDir, metrics_at: Option<SocketAddr>, rpc: &RpcSetup<'_>) -> Self {
+    /// 启动老的本机状态接口，以及（若配置未关闭）指标接口。
+    pub(crate) async fn start(runtime: &Arc<Runtime>, state: &StateDir, metrics_at: Option<SocketAddr>) -> Self {
         let mut tasks = Vec::new();
-        let rpc = match start_rpc(runtime, state, rpc) {
-            Ok(rpc) => Some(rpc),
-            Err(error) => {
-                tracing::error!("本机接口启动失败，i3t status、i3t routes 和桌面程序将无法查询运行状态：{error:#}");
-                None
-            }
-        };
         match start_status(runtime, state).await {
             Ok(task) => tasks.push(task),
             Err(error) => tracing::warn!("老的本机状态接口启动失败，旧版本的 i3t status 将无法查询运行状态：{error:#}"),
@@ -111,60 +140,19 @@ impl LocalServers {
                 }
             }
         }
-        Self { state: state.clone(), tasks, rpc }
-    }
-
-    /// 关掉所有接口。本机 RPC 的客户端先收到 `state`（订阅了的话）和 `bye`，最多等 [`server::BYE_TIMEOUT`]。
-    pub(crate) async fn stop(mut self, state: CoreState) {
-        if let Some(rpc) = self.rpc.take() {
-            rpc.state.send_replace(state);
-            rpc.server.drained(server::BYE_TIMEOUT).await;
-            rpc.task.abort();
-            // 等它真的结束：监听的套接字文件在它结束时删掉。
-            let _ = rpc.task.await;
-        }
+        Self { state: state.clone(), tasks }
     }
 }
 
 impl Drop for LocalServers {
     fn drop(&mut self) {
-        for task in self.tasks.iter().chain(self.rpc.as_ref().map(|rpc| &rpc.task)) {
+        for task in &self.tasks {
             task.abort();
         }
         if let Err(error) = self.state.remove_local() {
             tracing::debug!("删除本机状态接口记录失败：{error:#}");
         }
     }
-}
-
-/// 运行着的节点能回答的问题。
-struct Node(Arc<Runtime>);
-
-impl Backend for Node {
-    fn status(&self) -> LiveStatus {
-        live_status(&self.0)
-    }
-
-    fn ping(&self, peer: String, count: u32) -> impl Future<Output = PingReport> + Send + 'static {
-        let runtime = Arc::clone(&self.0);
-        async move { ping::ping(&runtime, &peer, count).await }
-    }
-}
-
-fn start_rpc(runtime: &Arc<Runtime>, state: &StateDir, setup: &RpcSetup<'_>) -> anyhow::Result<Rpc> {
-    let endpoint = Endpoint::of(state.path());
-    let listener = platform::Listener::bind(&endpoint)?;
-    let (state_tx, state_rx) = watch::channel(CoreState::Running);
-    let server = Arc::new(Server::new(
-        Node(Arc::clone(runtime)),
-        Access::resolve(setup.access),
-        runtime.program.version.to_string(),
-        setup.supervisor,
-        state_rx,
-    ));
-    tracing::info!(%endpoint, supervisor = ?setup.supervisor, "本机接口已启动");
-    let task = tokio::spawn(platform::accept(listener, Arc::clone(&server)));
-    Ok(Rpc { server, state: state_tx, task })
 }
 
 /// 这个进程是谁拉起来的：systemd 和 launchd 按它们留下的痕迹认（父进程是 1 号进程，带着它们设的环境变量）。

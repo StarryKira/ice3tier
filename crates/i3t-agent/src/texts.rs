@@ -82,6 +82,15 @@ pub(crate) struct Rpc {
     pub(crate) interval: fn(u64, u64) -> String,
     pub(crate) too_many_subscriptions: fn(usize) -> String,
     pub(crate) internal: fn(&str) -> String,
+    /// 这个方法（第一个参数）在 Core 现在的阶段（第二个参数）用不了。
+    pub(crate) wrong_state: fn(&str, &str) -> String,
+    pub(crate) already_joined: &'static str,
+    pub(crate) no_changes: &'static str,
+    /// `local.allow` 只能给 reader 和 operator。
+    pub(crate) listed_role: &'static str,
+    /// `local.allow` 的账户在这台机器上找不到。
+    pub(crate) unresolved: fn(&str) -> String,
+    pub(crate) log_level: fn(&str) -> String,
     /// 命令行：连不上端点（不是因为没有节点在运行）。
     pub(crate) unreachable: fn(&str, &str) -> String,
     /// 命令行：对面不是节点。
@@ -194,6 +203,15 @@ static ZH: Texts = Texts {
         interval: |low, high| format!("interval_ms 必须在 {low} 至 {high} 之间"),
         too_many_subscriptions: |most| format!("一条连接最多 {most} 个订阅"),
         internal: |detail| format!("节点内部错误：{detail}"),
+        wrong_state: |method, state| match method {
+            "" => format!("节点现在处于 {state} 阶段，做不了这件事"),
+            method => format!("节点现在处于 {state} 阶段，用不了 {method}"),
+        },
+        already_joined: "这个节点已经加入了网络。要换一个网络，先执行 i3t leave",
+        no_changes: "没有要改的设置",
+        listed_role: "[local] 里只能列出 reader 和 operator",
+        unresolved: |account| format!("这台机器上找不到账户或组 {account}，没有写进配置文件"),
+        log_level: |level| format!("不认识的日志级别 {level:?}：可以是 error、warn、info、debug、trace"),
         unreachable: |endpoint, error| format!("连不上节点的本机接口 {endpoint}：{error}"),
         impostor: |endpoint, who| format!("本机接口 {endpoint} 的另一端不是节点（属于 {who}），没有向它发送任何内容"),
         refused: |message| format!("节点拒绝了连接：{message}"),
@@ -315,6 +333,15 @@ static EN: Texts = Texts {
         interval: |low, high| format!("interval_ms must be between {low} and {high}"),
         too_many_subscriptions: |most| format!("At most {most} subscriptions per connection"),
         internal: |detail| format!("The node failed: {detail}"),
+        wrong_state: |method, state| match method {
+            "" => format!("The node is {state} and can't do this now"),
+            method => format!("The node is {state}: {method} can't be used now"),
+        },
+        already_joined: "This node has joined a network already. To join another one, run i3t leave first",
+        no_changes: "No setting to change",
+        listed_role: "Only reader and operator can be listed in [local]",
+        unresolved: |account| format!("No account or group {account} on this machine; nothing was written"),
+        log_level: |level| format!("Unknown log level {level:?}: use error, warn, info, debug or trace"),
         unreachable: |endpoint, error| format!("Can't reach the node's local interface at {endpoint}: {error}"),
         impostor: |endpoint, who| format!("The other end of {endpoint} isn't the node (it belongs to {who}); sent it nothing"),
         refused: |message| format!("The node refused the connection: {message}"),

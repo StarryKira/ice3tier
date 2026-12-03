@@ -18,16 +18,20 @@ use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use clap::{CommandFactory, Parser, Subcommand};
-use i3t_agent::config::{Change, Config, InvalidConfig, Setting};
+use i3t_agent::config::{Change, Config, Setting};
+use i3t_agent::daemon;
 use i3t_agent::join::{JoinOptions, join};
-use i3t_agent::local::{Account, Endpoint, Role, Supervisor, Target};
-use i3t_agent::node::{self, Outcome, Source, StopError};
+use i3t_agent::local::{Account, Endpoint, LogHub, Role, Supervisor, Target};
+use i3t_agent::node::{Outcome, Source};
 use i3t_agent::program::Program;
 use i3t_agent::state::StateDir;
-use i3t_agent::{NO_RESTART_EXIT_CODE, RESTART_EXIT_CODE, Version, local, selfcheck};
+use i3t_agent::{RESTART_EXIT_CODE, Version, local, selfcheck};
 use i3t_lang::Lang;
 use i3t_lang::table::{Fields, Table};
 use i3t_update::SelfCheckFailure;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Registry, fmt, reload};
 
 use crate::texts::texts;
 
@@ -66,6 +70,9 @@ enum Command {
     Run {
         #[arg(long)]
         r#static: Option<PathBuf>,
+        // 从没加入过网络时用这个文件里的注册令牌加入；`-` 是标准输入。
+        #[arg(long, conflicts_with = "static")]
+        join_token_file: Option<PathBuf>,
         // Windows 的服务控制管理器启动服务时带着它（见 `service`），不是给人用的。
         #[cfg(windows)]
         #[arg(long, hide = true)]
@@ -167,7 +174,11 @@ fn command(lang: Lang) -> clap::Command {
         .mut_subcommand("join", |sub| {
             sub.about(h.join).mut_arg("can_exit", |arg| arg.help(h.can_exit)).mut_arg("can_relay", |arg| arg.help(h.can_relay))
         })
-        .mut_subcommand("run", |sub| sub.about(h.run).mut_arg("static", |arg| arg.help(h.run_static).value_name(v.file)))
+        .mut_subcommand("run", |sub| {
+            sub.about(h.run)
+                .mut_arg("static", |arg| arg.help(h.run_static).value_name(v.file))
+                .mut_arg("join_token_file", |arg| arg.help(h.run_join_token_file).value_name(v.file))
+        })
         .mut_subcommand("set", |sub| {
             sub.about(h.set)
                 .mut_arg("setting", |arg| {
@@ -276,21 +287,19 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         }
         #[cfg(windows)]
-        Command::Run { r#static, service: true } => return run_as_service(state, version, r#static),
-        Command::Run { r#static, .. } => {
+        Command::Run { r#static, join_token_file, service: true } => {
+            return run_as_service(state, version, Start { r#static, join_token_file });
+        }
+        Command::Run { r#static, join_token_file, .. } => {
             #[cfg(windows)]
             if runs_as_service(&state) {
                 bail!((texts().service.run_is_service)(service::NAME));
             }
-            match run_node(&state, &version, r#static, &LogTo::Stderr, local::detect_supervisor(), shutdown_signal()) {
-                Ok(Outcome::Stopped) => {}
+            let start = Start { r#static, join_token_file };
+            match run_core(&state, &version, start, &LogTo::Stderr, local::detect_supervisor(), shutdown_signal())? {
+                Outcome::Stopped => {}
                 // 程序文件换过了：请看护程序（systemd 之类）把进程重新拉起来。
-                Ok(Outcome::Restart) => return Ok(ExitCode::from(RESTART_EXIT_CODE)),
-                Err(error) if is_unrecoverable(&error) => {
-                    eprintln!("i3t: {}", i3t_lang::current().chain(error.chain()));
-                    return Ok(ExitCode::from(NO_RESTART_EXIT_CODE));
-                }
-                Err(error) => return Err(error),
+                Outcome::Restart => return Ok(ExitCode::from(RESTART_EXIT_CODE)),
             }
         }
         Command::Set { setting, value } => {
@@ -455,26 +464,62 @@ fn role_name(role: Role) -> &'static str {
     }
 }
 
-/// 启动并运行节点，直到 `shutdown` 完成，或者节点自己要求重新启动。日志写到 `log`。
-fn run_node(
+/// `i3t run` 命令行上给的。
+struct Start {
+    r#static: Option<PathBuf>,
+    join_token_file: Option<PathBuf>,
+}
+
+/// 运行 Core，直到 `shutdown` 完成，或者更新换了程序文件、要换一个进程。日志写到 `log`。
+///
+/// 没加入网络、配置有误、端口被占都不让它退出：Core 开着本机 RPC 停在对应的阶段，`i3t status` 说得出是哪一种。
+fn run_core(
     state: &StateDir,
     version: &Version,
-    r#static: Option<PathBuf>,
+    start: Start,
     log: &LogTo,
     supervisor: Option<Supervisor>,
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<Outcome> {
-    let t = &texts().ui;
-    let config = Config::load(&state.config_path())?;
-    init_logging(config.log.level.as_str(), log);
+    // 日志先按默认的级别开：配置读不出来时也要有日志。读到合法的配置之后跟着它的级别走。
+    let logs = LogHub::new();
+    let level = init_logging(log, &logs);
     #[cfg(unix)]
     raise_open_file_limit();
     // 程序文件在哪里要趁早查：更新换过文件之后，系统报出来的就不是原来的位置了。
     let program = Program::detect(version.clone())?;
-    let source = r#static.map_or(Source::Controller, Source::Static);
-    let threads = node::starting_performance(state, &source)?.threads;
-    let runtime = runtime(threads).context(t.start_runtime)?;
-    runtime.block_on(node::run(state.clone(), source, program, threads, supervisor, shutdown))
+    let join_token = start.join_token_file.as_deref().and_then(|file| match read_join_token(file) {
+        Ok(token) => Some(token),
+        Err(error) => {
+            // 不为它退出：Core 照样起来，停在"还没有加入网络"，等人执行 i3t join。
+            tracing::error!("无法读取 --join-token-file 指定的注册令牌，本次不自动加入网络：{error:#}");
+            None
+        }
+    });
+    let setup = daemon::Setup {
+        state: state.clone(),
+        source: start.r#static.map_or(Source::Controller, Source::Static),
+        program,
+        supervisor,
+        join_token,
+        runtime: node_runtime,
+        on_config: Box::new(move |config| level.follow(config.log.level.as_str())),
+        logs: Some(logs),
+    };
+    // 本机 RPC 和看护节点的循环在这个线程上，进程活多久它们活多久；节点另有自己的线程和运行时。
+    current_thread()?.block_on(daemon::run(setup, shutdown))
+}
+
+/// 读 `--join-token-file` 的令牌；`-` 是标准输入。令牌经文件给，不经命令行参数：参数别的账户用 `ps` 就看得到。
+fn read_join_token(file: &Path) -> anyhow::Result<String> {
+    let mut token = String::new();
+    if file == Path::new("-") {
+        std::io::stdin().read_to_string(&mut token).context(texts().ui.read_token)?;
+    } else {
+        token = std::fs::read_to_string(file).with_context(|| file.display().to_string())?;
+    }
+    // Windows PowerShell 写出的文件、经管道交给程序的文字最前面可能带着一个字节序标记。
+    Ok(token.trim_start_matches('\u{feff}').trim().to_owned())
 }
 
 /// 这个状态目录里的节点是不是由系统服务运行的：服务登记着，目录就是服务用的那一个。
@@ -484,21 +529,20 @@ fn runs_as_service(state: &StateDir) -> bool {
     system_state_dir().is_some_and(|system| same(&system, state.path())) && service::is_installed()
 }
 
-/// 服务控制管理器启动的节点：日志写进状态目录里的文件（服务没有终端），停止的通知来自 SCM。
+/// 服务控制管理器启动的 Core：日志写进状态目录里的文件（服务没有终端），停止的通知来自 SCM。
 #[cfg(windows)]
-fn run_as_service(state: StateDir, version: Version, r#static: Option<PathBuf>) -> anyhow::Result<ExitCode> {
+fn run_as_service(state: StateDir, version: Version, start: Start) -> anyhow::Result<ExitCode> {
     let job = move |stop: service::Stop| {
         // 到此处再打开日志文件：此时已确认由服务控制管理器启动（终端直接执行 `i3t run --service` 不会到达此处，
         // 不会影响运行中服务的日志），且已上报"运行中"状态，旧版本遗留的大日志文件截断耗时不会阻塞服务启动。
         let log = service_log(&state);
-        match run_node(&state, &version, r#static, &LogTo::File(std::sync::Arc::clone(&log)), Some(Supervisor::Scm), stop) {
+        match run_core(&state, &version, start, &LogTo::File(std::sync::Arc::clone(&log)), Some(Supervisor::Scm), stop) {
             Ok(Outcome::Stopped) => 0,
             Ok(Outcome::Restart) => u32::from(RESTART_EXIT_CODE),
             Err(error) => {
-                // 错误可能发生在日志初始化之前（例如配置文件无法读取），因此直接追加写入日志文件。
+                // 错误可能发生在日志能写之前，因此直接追加写入日志文件。返回非 0，服务控制管理器会再把它拉起来。
                 log.append_line(&format!("i3t: {}", i3t_lang::current().chain(error.chain())));
-                // 无法通过重启恢复的错误以 0 退出，使服务控制管理器不再重启；其余错误返回非 0 以触发自动重启。
-                if is_unrecoverable(&error) { 0 } else { 1 }
+                1
             }
         }
     };
@@ -536,11 +580,6 @@ fn change_service(command: &ServiceCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 判断错误是否无法通过重启恢复：若是，`i3t run` 应以 [`NO_RESTART_EXIT_CODE`]（78 / `EX_CONFIG`）退出，使 systemd 停止自动重启。
-fn is_unrecoverable(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| cause.is::<InvalidConfig>() || cause.is::<StopError>())
-}
-
 /// 自检没有通过的原因，按这个程序的语言写。它会被旧程序收下、报给 controller。
 fn self_check_failure(failure: &SelfCheckFailure) -> String {
     let t = &texts().ui;
@@ -562,10 +601,11 @@ fn tune(_port: u16, _apply: bool) -> anyhow::Result<()> {
     bail!(texts().ui.tune_linux_only)
 }
 
-/// `i3t run` 的运行时：一个工作线程时是单线程的运行时，多个时是多线程的（线程数由性能档位定，见 `i3t_agent::performance`）。
+/// 节点的运行时：一个工作线程时是单线程的运行时，多个时是多线程的（线程数由性能档位定，见 `i3t_agent::performance`）。
+/// 节点每次在进程内重启都按这时的线程数重新建一个。
 ///
 /// 同时让 glibc 的分配器尽快把空出来的内存还给系统。本机实验环境里空闲的节点因此少占约 1.4MB，满速搬运的 CPU 量不出差别。
-fn runtime(threads: usize) -> std::io::Result<tokio::runtime::Runtime> {
+fn node_runtime(threads: usize) -> std::io::Result<tokio::runtime::Runtime> {
     return_memory_promptly();
     if threads <= 1 {
         return tokio::runtime::Builder::new_current_thread().enable_all().build();
@@ -608,21 +648,52 @@ enum LogTo {
 #[cfg(windows)]
 const SERVICE_LOG: &str = "i3t.log";
 
-/// 初始化日志。级别来自配置文件，可以用环境变量 `I3T_LOG` 临时覆盖（写法同 `RUST_LOG`，可以按模块设）。
-fn init_logging(level: &str, to: &LogTo) {
-    let filter = std::env::var("I3T_LOG").unwrap_or_else(|_| level.to_owned());
-    let filter = tracing_subscriber::EnvFilter::try_new(&filter).unwrap_or_else(|err| {
-        eprintln!("{}", (texts().ui.bad_log_env)(&filter, &err.to_string(), level));
-        tracing_subscriber::EnvFilter::new(level)
-    });
-    let logs = tracing_subscriber::fmt().with_env_filter(filter);
+/// 日志的级别。一开始是 [`DEFAULT_LOG_LEVEL`]，读到合法的配置之后跟着配置走；环境变量 `I3T_LOG` 给了能用的写法时一直用它。
+struct LogLevel {
+    filter: reload::Handle<EnvFilter, Registry>,
+    /// `I3T_LOG` 定了级别：不跟配置。
+    pinned: bool,
+}
+
+/// 配置读出来之前用的日志级别，也是配置里不写时的默认值。
+const DEFAULT_LOG_LEVEL: &str = "info";
+
+impl LogLevel {
+    /// 配置里的级别是 `level`。
+    fn follow(&self, level: &str) {
+        if !self.pinned
+            && let Err(error) = self.filter.reload(EnvFilter::new(level))
+        {
+            tracing::warn!(%error, level, "无法按配置调整日志级别");
+        }
+    }
+}
+
+/// 初始化日志：过滤级别，写到 `to`，同时留给订阅了 `log` 的本机 RPC 客户端（`hub`）。
+///
+/// 级别来自配置文件（见 [`LogLevel`]），可以用环境变量 `I3T_LOG` 临时覆盖（写法同 `RUST_LOG`，可以按模块设）。
+fn init_logging(to: &LogTo, hub: &std::sync::Arc<LogHub>) -> LogLevel {
+    let (filter, pinned) = match std::env::var("I3T_LOG") {
+        Ok(wanted) => match EnvFilter::try_new(&wanted) {
+            Ok(filter) => (filter, true),
+            Err(error) => {
+                eprintln!("{}", (texts().ui.bad_log_env)(&wanted, &error.to_string(), DEFAULT_LOG_LEVEL));
+                (EnvFilter::new(DEFAULT_LOG_LEVEL), false)
+            }
+        },
+        Err(_) => (EnvFilter::new(DEFAULT_LOG_LEVEL), false),
+    };
+    let (filter, handle) = reload::Layer::new(filter);
+    // 过滤排在最前面：它不要的级别，后面两层都看不到。
+    let logs = tracing_subscriber::registry().with(filter).with(hub.layer());
     match to {
         // 输出到文件或者日志服务时不带颜色的控制符。
-        LogTo::Stderr => logs.with_ansi(std::io::stderr().is_terminal()).with_writer(std::io::stderr).init(),
+        LogTo::Stderr => logs.with(fmt::layer().with_ansi(std::io::stderr().is_terminal()).with_writer(std::io::stderr)).init(),
         #[cfg(windows)]
         // 日志文件无法打开不应阻止节点启动：写入失败的记录予以丢弃，后续记录再重试。
-        LogTo::File(file) => logs.with_ansi(false).with_writer(std::sync::Arc::clone(file)).init(),
+        LogTo::File(file) => logs.with(fmt::layer().with_ansi(false).with_writer(std::sync::Arc::clone(file))).init(),
     }
+    LogLevel { filter: handle, pinned }
 }
 
 /// 把能同时打开的文件数的软上限抬到硬上限。
@@ -753,18 +824,16 @@ mod tests {
     }
 
     #[test]
-    fn permanent_run_errors_are_marked_unrecoverable_and_transient_errors_are_not() {
-        for stop in [StopError::NotJoined, StopError::Revoked, StopError::Rejected] {
-            let err = anyhow::Error::from(stop).context("外层上下文");
-            assert!(is_unrecoverable(&err), "{stop:?} 应该判为重启也救不了");
-        }
+    fn the_join_token_comes_from_a_file_without_its_wrapping() {
         let dir = tempfile::tempdir().unwrap();
-        let bad_config = dir.path().join("config.toml");
-        std::fs::write(&bad_config, "port = 0\n").unwrap();
-        assert!(is_unrecoverable(&Config::load(&bad_config).unwrap_err()), "配置文件有错应该判为重启也救不了");
-
-        let transient = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::AddrInUse)).context("绑定端口 20330");
-        assert!(!is_unrecoverable(&transient), "临时性绑定失败应该继续允许重启");
+        let file = dir.path().join("token");
+        std::fs::write(&file, "\u{feff}i3t-abc\r\n").unwrap();
+        assert_eq!(read_join_token(&file).unwrap(), "i3t-abc");
+        assert!(read_join_token(&dir.path().join("missing")).is_err());
+        let parse = |args: &[&str]| try_parse_from::<Cli>(command(Lang::English), Lang::English, args.iter().map(OsString::from));
+        let run = parse(&["i3t", "run", "--join-token-file", "/run/secrets/token"]).unwrap();
+        assert!(matches!(run.command, Command::Run { join_token_file: Some(_), r#static: None, .. }));
+        assert!(parse(&["i3t", "run", "--static", "netmap.json", "--join-token-file", "t"]).is_err(), "静态模式谈不上加入");
     }
 
     #[cfg(unix)]
