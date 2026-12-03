@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use i3t_lang::Lang;
+use i3t_local::frame;
 use i3t_model::local::{
     API, Bye, ByeReason, Call, CoreState, ErrorCode, Failure, HELLO_TIMEOUT_SECS, LiveStatus, MAX_REQUEST_LEN, MAX_RESPONSE_LEN,
     PING_MAX_COUNT, PingParams, PingReport, Refused, Role, STATUS_DEFAULT_INTERVAL_MS, STATUS_INTERVAL_MS, StatusParams, Subscribe,
@@ -28,7 +29,6 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 use super::access::{Access, Identity};
-use super::frame;
 use crate::texts::{Texts, texts_in};
 
 /// 同时最多这么多条连接（含还在握手的）。

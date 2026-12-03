@@ -1,0 +1,29 @@
+[package]
+name = "i3t-local"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "ice3tier 节点本机 RPC 的客户端一侧：端点在哪里、帧、连上并确认对面是 Core、握手、调用。命令行和桌面程序用它；Core 用其中两端共用的部分"
+
+[dependencies]
+i3t-model = { path = "../i3t-model" }
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }

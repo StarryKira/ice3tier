@@ -1,4 +1,4 @@
-//! Windows 上的本机 RPC：命名管道。
+//! Windows 上的本机 RPC，Core 一侧：在命名管道上监听、取对端身份。端点在哪里、客户端怎么连在 `i3t-local` 里。
 //!
 //! - 系统服务的管道是 `\\.\pipe\i3t`，访问控制给 SYSTEM、Administrators 和 Core 自己的账户全部权限，给
 //!   Authenticated Users 读写，但不给"新建管道实例"（`FILE_CREATE_PIPE_INSTANCE`，和 `FILE_APPEND_DATA` 是同一位）：
@@ -6,16 +6,14 @@
 //! - 其它状态目录的管道只给当前账户、SYSTEM 和 Administrators。
 //! - 第一个实例用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 建：别人抢先建了同名管道时 Core 建不出来，记一条错误。
 //! - 管道的属主明确写上：SYSTEM 运行时是 SYSTEM，提权的管理员是 Administrators，否则是当前账户。客户端连上之后
-//!   先看属主：系统服务的管道要是 SYSTEM 或 Administrators，其它的还可以是自己。普通用户建不出属主是这两个组的
-//!   管道，所以抢先建了同名管道的也冒充不了 Core。不看服务端进程的令牌：普通用户打不开 SYSTEM 进程的令牌。
+//!   先看属主（`i3t-local`）：普通用户建不出属主是这两个组的管道，所以抢先建了同名管道的也冒充不了 Core。
 //! - 对端身份：读到握手之后（命名管道要先读到数据才能模拟）`ImpersonateNamedPipeClient`，取线程令牌里的账户和
-//!   已启用的组，马上 `RevertToSelf`。客户端打开管道时只给"识别"级别的模拟（`SECURITY_IDENTIFICATION`），
-//!   冒充的服务端拿不到它的身份去做别的事。
+//!   已启用的组，马上 `RevertToSelf`。客户端打开管道时只给"识别"级别的模拟，所以这里也只能认出它是谁。
 
 use std::ffi::OsStr;
 use std::future::Future;
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::ptr;
@@ -23,44 +21,26 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context;
-use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
+use i3t_local::Endpoint;
+use i3t_local::windows::{ADMINISTRATORS, Local, SYSTEM, token_information, wide};
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::task::JoinSet;
-use tokio::time::Instant;
-use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NONE_MAPPED, ERROR_PIPE_BUSY, GENERIC_READ, HANDLE,
-    INVALID_HANDLE_VALUE,
-};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NONE_MAPPED, HANDLE};
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{
     LookupAccountNameW, PSID, RevertToSelf, SID_AND_ATTRIBUTES, SID_NAME_USE, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenUser,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_WRITE_DATA, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
 use windows_sys::Win32::System::SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY};
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 use super::access::{Account, Identity};
-use super::client::ConnectError;
-use super::endpoint::{Endpoint, pipe_suffix};
 use super::server::{self, Backend, Server};
-use crate::state::windows::{
-    ADMINISTRATORS, Account as Me, Descriptor, Local, SYSTEM, security_attributes, sid_string, token_information, wide,
-};
-
-/// 系统服务的管道。
-const SYSTEM_PIPE: &str = r"\\.\pipe\i3t";
+use crate::state::windows::{Account as Me, Descriptor, security_attributes, sid_string};
 
 /// Authenticated Users 对系统服务的管道的权限：读（`FILE_GENERIC_READ`），写数据和属性，但没有
 /// `FILE_APPEND_DATA`（对管道来说就是 `FILE_CREATE_PIPE_INSTANCE`）。
 const READ_WRITE: u32 = 0x0012_019B;
-
-pub(crate) type Stream = NamedPipeClient;
-
-pub(crate) fn endpoint_path(state_dir: &Path, system: bool) -> PathBuf {
-    if system { PathBuf::from(SYSTEM_PIPE) } else { PathBuf::from(format!(r"{SYSTEM_PIPE}-{}", pipe_suffix(state_dir))) }
-}
 
 /// 运行这个进程的账户，查一次。
 fn me() -> io::Result<&'static Me> {
@@ -94,16 +74,17 @@ impl Listener {
         } else {
             &me.user
         };
-        let everyone = if endpoint.system { format!("(A;;{READ_WRITE:#x};;;AU)") } else { String::new() };
+        let everyone = if endpoint.is_system() { format!("(A;;{READ_WRITE:#x};;;AU)") } else { String::new() };
         let sddl = format!("O:{owner}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{}){everyone}", me.user);
-        let next = create(&endpoint.path, &sddl, true).map_err(|error| {
+        let name = endpoint.path();
+        let next = create(name, &sddl, true).map_err(|error| {
             if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed()) {
-                anyhow::anyhow!("管道 {} 已经存在：另一个节点在用同一个状态目录运行，或者被别的程序抢先占用", endpoint.path.display())
+                anyhow::anyhow!("管道 {} 已经存在：另一个节点在用同一个状态目录运行，或者被别的程序抢先占用", name.display())
             } else {
-                anyhow::Error::new(error).context(format!("建立管道 {}", endpoint.path.display()))
+                anyhow::Error::new(error).context(format!("建立管道 {}", name.display()))
             }
         })?;
-        Ok(Self { name: endpoint.path.clone(), sddl, next })
+        Ok(Self { name: name.to_path_buf(), sddl, next })
     }
 }
 
@@ -200,47 +181,6 @@ fn impersonated(pipe: HANDLE) -> io::Result<Identity> {
     Ok(Identity { key: user.clone(), display: user, principals, admin })
 }
 
-/// 连上 `endpoint` 的管道，确认属主是 Core 才用得了的账户。
-pub(crate) async fn connect(endpoint: &Endpoint) -> Result<Stream, ConnectError> {
-    let name = wide(endpoint.path.as_os_str()).map_err(ConnectError::Io)?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let handle = loop {
-        // SAFETY: `name` 以 0 结尾；不给安全属性和模板。只要读和写数据：没有 `FILE_APPEND_DATA`（管道的"新建实例"），
-        // Core 不给普通用户它。只给识别级别的模拟。
-        let handle = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                GENERIC_READ | FILE_WRITE_DATA,
-                0,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                ptr::null_mut(),
-            )
-        };
-        if handle != INVALID_HANDLE_VALUE {
-            break handle;
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error().map(i32::cast_unsigned) {
-            Some(ERROR_FILE_NOT_FOUND) => return Err(ConnectError::NotRunning),
-            // 实例都在用（Core 刚接受一条、还没建出下一个）：等一下。
-            Some(ERROR_PIPE_BUSY) if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(20)).await,
-            _ => return Err(ConnectError::Io(error)),
-        }
-    };
-    // SAFETY: `handle` 是刚打开的有效句柄，交给 `OwnedHandle` 关闭。
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let owner = Descriptor::owner_of(handle.as_raw_handle()).and_then(|descriptor| descriptor.owner()).map_err(ConnectError::Io)?;
-    let me = me().map_err(ConnectError::Io)?;
-    let trusted = owner == SYSTEM || owner == ADMINISTRATORS || (!endpoint.system && owner == me.user);
-    if !trusted {
-        return Err(ConnectError::Impostor(owner));
-    }
-    // SAFETY: 句柄是以 FILE_FLAG_OVERLAPPED 打开的管道客户端，所有权交给 tokio。
-    unsafe { NamedPipeClient::from_raw_handle(handle.into_raw_handle()) }.map_err(ConnectError::Io)
-}
-
 /// `[local]` 里的一项解析成 SID。直接写的 SID 照收（检查写法）；账户和组按名字在本机和域里找。
 pub(crate) fn principal(account: &Account) -> io::Result<Option<String>> {
     let (Account::User(name) | Account::Group(name)) = account;
@@ -303,9 +243,10 @@ mod tests {
     use i3t_model::local::{CoreState, LiveStatus, PingReport, Role};
     use tokio::sync::watch;
 
+    use i3t_local::{Client, ConnectError, Greeting, connect};
+
     use super::*;
     use crate::local::access::Access;
-    use crate::local::client::Client;
 
     struct Quiet;
 
@@ -323,7 +264,7 @@ mod tests {
     async fn the_pipe_serves_its_own_account_and_nobody_can_open_a_second_one() {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = Endpoint::of(dir.path());
-        assert!(endpoint.path.to_string_lossy().starts_with(r"\\.\pipe\i3t-"), "{}", endpoint.path.display());
+        assert!(endpoint.path().to_string_lossy().starts_with(r"\\.\pipe\i3t-"), "{}", endpoint.path().display());
         let listener = Listener::bind(&endpoint).unwrap();
         assert!(Listener::bind(&endpoint).is_err(), "第一个实例已经有了");
         let (_state, states) = watch::channel(CoreState::Running);
@@ -331,7 +272,8 @@ mod tests {
         let serving = tokio::spawn(accept(listener, server));
         for _ in 0..3 {
             let stream = connect(&endpoint).await.expect("连得上自己的管道");
-            let mut client = Client::handshake(stream).await.unwrap();
+            let greeting = Greeting { client: "test/0".into(), lang: None };
+            let mut client = Client::handshake(stream, &greeting).await.unwrap();
             assert_eq!(client.welcome().role, Role::Admin, "Core 自己的账户");
             let status: LiveStatus = client.call("status", serde_json::Value::Null, Duration::from_secs(5)).await.unwrap();
             assert_eq!(status.version, "windows-test");

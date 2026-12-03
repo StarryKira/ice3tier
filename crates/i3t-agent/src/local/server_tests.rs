@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use i3t_local::{CallError, Client, Greeting, OpenError};
 use i3t_model::local::{PingOutcome, PingPeer};
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 
 use super::*;
@@ -72,6 +73,10 @@ async fn greet(server: &Arc<Server<Fake>>, who: Identity) -> (DuplexStream, Valu
 async fn greeted(server: &Arc<Server<Fake>>, who: Identity) -> (DuplexStream, Value) {
     let (client, welcome, _) = greet(server, who).await;
     (client, welcome)
+}
+
+fn greeting() -> Greeting {
+    Greeting { client: "test/0".into(), lang: None }
 }
 
 fn reader() -> Identity {
@@ -302,7 +307,7 @@ async fn the_client_side_talks_to_the_server_side() {
     let (stream, core) = tokio::io::duplex(1 << 20);
     let identify: Identify<DuplexStream> = Box::new(|_, _| Box::pin(async { Ok(reader()) }));
     tokio::spawn(serve(Arc::clone(&server), core, server.admit(), identify));
-    let mut client = super::super::client::Client::handshake(stream).await.unwrap();
+    let mut client = Client::handshake(stream, &greeting()).await.unwrap();
     assert_eq!(client.welcome().role, Role::Reader);
     let status: LiveStatus = client.call(method::STATUS, Value::Null, Duration::from_secs(5)).await.unwrap();
     assert_eq!(status.version, "test");
@@ -310,10 +315,10 @@ async fn the_client_side_talks_to_the_server_side() {
     let report: PingReport = client.call(method::PING, params, Duration::from_secs(5)).await.unwrap();
     assert_eq!((report.sent, report.peer.unwrap().name.as_str()), (2, "nas"));
     let error = client.call::<Value>("nope", Value::Null, Duration::from_secs(5)).await.unwrap_err();
-    assert!(format!("{error:#}").contains("unknown_method"), "{error:#}");
+    assert_eq!(error.code(), Some(ErrorCode::UnknownMethod), "{error}");
     state.send_replace(CoreState::Stopping);
     let error = client.call::<Value>(method::STATUS, Value::Null, Duration::from_secs(5)).await.unwrap_err();
-    assert_eq!(format!("{error:#}"), crate::texts::texts().rpc.stopping);
+    assert!(matches!(error, CallError::Bye(ByeReason::Stopping)), "{error}");
 }
 
 #[tokio::test]
@@ -322,23 +327,8 @@ async fn the_client_explains_a_refusal() {
     let (stream, core) = tokio::io::duplex(1 << 20);
     let identify: Identify<DuplexStream> = Box::new(|_, _| Box::pin(async { Ok(someone(&["u:1234"], false)) }));
     tokio::spawn(serve(Arc::clone(&server), core, server.admit(), identify));
-    let error = super::super::client::Client::handshake(stream).await.err().unwrap();
-    assert!(format!("{error:#}").contains("u:1234"), "{error:#}");
-}
-
-#[tokio::test]
-async fn a_client_reads_past_bytes_it_does_not_understand() {
-    // 更新的 Core 在 welcome 之前多发一条这个版本不认识的消息。
-    let (mut core, stream) = tokio::io::duplex(1 << 20);
-    let fake = tokio::spawn(async move {
-        let _hello = frame::read(&mut core, MAX_REQUEST_LEN).await.unwrap().unwrap();
-        send(&mut core, &json!({"type": "news", "x": 1})).await;
-        send(&mut core, &json!({"type": "welcome", "api": API, "role": "operator", "future_field": true})).await;
-        let mut rest = Vec::new();
-        let _ = core.read_to_end(&mut rest).await;
-    });
-    let client = super::super::client::Client::handshake(stream).await.unwrap();
-    assert_eq!(client.welcome().role, Role::Operator);
-    drop(client);
-    fake.await.unwrap();
+    let error = Client::handshake(stream, &greeting()).await.err().unwrap();
+    let OpenError::Refused(refused) = &error else { panic!("{error}") };
+    assert_eq!(refused.code, ErrorCode::Unauthorized);
+    assert!(refused.message.contains("u:1234"), "{error}");
 }

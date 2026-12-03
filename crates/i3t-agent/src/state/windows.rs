@@ -22,16 +22,16 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WIN32_ERROR};
+use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1,
-    SE_FILE_OBJECT, SE_KERNEL_OBJECT, SetSecurityInfo,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
     ACE_HEADER, ACE_INHERITED_OBJECT_TYPE_PRESENT, ACE_OBJECT_TYPE_PRESENT, ACL, CheckTokenMembership, DACL_SECURITY_INFORMATION, GetAce,
-    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS,
-    TOKEN_QUERY, TOKEN_USER, TokenUser,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_DELETE_CHILD,
@@ -44,10 +44,10 @@ use windows_sys::Win32::System::SystemServices::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+use i3t_local::windows::{ADMINISTRATORS, Local, SYSTEM, check, terminated, token_information, wide};
+
 use crate::texts::texts;
 
-pub(crate) const SYSTEM: &str = "S-1-5-18";
-pub(crate) const ADMINISTRATORS: &str = "S-1-5-32-544";
 /// 继承时换成新建那一项的账户，它本身不给谁权限。
 const CREATOR_OWNER: &str = "S-1-3-0";
 /// 给属主的权限，属主已经查过了。
@@ -223,19 +223,6 @@ fn administrators_enabled() -> io::Result<bool> {
     Ok(member != 0)
 }
 
-/// 令牌里的一项信息，放在按 8 字节对齐的缓冲区里。
-pub(crate) fn token_information(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
-    let mut needed = 0u32;
-    // SAFETY: 不给缓冲区，只问要多大；系统只往局部变量 `needed` 里写。
-    unsafe { GetTokenInformation(token.as_raw_handle(), class, ptr::null_mut(), 0, &raw mut needed) };
-    let mut buffer = vec![0u64; needed.div_ceil(8) as usize];
-    // SAFETY: 缓冲区可写，至少有 `needed` 个字节。
-    if unsafe { GetTokenInformation(token.as_raw_handle(), class, buffer.as_mut_ptr().cast(), needed, &raw mut needed) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(buffer)
-}
-
 /// 给 SYSTEM、Administrators（`grantees` 为 [`Grantees::AlsoCurrent`] 时另给当前账户）的访问控制列表，受保护：不继承
 /// 上级目录的。目录的各项让里面新建的文件和目录继承（OICI），所以节点、更新和日志后来新建的文件也是这样。
 ///
@@ -334,10 +321,6 @@ fn set_dacl(file: &File, descriptor: &Descriptor) -> io::Result<()> {
     })
 }
 
-pub(crate) fn check(status: WIN32_ERROR) -> io::Result<()> {
-    if status == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(status.cast_signed())) }
-}
-
 pub(crate) fn security_attributes(descriptor: &Descriptor) -> SECURITY_ATTRIBUTES {
     SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("SECURITY_ATTRIBUTES 只有几十个字节"),
@@ -367,44 +350,10 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     terminated(verbatim)
 }
 
-/// 以 0 结尾的 UTF-16，给 Win32 函数用。中间有 0 时报错，免得被截成另一个路径。
-pub(crate) fn wide(text: &OsStr) -> io::Result<Vec<u16>> {
-    terminated(text.encode_wide().collect())
-}
-
-fn terminated(mut wide: Vec<u16>) -> io::Result<Vec<u16>> {
-    if wide.contains(&0) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "路径中有空字符"));
-    }
-    wide.push(0);
-    Ok(wide)
-}
-
-/// 系统分配、要由调用者用 LocalFree 释放的内存。
-pub(crate) struct Local(pub(crate) *mut c_void);
-
-impl Drop for Local {
-    fn drop(&mut self) {
-        // SAFETY: 指针来自系统的 LocalAlloc（或者是空指针，LocalFree 不做什么），只释放这一次。
-        unsafe { LocalFree(self.0) };
-    }
-}
-
-/// SID 写成 `S-1-5-…`。
+/// SID 写成 `S-1-5-…`。`sid` 要指向系统给出的、这时还能读的 SID：这个 crate 里给它的都是。
 pub(crate) fn sid_string(sid: PSID) -> io::Result<String> {
-    let mut text: *mut u16 = ptr::null_mut();
-    // SAFETY: `sid` 指向一个 SID，系统会先检查它；成功时系统分配一段以 0 结尾的字符串，地址写进 `text`。
-    if unsafe { ConvertSidToStringSidW(sid, &raw mut text) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let _free = Local(text.cast());
-    let mut len = 0;
-    // SAFETY: `text` 以 0 结尾，0 之前的每个字符都能读。
-    while unsafe { text.add(len).read() } != 0 {
-        len += 1;
-    }
-    // SAFETY: 同上，前 `len` 个字符都能读，`_free` 到函数结束才释放。
-    Ok(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) }))
+    // SAFETY: 调用的地方给的都是系统刚写进令牌信息或者安全描述符里的 SID，那段内存这时还在；系统会再检查它。
+    unsafe { i3t_local::windows::sid_string(sid) }
 }
 
 /// 一个安全描述符：属主和访问控制列表。
@@ -435,26 +384,6 @@ impl Descriptor {
                 file.as_raw_handle(),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &raw mut descriptor,
-            )
-        })?;
-        Ok(Self(Local(descriptor)))
-    }
-
-    /// 打开着的内核对象（比如命名管道）现在的属主。句柄要带 READ_CONTROL。
-    pub(crate) fn owner_of(handle: HANDLE) -> io::Result<Self> {
-        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: 调用方保证句柄有效、带 READ_CONTROL；属主从整个描述符里取，不单独要它的指针。成功时系统分配描述符，
-        // 地址写进 `descriptor`。
-        check(unsafe {
-            GetSecurityInfo(
-                handle,
-                SE_KERNEL_OBJECT,
-                OWNER_SECURITY_INFORMATION,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 ptr::null_mut(),

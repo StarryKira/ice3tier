@@ -13,9 +13,6 @@
 //! 这些接口都不是节点运行所必需的：启动失败只记日志，节点照常运行。
 
 mod access;
-mod client;
-mod endpoint;
-mod frame;
 mod server;
 #[cfg(unix)]
 mod unix;
@@ -29,8 +26,9 @@ use std::time::Duration;
 
 pub use access::{Account, Role, resolve};
 use anyhow::{Context, anyhow};
-pub use endpoint::{Endpoint, system_state_dir};
-use i3t_model::local::method;
+use i3t_local::{CallError, Client, Greeting, OpenError};
+pub use i3t_local::{Endpoint, system_state_dir};
+use i3t_model::local::{ByeReason, method};
 pub use i3t_model::local::{CoreState, PingParams, RestartReason, Supervisor};
 use serde_json::Value;
 use tokio::net::TcpListener;
@@ -42,7 +40,6 @@ use unix as platform;
 use windows as platform;
 
 use self::access::Access;
-use self::client::{Client, OpenError};
 use self::server::{Backend, Server};
 use crate::config::LocalAccess;
 use crate::http::{self, Request, Response};
@@ -216,11 +213,11 @@ impl<'a> Target<'a> {
 
     /// 连上本机 RPC，连不上时看能不能退回老的接口。
     async fn open(&self) -> anyhow::Result<Opened<'a>> {
-        let failure = match Client::open(&self.endpoint).await {
+        let greeting = Greeting { client: format!("i3t/{}", env!("CARGO_PKG_VERSION")), lang: Some(i3t_lang::current().code().to_owned()) };
+        let failure = match Client::open(&self.endpoint, &greeting).await {
             Ok(client) => return Ok(Opened::Rpc(client)),
             Err(OpenError::NotRunning) => None,
-            Err(OpenError::Unreachable(error)) => Some(anyhow!((texts().rpc.unreachable)(&self.endpoint.to_string(), &error.to_string()))),
-            Err(OpenError::Failed(error)) => Some(error),
+            Err(error) => Some(anyhow!(open_failure(&self.endpoint, &error))),
         };
         // 能打开状态目录的账户（root、节点自己的账户）还可以问老的接口：问的是老的节点，或者本机 RPC 出了别的问题。
         match (self.state, failure) {
@@ -231,9 +228,39 @@ impl<'a> Target<'a> {
     }
 }
 
+/// 连不上本机 RPC 的原因，按当前语言说。
+fn open_failure(endpoint: &Endpoint, error: &OpenError) -> String {
+    let rpc = &texts().rpc;
+    match error {
+        OpenError::Unreachable(error) => (rpc.unreachable)(&endpoint.to_string(), &error.to_string()),
+        OpenError::Impostor(who) => (rpc.impostor)(&endpoint.to_string(), who),
+        OpenError::Timeout => rpc.timeout.to_owned(),
+        // 没有节点在听的情况调用方先处理了，到不了这里。
+        OpenError::NotRunning | OpenError::Closed => rpc.closed.to_owned(),
+        OpenError::Refused(refused) => (rpc.refused)(&refused.message),
+        OpenError::CoreOlder(api) => (rpc.core_older)(*api),
+        OpenError::CoreNewer(api) => (rpc.core_newer)(*api),
+        OpenError::Io(error) => (rpc.unreachable)(&endpoint.to_string(), &error.to_string()),
+    }
+}
+
+/// 一次调用为什么失败，按当前语言说。
+fn call_failure(error: CallError) -> anyhow::Error {
+    let rpc = &texts().rpc;
+    match error {
+        CallError::Failed(failure) => anyhow!((rpc.failed)(failure.code.spelling(), &failure.message)),
+        CallError::Bye(ByeReason::Restarting) => anyhow!(rpc.restarting),
+        CallError::Bye(_) => anyhow!(rpc.stopping),
+        CallError::Closed => anyhow!(rpc.closed),
+        CallError::Timeout => anyhow!(rpc.timeout),
+        CallError::Io(error) => anyhow::Error::new(error),
+        CallError::Unreadable(error) => anyhow::Error::new(error).context(texts().status_unreadable),
+    }
+}
+
 /// 连本机 RPC 的结果。
 enum Opened<'a> {
-    Rpc(Client<platform::Stream>),
+    Rpc(Client),
     /// 问老的接口。`failure` 是本机 RPC 为什么没用上（不是因为没有节点在听的话）：老的接口也说没有节点在运行时报它。
     Legacy {
         state: &'a StateDir,
@@ -262,7 +289,7 @@ impl Opened<'_> {
 /// 连不上本机 RPC（不是因为没有节点在运行）、被拒绝，或者节点的应答读不懂。
 pub async fn query(target: &Target<'_>) -> anyhow::Result<Option<LiveStatus>> {
     match target.open().await? {
-        Opened::Rpc(mut client) => client.call(method::STATUS, Value::Null, STATUS_WAIT).await.map(Some),
+        Opened::Rpc(mut client) => client.call(method::STATUS, Value::Null, STATUS_WAIT).await.map(Some).map_err(call_failure),
         Opened::Legacy { state, failure } => Opened::settle(failure, legacy_query(state).await),
         Opened::Nothing => Ok(None),
     }
@@ -280,7 +307,7 @@ pub async fn ping(target: &Target<'_>, peer: &str, count: u32) -> anyhow::Result
     match target.open().await? {
         Opened::Rpc(mut client) => {
             let params = serde_json::to_value(PingParams { peer: peer.to_owned(), count }).context("序列化参数")?;
-            client.call(method::PING, params, PING_WAIT).await.map(Some)
+            client.call(method::PING, params, PING_WAIT).await.map(Some).map_err(call_failure)
         }
         Opened::Legacy { state, failure } => Opened::settle(failure, legacy_ping(state, peer, count).await),
         Opened::Nothing => Ok(None),
