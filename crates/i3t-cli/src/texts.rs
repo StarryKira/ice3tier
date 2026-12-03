@@ -1,4 +1,5 @@
 //! `i3t` 的文字目录：帮助、状态、提示、报错，两种语言各一份。少写一项、参数不对都编译不过。
+//! 程序 `i3t` 里不经本机 RPC 的那几个命令（`run`、`service`、`tune`、`network cleanup`）的文字也在这里：一份目录，一处翻译。
 //! 控制面的代码（更新的进度、换路的原因）的写法在 `i3t_lang::codes`，和 `i3tctl` 共用；配置文件的模板在 `i3t-agent` 里。
 
 use i3t_lang::Lang;
@@ -8,6 +9,7 @@ pub struct Texts {
     pub help: Help,
     pub values: Values,
     pub ui: Ui,
+    pub core: Core,
     pub local: Local,
     pub network: Net,
     #[cfg(target_os = "linux")]
@@ -44,6 +46,10 @@ pub struct Help {
     pub ping_node: &'static str,
     pub ping_count: &'static str,
     pub key: &'static str,
+    pub restart: &'static str,
+    pub down: &'static str,
+    pub up: &'static str,
+    pub leave: &'static str,
     pub tune: &'static str,
     pub tune_apply: &'static str,
     pub network: &'static str,
@@ -70,6 +76,63 @@ pub struct Values {
     pub account: &'static str,
 }
 
+/// 和节点程序（Core）说话：连不上它的原因、它在哪个阶段、各个操作做完之后说的话。
+#[derive(Debug)]
+pub struct Core {
+    /// 系统服务没有安装。
+    pub not_installed: &'static str,
+    /// 系统服务装了，停着：启动它的命令。
+    pub service_stopped: fn(&str) -> String,
+    /// 系统服务在运行，端点却不在：端点。
+    pub no_endpoint: fn(&str) -> String,
+    /// 没有找到正在运行的节点程序：端点。
+    pub not_found: fn(&str) -> String,
+    /// 端点的路径太长，节点程序开不出来：路径。
+    pub endpoint_too_long: fn(&str) -> String,
+    /// 连不上端点（不是因为没有人在听）：端点、系统说的原因。
+    pub unreachable: fn(&str, &str) -> String,
+    /// 对面不是节点程序：端点、它属于谁。
+    pub impostor: fn(&str, &str) -> String,
+    pub refused: fn(&str) -> String,
+    pub core_newer: fn(u32) -> String,
+    pub core_older: fn(u32) -> String,
+    /// 节点程序自己出了错：代码、说明。
+    pub failed: fn(&str, &str) -> String,
+    pub stopping: &'static str,
+    pub closed: &'static str,
+    pub timeout: &'static str,
+    pub unreadable: &'static str,
+    /// 问到的是老的节点程序（只有状态接口）：它做不了这件事。
+    pub old_node: &'static str,
+    /// 经老的状态接口问到的结果前面说一句。
+    pub via_old_interface: &'static str,
+
+    pub starting: &'static str,
+    pub down: &'static str,
+    pub revoked: &'static str,
+    pub rejected: &'static str,
+    pub joining: &'static str,
+    /// 配置有误：文件在哪里、哪里不对。
+    pub config_error: fn(&str, &str) -> String,
+    /// 没起来，过一会儿再试：原因、还有几秒（算不出来时没有）。
+    pub backoff: fn(&str, Option<u64>) -> String,
+    pub restarting: &'static str,
+    pub unknown_state: &'static str,
+
+    /// `i3t set` 之后：节点重启了。
+    pub set_restarted: &'static str,
+    /// `i3t set` 之后：节点没有在运行，下次启动时生效。
+    pub set_later: &'static str,
+    pub restarted: &'static str,
+    pub went_down: &'static str,
+    pub is_up: &'static str,
+    pub left: &'static str,
+    /// 加入之后：节点正在启动。
+    pub joined_starting: &'static str,
+    /// 节点名、虚拟 IP 里不会有的字符。
+    pub bad_peer: fn(&str) -> String,
+}
+
 /// `i3t local`：哪些账户能用节点的本机接口。
 #[derive(Debug)]
 pub struct Local {
@@ -77,9 +140,6 @@ pub struct Local {
     pub allowed: fn(&str, &str) -> String,
     pub denied: fn(&str) -> String,
     pub not_listed: fn(&str) -> String,
-    pub restart: &'static str,
-    /// `allow` 的账户在这台机器上找不到。
-    pub unresolved: fn(&str) -> String,
     /// 不用列、总是能用的账户。
     pub always: &'static str,
     pub empty: &'static str,
@@ -102,9 +162,7 @@ pub struct Ui {
     pub fqdn: &'static str,
     pub virtual_ip: &'static str,
     pub config_file: &'static str,
-    pub start_with_run: &'static str,
-    /// 以系统服务方式安装时（安装脚本的 `i3t` 包装脚本会设置 `I3T_SERVICE`），加入网络后的提示文案；参数为服务名称，随后由包装脚本重启服务。
-    pub start_service: fn(&str) -> String,
+    pub public_key: &'static str,
     pub start_runtime: &'static str,
     pub setting_set: fn(&str, &str) -> String,
     pub declare_hint: &'static str,
@@ -112,12 +170,6 @@ pub struct Ui {
     pub forward_by_admin: &'static str,
     /// 执行 `i3t set profile` 后的提示：controller 已为该节点指定其他性能档位，本地配置项当前不会生效。
     pub profile_chosen: fn(&str) -> String,
-    pub not_running: &'static str,
-    /// 读不了本机配置（没有权限），本机接口上也没有节点。
-    pub not_running_here: &'static str,
-    /// 读不了本机配置（没有权限），只显示正在运行的节点报的。
-    pub from_running_node: &'static str,
-    pub routes_not_running: &'static str,
     /// `i3t ping` 的结果：发了几个、回来几个、最短、平均、最长（毫秒，已经写好）。
     pub ping_summary: fn(u32, u32, &str, &str, &str) -> String,
     pub ping_all_lost: fn(u32) -> String,
@@ -139,11 +191,11 @@ pub struct Ui {
     pub handshake_failed: fn(&str) -> String,
     pub handshake_timeout: fn(u64) -> String,
     // `i3t tune` 只在 Linux 上做事，这句话只有别的系统上的程序用得到。
-    #[cfg_attr(target_os = "linux", expect(dead_code, reason = "只在 Linux 以外的系统上说"))]
     pub tune_linux_only: &'static str,
+    /// 问不到节点的端口，按默认的端口检查。
+    pub tune_default_port: fn(u16) -> String,
     pub bad_log_env: fn(&str, &str, &str) -> String,
     // 只有 Windows 的服务把日志写进文件，这句话只有那里用得到。参数是环境变量的值和默认的上限（MiB）。
-    #[cfg_attr(not(windows), expect(dead_code, reason = "只在 Windows 上说"))]
     pub bad_log_size_env: fn(&str, u64) -> String,
     pub no_state_dir: &'static str,
 
@@ -290,13 +342,17 @@ static ZH: Texts = Texts {
         run: "运行节点",
         run_static: "测试用：从该 JSON 文件读取 netmap，不连接 controller",
         run_join_token_file: "还没有加入过网络时，用该文件里的注册令牌加入（- 表示标准输入）；已经加入过、被吊销之后都不用它",
-        set: "修改本机的声明、开关、性能档位和虚拟网卡的 MTU，重启 i3t 后生效",
+        set: "修改本机的声明、开关、性能档位和虚拟网卡的 MTU；节点自己重启使它生效",
         status: "节点状态",
         routes: "到各个对端的路由",
         ping: "测量到目标节点的连接往返延迟（非 ICMP），并显示当前路径",
         ping_node: "节点名、全名或者虚拟 IP",
         ping_count: "往返测量次数，范围 1 到 10",
-        key: "节点公钥（不存在时自动生成）",
+        key: "节点公钥",
+        restart: "让节点重启：重读配置，重新连接。节点程序不退出",
+        down: "让节点停下（断开网络、撤掉虚拟网卡），节点程序留着；开机之后还是停着，直到 i3t up",
+        up: "让 i3t down 停下的节点运行起来",
+        leave: "离开网络：忘掉 controller 和它给的配置，节点的密钥保留",
         tune: "检查影响节点性能的内核参数（Linux），仅检查不修改",
         tune_apply: "应用建议值并持久化，需要 root 权限",
         network: "虚拟网卡",
@@ -306,11 +362,11 @@ static ZH: Texts = Texts {
         hosts_apply: "将条目区块写入 hosts 文件（仅替换上次写入的完整区块），需要 root 或管理员权限",
         hosts_remove: "从 hosts 文件移除写入的条目区块，需要 root 或管理员权限",
         self_check: "自检：加载配置和状态，并与 controller 完成握手",
-        local: "本机接口：哪些账户不用提权就能查看节点状态（i3t status、i3t routes、i3t ping、桌面程序）",
-        local_allow: "允许一个账户（或者一个组的成员）使用本机接口，重启节点后生效",
+        local: "本机接口：哪些账户不用提权就能使用 i3t 的各个命令和桌面程序",
+        local_allow: "允许一个账户（或者一个组的成员）使用本机接口，立刻生效",
         local_account: "账户名，或者 group:组名；Windows 上也可以写 SID",
-        local_operator: "以 operator 身份：以后还能修改设置、重启节点（默认 reader，只能查看）",
-        local_deny: "不再允许这个账户使用本机接口，重启节点后生效",
+        local_operator: "以 operator 身份：还能加入和离开网络、修改设置、重启节点（默认 reader，只能查看）",
+        local_deny: "不再允许这个账户使用本机接口，立刻生效",
         local_list: "列出获准使用本机接口的账户",
     },
     values: Values { dir: "目录", file: "文件", node: "节点", count: "次数", account: "账户" },
@@ -325,17 +381,12 @@ static ZH: Texts = Texts {
         fqdn: "域名",
         virtual_ip: "虚拟 IP",
         config_file: "配置文件",
-        start_with_run: "启动：i3t run",
-        start_service: |service| format!("启动服务 {service}…"),
+        public_key: "公钥",
         start_runtime: "启动运行时",
-        setting_set: |setting, state| format!("{setting} 已设为 {state}，重启 i3t 后生效"),
+        setting_set: |setting, state| format!("{setting} 已设为 {state}"),
         declare_hint: "声明本身不会启用该角色，需由管理员在 WebUI 中启用。",
         forward_by_admin: "端口转发目标无需在本机声明，由管理员启用（i3tctl node set <节点> --forward-target on）。此项未作修改。",
         profile_chosen: |profile| format!("controller 已为本节点指定性能档位 {profile}，将以该档位为准。"),
-        not_running: "节点未在运行（以上为本机配置）",
-        not_running_here: "没有正在运行的节点（旧版本的节点只能用 sudo 或管理员身份查询）",
-        from_running_node: "（这个账户读不了本机配置，以下是正在运行的节点报告的）",
-        routes_not_running: "节点未在运行，请先执行 i3t run",
         ping_summary: |sent, received, min, avg, max| {
             format!("{sent} 个往返，回来 {received} 个，丢 {}：最短 {min}，平均 {avg}，最长 {max}", sent.saturating_sub(received))
         },
@@ -356,6 +407,7 @@ static ZH: Texts = Texts {
         handshake_failed: |reason| format!("与 controller 握手失败：{reason}"),
         handshake_timeout: |secs| format!("与 controller 握手超时（{secs} 秒）"),
         tune_linux_only: "i3t tune 只支持 Linux",
+        tune_default_port: |port| format!("问不到节点的端口，按默认的 {port} 检查"),
         bad_log_env: |filter, error, level| format!("I3T_LOG 的值 {filter:?} 无效（{error}），回退使用配置文件中的 {level}"),
         bad_log_size_env: |size, default| {
             format!("I3T_LOG_MAX_SIZE 的值 {size:?} 无效（需为字节数，可带 K、M、G 单位，例如 64M），回退使用默认值 {default} MiB")
@@ -415,12 +467,55 @@ static ZH: Texts = Texts {
         vnet: "虚拟网卡",
         vnet_traffic: |sent, received, traffic, dropped| format!("发 {sent} 包，收 {received} 包，{traffic}，丢 {dropped} 包"),
     },
+    core: Core {
+        not_installed: "ice3tier 的系统服务没有安装。用安装脚本安装它；只想在终端里运行的话，另开一个终端执行 i3t run",
+        service_stopped: |start| format!("ice3tier 的系统服务已停止。启动它：{start}"),
+        no_endpoint: |endpoint| {
+            format!(
+                "ice3tier 的系统服务在运行，本机接口 {endpoint} 却不在：它可能刚启动，或者没能开出本机接口。请稍后再试，或者查看服务的日志"
+            )
+        },
+        not_found: |endpoint| format!("没有找到正在运行的节点程序（本机接口 {endpoint}）。启动它：i3t run"),
+        endpoint_too_long: |endpoint| {
+            format!("本机接口的路径 {endpoint} 太长，节点程序开不出它。请换一个路径短一些的状态目录（--state-dir）")
+        },
+        unreachable: |endpoint, error| format!("连不上节点的本机接口 {endpoint}：{error}"),
+        impostor: |endpoint, who| format!("本机接口 {endpoint} 的另一端不是节点（属于 {who}），没有向它发送任何内容"),
+        refused: |message| format!("节点拒绝了连接：{message}"),
+        core_newer: |api| format!("节点的本机接口是第 {api} 版，比这个 i3t 新：请更新 i3t"),
+        core_older: |api| format!("节点的本机接口是第 {api} 版，比这个 i3t 旧：请等节点更新，或者用同一版本的 i3t"),
+        failed: |code, message| format!("节点出错（{code}）：{message}"),
+        stopping: "节点程序正在停止",
+        closed: "节点断开了连接",
+        timeout: "等待节点回答超时",
+        unreadable: "无法解析节点返回的内容",
+        old_node: "正在运行的是旧版本的节点程序，它只能回答 status、routes 和 ping。请等它更新，或者重启它",
+        via_old_interface: "（正在运行的是旧版本的节点程序，以下经它的状态接口查询）",
+        starting: "节点正在启动，请稍后再试",
+        down: "节点已停下（i3t down）。让它运行：i3t up",
+        revoked: "controller 吊销了这个节点。重新加入：echo <令牌> | i3t join；不再使用这个网络：i3t leave",
+        rejected: "controller 不认识这个节点（可能已被删除）。重新加入：echo <令牌> | i3t join；不再使用这个网络：i3t leave",
+        joining: "节点正在加入网络，请稍后再试",
+        config_error: |path, message| format!("配置文件 {path} 有误，节点没有启动：{message}\n修正之后执行 i3t restart"),
+        backoff: |message, seconds| match seconds {
+            Some(seconds) => format!("节点没能启动，{seconds} 秒后重试：{message}"),
+            None => format!("节点没能启动，稍后重试：{message}"),
+        },
+        restarting: "节点正在重启，请稍后再试",
+        unknown_state: "节点处于这个 i3t 不认识的阶段：请更新 i3t",
+        set_restarted: "节点已重启，新的设置已生效。",
+        set_later: "节点没有在运行，下次启动时生效。",
+        restarted: "节点已重启。",
+        went_down: "节点已停下。让它运行：i3t up",
+        is_up: "节点已在运行。",
+        left: "已离开网络，节点的密钥保留。controller 上的这个节点要由管理员在 WebUI 里删除。",
+        joined_starting: "节点正在启动。查看状态：i3t status",
+        bad_peer: |peer| format!("{peer:?} 不是有效的节点名称或虚拟 IP"),
+    },
     local: Local {
         allowed: |account, role| format!("已允许 {account} 以 {role} 身份使用本机接口"),
         denied: |account| format!("已不再允许 {account} 使用本机接口"),
         not_listed: |account| format!("{account} 本来就不在 [local] 里，没有修改"),
-        restart: "重启节点后生效。",
-        unresolved: |account| format!("这台机器上找不到账户或组 {account}"),
         always: "root 和运行节点的账户（Windows 上还有 SYSTEM 和以管理员身份运行的程序）总是可以使用，不用列出。",
         empty: "[local] 里还没有列出其他账户。",
         header: ["账户", "角色", "对应"],
@@ -503,13 +598,17 @@ static EN: Texts = Texts {
         run: "Run the node",
         run_static: "For tests: read the netmap from this JSON file instead of the controller",
         run_join_token_file: "If the node has never joined a network, join with the enrolment token in this file (- for standard input); unused once joined or revoked",
-        set: "Change local declarations, switches, the performance profile and the virtual adapter's MTU; restart i3t to apply",
+        set: "Change local declarations, switches, the performance profile and the virtual adapter's MTU; the node restarts itself to apply it",
         status: "Node status",
         routes: "Routes to peers",
         ping: "Measure round trips over the connection to another node (not ICMP) and show its route",
         ping_node: "Node name, full name or virtual IP",
         ping_count: "How many round trips, 1 to 10",
-        key: "Node public key (generated if missing)",
+        key: "Node public key",
+        restart: "Restart the node: read the configuration again and reconnect. The node program stays up",
+        down: "Stop the node (leave the network, take the virtual adapter down) and keep the node program; it stays down across boots until i3t up",
+        up: "Bring a node stopped by i3t down back up",
+        leave: "Leave the network: forget the controller and what it sent; the node's key is kept",
         tune: "Check kernel parameters that affect the node (Linux); read-only",
         tune_apply: "Apply and persist the suggested values; needs root",
         network: "Virtual network adapter",
@@ -519,11 +618,11 @@ static EN: Texts = Texts {
         hosts_apply: "Write them into the hosts file, replacing only the block written last time; needs root or administrator",
         hosts_remove: "Remove that block from the hosts file; needs root or administrator",
         self_check: "Self-check: read configuration and state, handshake with the controller",
-        local: "Local interface: accounts that see the node's status without admin rights (i3t status, i3t routes, i3t ping, the desktop app)",
-        local_allow: "Let an account (or the members of a group) use the local interface; takes effect after the node restarts",
+        local: "Local interface: accounts that use the i3t commands and the desktop app without admin rights",
+        local_allow: "Let an account (or the members of a group) use the local interface, at once",
         local_account: "Account name, or group:<name>; on Windows a SID works too",
-        local_operator: "As operator: later also change settings and restart the node (default: reader, look only)",
-        local_deny: "Stop letting this account use the local interface; takes effect after the node restarts",
+        local_operator: "As operator: also join and leave networks, change settings and restart the node (default: reader, look only)",
+        local_deny: "Stop letting this account use the local interface, at once",
         local_list: "List the accounts allowed to use the local interface",
     },
     values: Values { dir: "DIR", file: "FILE", node: "NODE", count: "COUNT", account: "ACCOUNT" },
@@ -538,17 +637,12 @@ static EN: Texts = Texts {
         fqdn: "DNS name",
         virtual_ip: "Virtual IP",
         config_file: "Configuration",
-        start_with_run: "Start it: i3t run",
-        start_service: |service| format!("Starting service {service}…"),
+        public_key: "Public key",
         start_runtime: "Starting the runtime",
-        setting_set: |setting, state| format!("{setting} set to {state}; restart i3t to apply"),
+        setting_set: |setting, state| format!("{setting} set to {state}"),
         declare_hint: "Declaring enables nothing: an admin enables it in the WebUI.",
         forward_by_admin: "A port forward target isn't declared here: an admin switches it on (i3tctl node set <node> --forward-target on). Nothing changed.",
         profile_chosen: |profile| format!("The controller chose {profile} for this node; that one applies."),
-        not_running: "Node not running (above: local configuration)",
-        not_running_here: "No node running (older nodes can only be asked with sudo or as administrator)",
-        from_running_node: "(This account can't read the local configuration; below is what the running node reports)",
-        routes_not_running: "Node not running: start it with i3t run",
         ping_summary: |sent, received, min, avg, max| {
             format!("{sent} round trips, {received} back, {} lost: min {min}, avg {avg}, max {max}", sent.saturating_sub(received))
         },
@@ -569,6 +663,7 @@ static EN: Texts = Texts {
         handshake_failed: |reason| format!("Handshake with the controller failed: {reason}"),
         handshake_timeout: |secs| format!("No handshake with the controller within {secs} s"),
         tune_linux_only: "i3t tune supports Linux only",
+        tune_default_port: |port| format!("Can't ask the node for its port; checking with the default, {port}"),
         bad_log_env: |filter, error, level| format!("I3T_LOG value {filter:?} is invalid ({error}); using {level} from the configuration"),
         bad_log_size_env: |size, default| {
             format!(
@@ -634,12 +729,63 @@ static EN: Texts = Texts {
         vnet: "Virtual network",
         vnet_traffic: |sent, received, traffic, dropped| format!("packets sent {sent}, received {received}, {traffic}, dropped {dropped}"),
     },
+    core: Core {
+        not_installed: "The ice3tier service isn't installed. Install it with the install script; to run in a terminal instead, start i3t run in another one",
+        service_stopped: |start| format!("The ice3tier service is stopped. Start it: {start}"),
+        no_endpoint: |endpoint| {
+            format!(
+                "The ice3tier service is running, but its local interface {endpoint} isn't there: it may have just started, or it couldn't open the interface. Try again in a moment, or look at the service's log"
+            )
+        },
+        not_found: |endpoint| format!("No running node found (local interface {endpoint}). Start it: i3t run"),
+        endpoint_too_long: |endpoint| {
+            format!(
+                "The path of the local interface, {endpoint}, is too long for the node to open. Use a state directory with a shorter path (--state-dir)"
+            )
+        },
+        unreachable: |endpoint, error| format!("Can't reach the node's local interface {endpoint}: {error}"),
+        impostor: |endpoint, who| {
+            format!("The other end of the local interface {endpoint} isn't the node (it belongs to {who}); sent it nothing")
+        },
+        refused: |message| format!("The node refused the connection: {message}"),
+        core_newer: |api| format!("The node's local interface is version {api}, newer than this i3t: update i3t"),
+        core_older: |api| {
+            format!(
+                "The node's local interface is version {api}, older than this i3t: wait for the node to update, or use the same version of i3t"
+            )
+        },
+        failed: |code, message| format!("The node failed ({code}): {message}"),
+        stopping: "The node is stopping",
+        closed: "The node closed the connection",
+        timeout: "Timed out waiting for the node",
+        unreadable: "Can't read what the node returned",
+        old_node: "An older node is running; it only answers status, routes and ping. Wait for it to update, or restart it",
+        via_old_interface: "(An older node is running; asked through its status interface)",
+        starting: "The node is starting; try again in a moment",
+        down: "The node is down (i3t down). Bring it up: i3t up",
+        revoked: "The controller revoked this node. Join again: echo <TOKEN> | i3t join; to stop using this network: i3t leave",
+        rejected: "The controller doesn't know this node (it may have been deleted). Join again: echo <TOKEN> | i3t join; to stop using this network: i3t leave",
+        joining: "The node is joining a network; try again in a moment",
+        config_error: |path, message| format!("Error in {path}; the node didn't start: {message}\nFix it, then run i3t restart"),
+        backoff: |message, seconds| match seconds {
+            Some(seconds) => format!("The node couldn't start; retrying in {seconds} s: {message}"),
+            None => format!("The node couldn't start; retrying soon: {message}"),
+        },
+        restarting: "The node is restarting; try again in a moment",
+        unknown_state: "The node is in a state this i3t doesn't know: update i3t",
+        set_restarted: "The node restarted with the new setting.",
+        set_later: "The node isn't running; this applies the next time it starts.",
+        restarted: "The node restarted.",
+        went_down: "The node is down. Bring it up: i3t up",
+        is_up: "The node is running.",
+        left: "Left the network; the node's key is kept. An admin removes this node from the controller in the WebUI.",
+        joined_starting: "The node is starting. Check on it: i3t status",
+        bad_peer: |peer| format!("{peer:?} isn't a node name or a virtual IP"),
+    },
     local: Local {
         allowed: |account, role| format!("{account} may now use the local interface as {role}"),
         denied: |account| format!("{account} may no longer use the local interface"),
         not_listed: |account| format!("{account} isn't listed in [local]; nothing changed"),
-        restart: "Takes effect after the node restarts.",
-        unresolved: |account| format!("No account or group {account} on this machine"),
         always: "root and the account that runs the node (on Windows also SYSTEM and programs run as administrator) always can; they aren't listed.",
         empty: "No other accounts listed in [local].",
         header: ["ACCOUNT", "ROLE", "RESOLVES TO"],

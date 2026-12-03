@@ -1,0 +1,25 @@
+[package]
+name = "i3t-cli"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "ice3tier 节点命令行的前端：经本机 RPC 问节点、请它做事，把结果写成给人看的样子。不依赖节点的实现，碰不到状态目录"
+
+[dependencies]
+anyhow.workspace = true
+i3t-lang = { path = "../i3t-lang" }
+i3t-local = { path = "../i3t-local" }
+i3t-model = { path = "../i3t-model" }
+i3t-proto = { path = "../i3t-proto" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

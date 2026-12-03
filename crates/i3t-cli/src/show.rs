@@ -1,14 +1,12 @@
 //! 节点的状态打印成给人看的样子：`i3t status`（本机的配置，和正在运行的节点现在的情况）、`i3t routes` 与 `i3t ping`。
 
+use std::path::Path;
 use std::time::Duration;
 
-use i3t_agent::config::Config;
-use i3t_agent::ping::{PingOutcome, PingReport, RelayName};
-use i3t_agent::state::StateDir;
-use i3t_agent::status::{Link, ListenerState, LiveListener, LiveStatus};
 use i3t_lang::table::{Fields, Table};
 use i3t_lang::{Lang, NONE, optional};
 use i3t_model::control::{BindCause, LaneReport, Route, VnetReport, VnetState};
+use i3t_model::local::{Identity, Link, ListenerState, LiveListener, LiveStatus, PingOutcome, PingReport, RelayName, Settings};
 use i3t_model::update::UpdateStatus;
 use i3t_proto::NodeId;
 
@@ -19,38 +17,40 @@ fn context() -> (&'static Ui, Lang) {
     (&crate::texts::texts_in(lang).ui, lang)
 }
 
-/// 本机的配置和加入的网络：节点没有在运行时也有。
-pub fn local(state: &StateDir) -> anyhow::Result<()> {
+/// 本机的配置和加入的网络：节点没有在运行时也有。都是问 Core 问来的；配置读不出来时没有 `settings`。
+pub fn local(state_dir: &Path, identity: &Identity, settings: Option<&Settings>) {
     let (t, lang) = context();
-    let config = Config::load(&state.config_path())?;
     let mut fields = Fields::new(0);
-    fields.add(t.state_dir, state.path().display().to_string());
-    fields.add(t.port, config.port.to_string());
-    let declared = [(config.declare.exit, t.exit), (config.declare.relay, t.relay)];
-    fields.add(t.declared, lang.list(declared.into_iter().filter_map(|(on, name)| on.then_some(name))));
-    if let Some(address) = config.declare.relay_address {
-        fields.add(t.relay_address, address.to_string());
+    fields.add(t.state_dir, state_dir.display().to_string());
+    if let Some(settings) = settings {
+        fields.add(t.port, settings.port.to_string());
+        let declared = [(settings.can_exit, t.exit), (settings.can_relay, t.relay)];
+        fields.add(t.declared, lang.list(declared.into_iter().filter_map(|(on, name)| on.then_some(name))));
+        if let Some(address) = settings.relay_address {
+            fields.add(t.relay_address, address.to_string());
+        }
     }
-    let (Some(controller), Some(netmap)) = (state.controller()?, state.netmap()?) else {
-        fields.print();
-        println!("{}", t.not_joined);
-        return Ok(());
-    };
-    fields.add("controller", controller.address);
-    fields.add(t.network, lang.paren(&netmap.network.name, &netmap.network.cidr.to_string()));
-    fields.add(t.node, netmap.me.name.clone());
-    fields.add(t.virtual_ip, netmap.me.virtual_ip.to_string());
-    fields.add("netmap", (t.netmap)(netmap.version, netmap.peers.len(), netmap.relays.len()));
+    if let Some(controller) = &identity.controller {
+        fields.add("controller", controller.clone());
+    }
+    if let Some(network) = &identity.network {
+        let cidr = identity.network_cidr.map(|cidr| cidr.to_string());
+        fields.add(t.network, cidr.map_or_else(|| network.clone(), |cidr| lang.paren(network, &cidr)));
+        fields.add(t.node, identity.node.clone().unwrap_or_default());
+        fields.add(t.virtual_ip, optional(identity.virtual_ip));
+        if let Some(netmap) = identity.netmap {
+            fields.add("netmap", (t.netmap)(netmap.version, netmap.peers, netmap.relays));
+        }
+    }
     fields.print();
-    Ok(())
 }
 
-/// 读不了本机配置（没有权限）时 `i3t status` 的开头：正在运行的节点报的那几项。
-pub fn from_running_node(dir: &std::path::Path, live: &LiveStatus) {
+/// 经老的状态接口问到的节点：没有本机配置可看，只有它报的那几项。
+pub fn from_old_node(state_dir: &Path, live: &LiveStatus) {
     let (t, _) = context();
-    println!("{}", t.from_running_node);
+    println!("{}", crate::texts::texts().core.via_old_interface);
     let mut fields = Fields::new(0);
-    fields.add(t.state_dir, dir.display().to_string());
+    fields.add(t.state_dir, state_dir.display().to_string());
     if let Some(controller) = &live.controller {
         fields.add("controller", controller.clone());
     }
@@ -121,7 +121,8 @@ pub fn status(live: &LiveStatus) {
 }
 
 /// 虚拟网卡的状态，一行：状态本身，装着时加上防火墙规则和收发的计数。
-pub(crate) fn vnet_line(report: &VnetReport) -> String {
+#[must_use]
+pub fn vnet_line(report: &VnetReport) -> String {
     let (t, lang) = context();
     let codes = lang.codes();
     let state = (codes.vnet_state)(&report.state);
@@ -294,9 +295,8 @@ fn update(live: &LiveStatus) -> String {
 
 #[cfg(test)]
 mod tests {
-    use i3t_agent::ping::RelayName;
-    use i3t_agent::status::LiveUpdate;
     use i3t_model::control::SelfUpdate;
+    use i3t_model::local::LiveUpdate;
     use i3t_model::update::SelfUpdateBlocker;
 
     use super::*;

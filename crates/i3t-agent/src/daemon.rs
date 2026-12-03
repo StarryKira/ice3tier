@@ -673,6 +673,11 @@ impl Core {
                 answer(reply, Ok(json!({})));
                 return Flow::Keep;
             }
+            // 静态模式下不是阶段的问题：说清楚为什么谈不上加入和离开。
+            Gate::WrongState if self.shared.fixed() && matches!(asked.method.as_str(), method::JOIN | method::LEAVE) => {
+                answer(reply, Err((ErrorCode::WrongState, t.rpc.fixed_netmap.to_owned())));
+                return Flow::Keep;
+            }
             Gate::WrongState => {
                 answer(reply, Err(wrong_state(t, &asked.method, &state)));
                 return Flow::Keep;
@@ -738,14 +743,12 @@ impl Core {
         }
     }
 
-    /// 节点在运行的话让它停下，下一轮按新的情况重新来。客户端在这期间看到 `restarting`。
+    /// 节点在运行的话让它停下（客户端在这期间看到 `restarting`），下一轮按新的情况重新来。
     async fn restart(&mut self, node: Option<&mut Node>, reason: RestartReason) -> Flow {
+        let Some(node) = node else { return Flow::Again };
         self.set_state(CoreState::Restarting { reason });
-        match node {
-            Some(node) => match self.stop(node).await {
-                Some(outcome) => Flow::Exit(outcome),
-                None => Flow::Again,
-            },
+        match self.stop(node).await {
+            Some(outcome) => Flow::Exit(outcome),
             None => Flow::Again,
         }
     }
@@ -754,14 +757,15 @@ impl Core {
     fn set(&self, asked: &Asked) -> Result<bool, Refusal> {
         let t = asked.t;
         let params: SetParams = serde_json::from_value(asked.params.clone()).map_err(|error| bad_request(t, &error))?;
+        // 名字、值写得不对：说明本身就是给人看的，不再套一层"请求有误"。
         let changes = params
             .changes
             .iter()
             .map(|change| Setting::parse_in(&change.setting, t)?.change_in(&change.value, t))
             .collect::<anyhow::Result<Vec<Change>>>()
-            .map_err(|error| bad_request(t, &error))?;
+            .map_err(|error| (ErrorCode::BadRequest, error.to_string()))?;
         if changes.is_empty() {
-            return Err(bad_request(t, &t.rpc.no_changes));
+            return Err((ErrorCode::BadRequest, t.rpc.no_changes.to_owned()));
         }
         // 不再起作用的 `can-forward` 照收，什么也不改。
         if changes.iter().all(|change| matches!(change, Change::CanForward(_))) {
@@ -769,7 +773,7 @@ impl Core {
         }
         Config::apply(&self.shared.state.config_path(), &changes).map_err(|error| {
             if error.chain().any(|cause| cause.is::<InvalidConfig>()) {
-                bad_request(t, &format!("{error:#}"))
+                (ErrorCode::BadRequest, format!("{error:#}"))
             } else {
                 internal(t, &format!("{error:#}"))
             }
@@ -833,18 +837,18 @@ impl Core {
     fn change_access(&self, asked: &Asked) -> Result<Value, Refusal> {
         let t = asked.t;
         let path = self.shared.state.config_path();
-        let account = |text: &str| text.parse::<Account>().map_err(|error| bad_request(t, &error));
+        let account = |text: &str| text.parse::<Account>().map_err(|error| (ErrorCode::BadRequest, error.to_string()));
         let failed = |error: anyhow::Error| internal(t, &format!("{error:#}"));
         let result = if asked.method == method::LOCAL_ALLOW {
             let params: LocalAllowParams = serde_json::from_value(asked.params.clone()).map_err(|error| bad_request(t, &error))?;
             let account = account(&params.account)?;
             if !matches!(params.role, Role::Reader | Role::Operator) {
-                return Err(bad_request(t, &t.rpc.listed_role));
+                return Err((ErrorCode::BadRequest, t.rpc.listed_role.to_owned()));
             }
             // 写错的名字不写进去：写进去了也不起作用，还不容易看出来。
             match local::resolve(&account) {
                 Ok(Some(_)) => {}
-                Ok(None) => return Err(bad_request(t, &(t.rpc.unresolved)(&account.to_string()))),
+                Ok(None) => return Err((ErrorCode::BadRequest, (t.rpc.unresolved)(&account.to_string()))),
                 Err(error) => return Err(internal(t, &error)),
             }
             Config::allow_local(&path, &account, params.role).map_err(failed)?;

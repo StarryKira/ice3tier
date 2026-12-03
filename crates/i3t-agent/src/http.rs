@@ -5,18 +5,15 @@
 //! 每条连接只处理一个请求，回完就关。
 
 use std::future::Future;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::Context;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// 请求头最长这么多字节。正常的一个 GET 只有一两百字节。
 const MAX_REQUEST_HEAD: usize = 8 * 1024;
-/// 客户端收的应答最长这么多字节。
-const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
 /// 一条连接从接受到回完最多这么久。回环上正常只要几毫秒；这个时限只是不让不说话的连接一直占着。
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -144,35 +141,42 @@ fn parse_request(head: &str) -> Option<Request> {
     })
 }
 
-/// 向 `addr` 发一个 `GET`，返回应答体。
-///
-/// # Errors
-///
-/// 连接失败、应答不是有效的 HTTP 响应，或状态码非 200（此时错误中包含应答体作为对端返回的原因）。
-pub(crate) async fn get(addr: SocketAddr, path: &str, bearer: Option<&str>) -> anyhow::Result<String> {
-    let exchange = async {
-        let mut stream = TcpStream::connect(addr).await.with_context(|| format!("连接 {addr}"))?;
-        let authorization = bearer.map(|token| format!("Authorization: Bearer {token}\r\n")).unwrap_or_default();
-        let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{authorization}Connection: close\r\n\r\n");
-        stream.write_all(request.as_bytes()).await.context("发请求")?;
-        let mut response = Vec::new();
-        stream.take(MAX_RESPONSE).read_to_end(&mut response).await.context("读应答")?;
-        anyhow::Ok(response)
-    };
-    let response = tokio::time::timeout(EXCHANGE_TIMEOUT, exchange).await.with_context(|| format!("等待 {addr} 应答超时"))??;
-    let text = String::from_utf8(response).context("应答不是文本")?;
-    let (head, body) = text.split_once("\r\n\r\n").context("应答不是 HTTP")?;
-    let status = head.split(' ').nth(1).and_then(|code| code.parse::<u16>().ok()).context("应答不是 HTTP")?;
-    ensure!(head.starts_with("HTTP/1."), "应答不是 HTTP");
-    if status != 200 {
-        bail!("{}（状态码 {status}）", body.trim());
-    }
-    Ok(body.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
+    use anyhow::{bail, ensure};
+
     use super::*;
+
+    /// 客户端收的应答最长这么多字节。
+    const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
+
+    /// 向 `addr` 发一个 `GET`，返回应答体。问老的状态接口的客户端在 `i3t-cli` 里，这里只有测试用它。
+    ///
+    /// # Errors
+    ///
+    /// 连接失败、应答不是有效的 HTTP 响应，或状态码非 200（此时错误中包含应答体作为对端返回的原因）。
+    async fn get(addr: SocketAddr, path: &str, bearer: Option<&str>) -> anyhow::Result<String> {
+        let exchange = async {
+            let mut stream = TcpStream::connect(addr).await.with_context(|| format!("连接 {addr}"))?;
+            let authorization = bearer.map(|token| format!("Authorization: Bearer {token}\r\n")).unwrap_or_default();
+            let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{authorization}Connection: close\r\n\r\n");
+            stream.write_all(request.as_bytes()).await.context("发请求")?;
+            let mut response = Vec::new();
+            stream.take(MAX_RESPONSE).read_to_end(&mut response).await.context("读应答")?;
+            anyhow::Ok(response)
+        };
+        let response = tokio::time::timeout(EXCHANGE_TIMEOUT, exchange).await.with_context(|| format!("等待 {addr} 应答超时"))??;
+        let text = String::from_utf8(response).context("应答不是文本")?;
+        let (head, body) = text.split_once("\r\n\r\n").context("应答不是 HTTP")?;
+        let status = head.split(' ').nth(1).and_then(|code| code.parse::<u16>().ok()).context("应答不是 HTTP")?;
+        ensure!(head.starts_with("HTTP/1."), "应答不是 HTTP");
+        if status != 200 {
+            bail!("{}（状态码 {status}）", body.trim());
+        }
+        Ok(body.to_owned())
+    }
 
     async fn server() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
