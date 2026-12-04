@@ -264,6 +264,8 @@ async fn a_core_that_has_not_joined_waits_and_joins_when_asked() {
         Err(CallError::Failed(failure)) => {
             assert_eq!(failure.code, ErrorCode::InvalidToken);
             assert!(!failure.message.contains("hunter2"), "{}", failure.message);
+            // 握手时要的是英文：不管 Core 自己说哪种语言。
+            assert_eq!(failure.message, crate::texts::texts_in(i3t_lang::Lang::English).not_a_token);
         }
         other => panic!("{other:?}"),
     }

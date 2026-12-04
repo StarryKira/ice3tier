@@ -911,11 +911,12 @@ impl Core {
             Err(error) => {
                 // 说明里没有令牌：`join` 只说它不是令牌，或者 controller 说了什么。
                 tracing::warn!(who = %asked.who, "加入网络没有成：{error:#}");
-                let code = match error.downcast_ref::<JoinRefusal>() {
-                    Some(JoinRefusal::NotAToken(_)) => ErrorCode::InvalidToken,
-                    Some(JoinRefusal::Rejected(_)) | None => ErrorCode::EnrollFailed,
+                // 不是令牌：按这条连接要的语言说（`join` 自己用的是 Core 的语言）。controller 的拒绝是它写的，原样转过去。
+                let refusal = match error.downcast_ref::<JoinRefusal>() {
+                    Some(JoinRefusal::NotAToken(_)) => (ErrorCode::InvalidToken, t.not_a_token.to_owned()),
+                    Some(JoinRefusal::Rejected(_)) | None => (ErrorCode::EnrollFailed, format!("{error:#}")),
                 };
-                let _ = reply.send(Err((code, format!("{error:#}"))));
+                let _ = reply.send(Err(refusal));
                 self.set_state(before.clone());
                 Flow::Keep
             }
