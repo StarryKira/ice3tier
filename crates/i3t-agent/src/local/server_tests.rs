@@ -63,12 +63,37 @@ fn someone(principals: &[&str], admin: bool) -> Identity {
     }
 }
 
-/// 以 `who` 连上，不握手。
+/// 像 `unix`、`windows` 接受连接时那样交给服务端：给名额就服务它，满了回 `busy` 或者断开。
+fn spawn_served(
+    server: &Arc<Server<Fake>>,
+    stream: DuplexStream,
+    caller: Option<&Caller>,
+    identify: Identify<DuplexStream>,
+) -> JoinHandle<()> {
+    match server.admit(caller) {
+        Admission::Admitted(slot) => tokio::spawn(serve(Arc::clone(server), stream, slot, identify)),
+        Admission::Busy(permit) => tokio::spawn(refuse_busy(stream, permit)),
+        Admission::Dropped => tokio::spawn(async move { drop(stream) }),
+    }
+}
+
+/// 以 `who` 连上，不握手。接受时不知道对端是谁（像 Windows）。
 fn connect(server: &Arc<Server<Fake>>, who: Identity, buffer: usize) -> (DuplexStream, JoinHandle<()>) {
     let (client, core) = tokio::io::duplex(buffer);
-    let slot = server.admit();
     let identify: Identify<DuplexStream> = Box::new(move |_, _| Box::pin(async move { Ok(who) }));
-    (client, tokio::spawn(serve(Arc::clone(server), core, slot, identify)))
+    (client, spawn_served(server, core, None, identify))
+}
+
+/// 给了名额的话是它。
+fn admitted(admission: Admission) -> Option<Slot> {
+    match admission {
+        Admission::Admitted(slot) => Some(slot),
+        Admission::Busy(_) | Admission::Dropped => None,
+    }
+}
+
+fn caller(uid: u32, admin: bool) -> Caller {
+    Caller { key: format!("u:{uid}"), admin }
 }
 
 async fn send(stream: &mut DuplexStream, message: &Value) {
@@ -281,7 +306,7 @@ async fn stopping_pushes_the_new_state_then_says_bye_and_closes() {
 
 #[tokio::test]
 async fn connections_are_limited_in_total_and_per_account() {
-    let (server, _state) = server(readers());
+    let (server, _state) = server(Access::of(&["u:1001", "u:1003"], &[]));
     let mut open = Vec::new();
     for _ in 0..MAX_PER_ACCOUNT {
         let (client, welcome) = greeted(&server, reader()).await;
@@ -295,14 +320,53 @@ async fn connections_are_limited_in_total_and_per_account() {
     assert_eq!(welcome["type"], "welcome", "别的账户不受影响");
     open.push(client);
 
-    let mut slots: Vec<Slot> = std::iter::from_fn(|| server.admit()).collect();
-    assert_eq!(slots.len(), MAX_CONNECTIONS - open.len());
+    // 别的账户（接受时就知道是谁）把总数占到只剩留给 admin 的。
+    let mut slots: Vec<Slot> = (0..).map_while(|n| admitted(server.admit(Some(&caller(2000 + n, false))))).collect();
+    assert_eq!(slots.len(), MAX_CONNECTIONS - RESERVED_FOR_ADMIN - open.len());
+    let (_, refused, task) = greet(&server, someone(&["u:1003", "g:100"], false)).await;
+    assert_eq!(refused["code"], "busy", "握手之后才认出来的普通账户也用不了留给 admin 的");
+    task.await.unwrap();
+    let (client, welcome) = greeted(&server, someone(&["u:0"], true)).await;
+    assert_eq!(welcome["type"], "welcome", "admin 用留给它的");
+    open.push(client);
+    slots.extend((0..).map_while(|n| admitted(server.admit(Some(&caller(3000 + n, true))))));
+    assert_eq!(slots.len() + open.len(), MAX_CONNECTIONS);
     let (mut client, task) = connect(&server, someone(&["u:0"], true), 1 << 20);
     assert_eq!(recv(&mut client).await.unwrap()["code"], "busy", "总数到了上限：握手之前就拒绝");
     task.await.unwrap();
     slots.pop();
     let (_, welcome) = greeted(&server, someone(&["u:0"], true)).await;
     assert_eq!(welcome["type"], "welcome");
+}
+
+#[tokio::test]
+async fn connections_that_never_say_hello_cannot_crowd_out_the_others() {
+    let (server, _state) = server(readers());
+    // 接受时就知道是谁（Unix）：同一个账户不握手也只占得了它那一份。
+    let mine: Vec<Slot> = (0..).map_while(|_| admitted(server.admit(Some(&caller(2000, false))))).collect();
+    assert_eq!(mine.len(), MAX_PER_ACCOUNT);
+    assert!(admitted(server.admit(Some(&caller(0, true)))).is_some(), "别的账户照样连得上");
+    // 不知道是谁的（Windows 上读到握手之前）：占满了它们的那一份，知道是谁的照样连得上。
+    let unknown: Vec<Slot> = (0..).map_while(|_| admitted(server.admit(None))).collect();
+    assert_eq!(unknown.len(), MAX_UNIDENTIFIED);
+    assert!(admitted(server.admit(Some(&caller(2001, false)))).is_some());
+    // 满了要回 `busy` 的也有上限：再多的直接断开，不为它们开任务。
+    let refusing: Vec<Admission> = (0..MAX_REFUSING).map(|_| server.admit(None)).collect();
+    assert!(refusing.iter().all(|admission| matches!(admission, Admission::Busy(_))));
+    assert!(matches!(server.admit(None), Admission::Dropped));
+    drop(refusing);
+    assert!(matches!(server.admit(None), Admission::Busy(_)));
+    drop((mine, unknown));
+    let open = lock(&server.counts.open);
+    assert_eq!((open.total, open.unidentified, open.per_account.len()), (0, 0, 0), "名额都还回去了");
+}
+
+#[test]
+fn what_a_client_calls_itself_is_logged_on_one_line() {
+    assert_eq!(printable("i3t/0.1.35"), "i3t/0.1.35");
+    assert_eq!(printable("evil\nINFO forged\u{1b}[2J"), "evil\\nINFO forged\\u{1b}[2J");
+    let long = "x".repeat(1000);
+    assert_eq!(printable(&long).chars().count(), MAX_CLIENT_NAME + 1);
 }
 
 #[tokio::test]
@@ -325,7 +389,7 @@ async fn the_client_side_talks_to_the_server_side() {
     let (server, state) = server(readers());
     let (stream, core) = tokio::io::duplex(1 << 20);
     let identify: Identify<DuplexStream> = Box::new(|_, _| Box::pin(async { Ok(reader()) }));
-    tokio::spawn(serve(Arc::clone(&server), core, server.admit(), identify));
+    spawn_served(&server, core, None, identify);
     let mut client = Client::handshake(stream, &greeting()).await.unwrap();
     assert_eq!(client.welcome().role, Role::Reader);
     let status: LiveStatus = client.call(method::STATUS, Value::Null, Duration::from_secs(5)).await.unwrap();
@@ -345,7 +409,7 @@ async fn the_client_explains_a_refusal() {
     let (server, _state) = server(readers());
     let (stream, core) = tokio::io::duplex(1 << 20);
     let identify: Identify<DuplexStream> = Box::new(|_, _| Box::pin(async { Ok(someone(&["u:1234"], false)) }));
-    tokio::spawn(serve(Arc::clone(&server), core, server.admit(), identify));
+    spawn_served(&server, core, None, identify);
     let error = Client::handshake(stream, &greeting()).await.err().unwrap();
     let OpenError::Refused(refused) = &error else { panic!("{error}") };
     assert_eq!(refused.code, ErrorCode::Unauthorized);

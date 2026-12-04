@@ -387,12 +387,12 @@ level = "info"
 
 # 本机接口：哪些账户不提权就能查看节点状态（i3t status、i3t routes、i3t ping、桌面程序）。
 # root 与运行节点的账户（Windows 上还有 SYSTEM 和以管理员身份运行的程序）总是可以，不用列。
-# 每一项写账户名，或者 "group:组名"（该组的成员）；Windows 上也可以写 SID。修改后重启 i3t 生效。
-# 用 i3t local allow <账户>、i3t local deny <账户>、i3t local list 修改和查看。
+# 每一项写账户名，或者 "group:组名"（该组的成员）；Windows 上也可以写 SID。手改之后执行 i3t restart 生效。
+# 用 i3t local allow <账户>、i3t local deny <账户>、i3t local list 修改和查看，改了马上生效。
 [local]
 # 能查看状态。
 readers = []
-# 能查看状态，以后还能修改设置、重启节点。
+# 能查看状态，还能修改设置、加入和离开网络、停下和重启节点。
 operators = []
 "#;
 
@@ -466,12 +466,12 @@ level = "info"
 
 # Local interface: accounts that see the node's status without admin rights (i3t status, i3t routes, i3t ping, the desktop app).
 # root and the account that runs the node (on Windows also SYSTEM and programs run as administrator) always can; don't list them.
-# Write an account name, or "group:<name>" for the members of a group; on Windows a SID works too. Restart i3t after editing.
-# i3t local allow <account>, i3t local deny <account> and i3t local list edit and show this.
+# Write an account name, or "group:<name>" for the members of a group; on Windows a SID works too. Run i3t restart after editing by hand.
+# i3t local allow <account>, i3t local deny <account> and i3t local list edit and show this; their changes apply at once.
 [local]
 # See the status.
 readers = []
-# See the status, and later also change settings and restart the node.
+# See the status, change settings, join and leave the network, stop and restart the node.
 operators = []
 "#;
 

@@ -10,6 +10,7 @@
 //! 更新在这里的接法：
 //!
 //! 1. 启动时先检查更新库中的上次更新状态：若新版本多次或长时间未获确认，则已回退至旧版本，本进程直接请求重启。
+//!    这个检查一个进程只做一次（[`UpdateStartup`]）：节点在进程内重启不算新版本又启动了一次。
 //! 2. 每次连上 controller 就向更新库确认一次：新程序连上了 controller 才算更新成功。
 //! 3. controller 的指示交给 [`update`](crate::update)，包经长连接取，状态的每次变化马上上报。
 //! 4. 更新进入“排空中”阶段后不再接受新流（见 [`drain`](crate::drain)）：入口与出口均明确拒绝新请求，监听器保持开启；
@@ -20,7 +21,7 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -31,7 +32,7 @@ use i3t_model::Netmap;
 use i3t_model::control::{Hello, PerformanceReport, SelfUpdate};
 use i3t_model::netmap::ListenerProtocol;
 use i3t_model::update::UpdateStatus;
-use i3t_update::{RolledBack, Startup, Updater, UpdaterConfig};
+use i3t_update::{RolledBack, Startup, UpdateError, Updater, UpdaterConfig};
 use tokio::sync::{Notify, mpsc, watch};
 
 use crate::config::Config;
@@ -99,6 +100,42 @@ pub(crate) struct Start {
     pub(crate) ready: Box<dyn FnOnce(Arc<Runtime>) + Send>,
     /// 节点要停了、还没有开始收拾（拆虚拟网卡、关端口）时调用一次，说它是怎么停的。
     pub(crate) ending: Ending,
+    /// 这个进程的更新启动检查：进程里每次运行节点都用同一个。
+    pub(crate) updates: Arc<UpdateStartup>,
+}
+
+/// 更新的启动检查（[`Updater::startup`]），一个进程只做一次。
+///
+/// 每做一次检查，更新库就记新版本启动了一次，记满 [`i3t_update::MAX_UNCONFIRMED_STARTS`] 次还没连上 controller 就
+/// 回退、把这个版本记成失败。节点在进程内重启（改了设置、端口被占之后重试）不是新版本又启动了一次：之后的几次运行
+/// 沿用第一次的结果，待确认的新版本照样要在时限内连上 controller。
+#[derive(Debug, Default)]
+pub(crate) struct UpdateStartup(Mutex<Option<Checked>>);
+
+/// 第一次检查的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Checked {
+    Clean,
+    AwaitingConfirmation,
+}
+
+impl UpdateStartup {
+    /// 第一次调用时检查；之后返回第一次的结果。检查出错、回退了的不记：出错的下次再查，回退了的进程马上要换。
+    fn check(&self, updater: &Updater, running: &crate::Version) -> Result<Startup, UpdateError> {
+        let mut checked = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match *checked {
+            Some(Checked::Clean) => return Ok(Startup::Clean),
+            Some(Checked::AwaitingConfirmation) => return Ok(Startup::AwaitingConfirmation { version: running.clone() }),
+            None => {}
+        }
+        let startup = updater.startup();
+        *checked = match &startup {
+            Ok(Startup::Clean) => Some(Checked::Clean),
+            Ok(Startup::AwaitingConfirmation { .. }) => Some(Checked::AwaitingConfirmation),
+            Ok(Startup::RolledBack(_)) | Err(_) => None,
+        };
+        startup
+    }
 }
 
 /// 节点要停时调用的：参数是它怎么停的。
@@ -130,7 +167,7 @@ pub(crate) fn read_static(path: &Path) -> anyhow::Result<Netmap> {
 ///
 /// 配置文件有误、尚未加入网络、端口绑定失败，或运行期间被 controller 吊销、拒绝。
 pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> anyhow::Result<Outcome> {
-    let Start { state, source, program, threads, ready, ending } = start;
+    let Start { state, source, program, threads, ready, ending, updates } = start;
     let config = Config::load(&state.config_path())?;
     for section in config.retired() {
         tracing::info!(section, "配置文件中的该节已废弃（透明访问已由虚拟网卡取代，见 [network]），将忽略该配置，可安全删除");
@@ -150,7 +187,7 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     // 更新启动检查必须在连接 controller 和绑定端口之前执行：若上次替换的新版本未获确认，将在此回退并请求重启。
     let updater = controller.is_some().then(|| updater_for(&state, &program));
     let mut awaiting_confirmation = false;
-    let updater = match updater.map(|updater| (updater.startup(), updater)) {
+    let updater = match updater.map(|updater| (updates.check(&updater, &program.version), updater)) {
         Some((Ok(Startup::Clean), updater)) => Some(updater),
         Some((Ok(Startup::AwaitingConfirmation { version }), updater)) => {
             tracing::info!(%version, "新版本已启动，将在成功连接 controller 后确认更新");
@@ -691,6 +728,33 @@ mod tests {
         assert_eq!(local_entries(&only_http).len(), 1);
     }
 
+    #[test]
+    fn the_update_startup_check_counts_one_start_per_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::open(dir.path()).unwrap();
+        let program = Program { version: crate::Version::new(0, 2, 0), path: dir.path().join("i3t"), blocker: None };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let record = dir.path().join("update").join("state.json");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let pending = serde_json::json!({"pending": {"version": "0.2.0", "previous": "0.1.0", "starts": 0, "since": now}});
+        std::fs::write(&record, pending.to_string()).unwrap();
+        let starts = || -> u64 {
+            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+            saved["pending"]["starts"].as_u64().unwrap()
+        };
+
+        let updates = UpdateStartup::default();
+        for _ in 0..5 {
+            // 进程内每次运行节点都新建一个更新器，和 `run` 一样。
+            let updater = updater_for(&state, &program);
+            assert!(matches!(updates.check(&updater, &program.version), Ok(Startup::AwaitingConfirmation { .. })));
+        }
+        assert_eq!(starts(), 1, "进程内重启不算新版本又启动了一次");
+        let next_process = UpdateStartup::default();
+        assert!(matches!(next_process.check(&updater_for(&state, &program), &program.version), Ok(Startup::AwaitingConfirmation { .. })));
+        assert_eq!(starts(), 2, "换了进程才算");
+    }
+
     #[tokio::test]
     async fn running_before_joining_returns_stop_error_not_joined() {
         let dir = tempfile::tempdir().unwrap();
@@ -703,6 +767,7 @@ mod tests {
             threads: 1,
             ready: Box::new(|_| panic!("没加入的节点起不来")),
             ending: Box::new(|_| panic!("没起来的节点没有什么要收拾的")),
+            updates: Arc::default(),
         };
         let error = run(start, std::future::pending()).await.unwrap_err();
         assert_eq!(error.downcast_ref::<StopError>(), Some(&StopError::NotJoined), "{error:#}");

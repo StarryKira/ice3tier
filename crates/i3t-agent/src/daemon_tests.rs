@@ -7,6 +7,8 @@ use tokio::task::JoinHandle;
 use super::*;
 use crate::control::testing::{FakeController, expect, netmap};
 use crate::control::{read_message, write_message};
+use crate::state::ControllerInfo;
+use i3t_crypto::NodeKey;
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -342,8 +344,10 @@ async fn a_token_file_that_is_not_a_token_is_given_up_and_the_core_keeps_waiting
 
 #[tokio::test]
 async fn a_revoked_node_stays_up_and_can_leave() {
-    // 已经加入过的节点：controller 在长连接上说它被吊销了。
+    // 已经加入过的节点：controller 在长连接上说它被吊销了。启动时还带着一个能用的 `--join-token-file` 令牌（同一个
+    // controller 的）：加入过的节点不用它，离开之后也不拿它自己加入回来。
     let controller = FakeController::start().await;
+    let token = EnrollToken { controller: controller.info.address.clone(), key: controller.info.key, secret: "reusable".into() };
     let core = {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.toml"), config(free_port())).unwrap();
@@ -351,7 +355,7 @@ async fn a_revoked_node_stays_up_and_can_leave() {
         state.key_or_generate().unwrap();
         state.save_controller(&controller.info).unwrap();
         state.save_netmap(&netmap(1)).unwrap();
-        Running::start(dir, Source::Controller, Some("ignored-once-joined"))
+        Running::start(dir, Source::Controller, Some(&token.to_string()))
     };
     let serving = tokio::spawn(async move {
         let (mut stream, _) = controller.accept().await;
@@ -370,12 +374,58 @@ async fn a_revoked_node_stays_up_and_can_leave() {
     assert_eq!(wait_for(&mut client, |state| *state == CoreState::Revoked).await, CoreState::Revoked, "不会自己再去连");
     assert_eq!(ok(&mut client, method::LEAVE, Value::Null).await, json!({}));
     assert_eq!(wait_for(&mut client, |state| *state == CoreState::Unjoined).await, CoreState::Unjoined);
+    // 拿令牌去加入的话这时在 `joining`：controller 收下连接却不回答。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let state: CoreState = call(&mut client, method::STATE, Value::Null).await.unwrap();
+    assert_eq!(state, CoreState::Unjoined, "被吊销过的节点不拿 --join-token-file 的令牌自己加入回来");
+    drop(client);
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+}
+
+#[tokio::test]
+async fn a_node_whose_key_is_gone_waits_to_join_again_instead_of_spinning() {
+    // 加入过的节点，controller 不回答（节点照样起来，离线运行）。
+    let controller = FakeController::start().await;
+    let core = {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), config(free_port())).unwrap();
+        let state = StateDir::open(dir.path()).unwrap();
+        state.key_or_generate().unwrap();
+        state.save_controller(&controller.info).unwrap();
+        state.save_netmap(&netmap(1)).unwrap();
+        Running::start(dir, Source::Controller, None)
+    };
+    let mut client = core.client().await;
+    running(&mut client).await;
+    std::fs::remove_file(core.dir.path().join("node.key")).unwrap();
+    assert_eq!(ok(&mut client, method::RESTART, Value::Null).await, json!({}));
+    assert_eq!(wait_for(&mut client, |state| *state == CoreState::Unjoined).await, CoreState::Unjoined, "密钥没了要重新加入");
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        wait_for(&mut client, |state| *state == CoreState::Unjoined).await,
-        CoreState::Unjoined,
-        "被吊销过的节点不拿 --join-token-file 的令牌自己加入回来"
-    );
+    let state: CoreState = call(&mut client, method::STATE, Value::Null).await.unwrap();
+    assert_eq!(state, CoreState::Unjoined, "停在这里等，不反复去起节点");
+    let identity: Identity = call(&mut client, method::IDENTITY, Value::Null).await.unwrap();
+    assert!(identity.public_key.is_empty() && identity.network.is_some(), "能读的照样给");
+    drop((client, controller));
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+}
+
+#[tokio::test]
+async fn a_broken_netmap_holds_the_node_back_and_status_still_says_who_it_is() {
+    let core = {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), config(free_port())).unwrap();
+        let state = StateDir::open(dir.path()).unwrap();
+        state.key_or_generate().unwrap();
+        state.save_controller(&ControllerInfo { address: "127.0.0.1:9".into(), key: NodeKey::generate().unwrap().public() }).unwrap();
+        std::fs::write(dir.path().join("netmap.json"), b"{ not json").unwrap();
+        Running::start(dir, Source::Controller, None)
+    };
+    let mut client = core.client().await;
+    assert!(matches!(wait_for(&mut client, |state| matches!(state, CoreState::Backoff { .. })).await, CoreState::Backoff { .. }));
+    let identity: Identity = call(&mut client, method::IDENTITY, Value::Null).await.unwrap();
+    assert!(!identity.public_key.is_empty(), "坏了的 netmap 不挡住公钥");
+    assert_eq!(identity.controller.as_deref(), Some("127.0.0.1:9"));
+    assert_eq!(identity.network, None);
     drop(client);
     assert_eq!(core.shut_down().await, Outcome::Stopped);
 }
@@ -398,8 +448,8 @@ async fn a_broken_configuration_is_reported_and_repaired_through_set() {
     assert_eq!(refused(&mut client, method::JOIN, json!({"token": "x"})).await.0, ErrorCode::WrongState);
     assert!(call::<Identity>(&mut client, method::IDENTITY, Value::Null).await.is_ok());
 
-    // 一项一项地修：还有别的错时照样写进去，Core 接着停在这个阶段；都修好之后往下走。
-    assert_eq!(ok(&mut client, method::SET, set("mtu", "1400")).await, json!({"restarted": false}));
+    // 一项一项地修：还有别的错时照样写进去，Core 按新的配置再看一遍（说它重启了），接着停在这个阶段；都修好之后往下走。
+    assert_eq!(ok(&mut client, method::SET, set("mtu", "1400")).await, json!({"restarted": true}));
     assert!(matches!(wait_for(&mut client, |state| matches!(state, CoreState::ConfigError { .. })).await, CoreState::ConfigError { .. }));
     assert!(std::fs::read_to_string(&path).unwrap().contains("mtu = 1400"));
     let text = std::fs::read_to_string(&path).unwrap().replace("threads = 0", "threads = 1");

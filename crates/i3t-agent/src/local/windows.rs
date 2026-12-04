@@ -110,16 +110,18 @@ pub(crate) async fn accept<B: Backend>(mut listener: Listener, server: Arc<Serve
                     Ok(next) => next,
                     Err(error) => {
                         tracing::warn!(%error, "本机接口：建立新的管道实例失败");
+                        // 连上的这个客户端没法服务：断开它，这个实例回去等下一个，不留着连好的实例空转。
+                        if let Err(error) = listener.next.disconnect() {
+                            tracing::debug!(%error, "本机接口：断开管道实例失败");
+                        }
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
                 };
                 let pipe = std::mem::replace(&mut listener.next, next);
                 match connected {
-                    Ok(()) => {
-                        let slot = server.admit();
-                        connections.spawn(server::serve(Arc::clone(&server), pipe, slot, Box::new(identify)));
-                    }
+                    // 读到握手之前认不出对端：按"不知道是谁"的名额算。
+                    Ok(()) => server::dispatch(&server, &mut connections, pipe, None, Box::new(identify)),
                     Err(error) => tracing::debug!(%error, "本机接口：等待客户端连接失败"),
                 }
             }
