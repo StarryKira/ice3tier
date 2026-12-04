@@ -76,7 +76,7 @@ impl Vnet {
         let (stop_tx, stop) = oneshot::channel();
         let (status_tx, status) = watch::channel(Status::of(VnetState::Off));
         let task = if !network.enabled {
-            // 防火墙的开关也关着时一条规则也不碰，留下的由 `i3t set firewall off` 那一下拆。
+            // 防火墙的开关也关着时一条规则也不碰，留下的由 `i3t set firewall off` 那一下拆（Core 处理 `set` 时）。
             network.firewall.then(|| tokio::spawn(clean_leftovers("虚拟网卡已关闭")))
         } else if Platform::CURRENT == Platform::Other {
             tracing::info!("当前平台不支持虚拟网卡，仍可使用代理和端口转发");
@@ -139,7 +139,8 @@ pub fn present_devices() -> Vec<String> {
 }
 
 /// 在虚拟网卡关闭（或初始化失败）时，清理上次残留的防火墙规则与原透明访问残留配置。权限不足时直接跳过（无权限节点也不会安装这些资源）。
-async fn clean_leftovers(why: &'static str) {
+/// Core 在 `i3t set network off`、`firewall off` 让节点停下之后也调用它：节点没在运行时也拆得掉。
+pub(crate) async fn clean_leftovers(why: &'static str) {
     if missing_privilege().is_some() {
         return;
     }

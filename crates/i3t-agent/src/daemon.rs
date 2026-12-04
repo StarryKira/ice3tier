@@ -105,6 +105,7 @@ pub async fn run(setup: Setup, shutdown: impl Future<Output = ()>) -> anyhow::Re
         runtime,
         on_config,
         join_token,
+        next_join: None,
         verdict: None,
         local: None,
         failure: None,
@@ -343,6 +344,9 @@ struct Core {
     runtime: fn(usize) -> std::io::Result<tokio::runtime::Runtime>,
     on_config: Box<dyn Fn(&Config) + Send + Sync>,
     join_token: Option<String>,
+    /// 用 `--join-token-file` 的令牌上次没加入成，下次什么时候再试。记在这里而不是 [`Core::hold`] 里：改设置、重启这些
+    /// 调用让它重新进入时照样等到点，不会马上再去连 controller。
+    next_join: Option<tokio::time::Instant>,
     /// controller 对这个节点的裁决（`revoked`、`rejected`）：重新加入、离开或者有人要它重试之前一直算数。
     verdict: Option<CoreState>,
     /// 这一轮读到的 `[local]`，还没按名字找成账户（[`Core::resolve_access`]）。
@@ -377,6 +381,14 @@ enum Flow {
     Again,
     /// 进程该退出了。
     Exit(Outcome),
+}
+
+/// `set` 写了什么。
+enum Applied {
+    /// 什么也没改（只有不再起作用的 `can-forward`）。
+    Nothing,
+    /// 写进了配置文件。`switched_off`：其中关掉了虚拟网卡或者防火墙。
+    Changed { switched_off: bool },
 }
 
 /// 一个正在运行（或者正在起来）的节点。
@@ -505,7 +517,9 @@ impl Core {
                 self.delay = (self.delay * 2).min(LONGEST_RETRY);
                 Some(Box::pin(tokio::time::sleep(wait)))
             }
-            CoreState::Unjoined if self.join_token.is_some() => Some(Box::pin(tokio::time::sleep(Duration::ZERO))),
+            CoreState::Unjoined if self.join_token.is_some() => {
+                Some(Box::pin(tokio::time::sleep_until(self.next_join.unwrap_or_else(tokio::time::Instant::now))))
+            }
             _ => None,
         };
         loop {
@@ -525,7 +539,11 @@ impl Core {
                         Ok(Flow::Keep) => due = None,
                         Ok(Flow::Again) => return Step::Again,
                         Ok(Flow::Exit(outcome)) => return Step::Exit(outcome),
-                        Err(wait) => due = Some(Box::pin(tokio::time::sleep(wait))),
+                        Err(wait) => {
+                            let at = tokio::time::Instant::now() + wait;
+                            self.next_join = Some(at);
+                            due = Some(Box::pin(tokio::time::sleep_until(at)));
+                        }
                     }
                 }
             }
@@ -753,15 +771,21 @@ impl Core {
                     answer(reply, Err(refusal));
                     Flow::Keep
                 }
-                Ok(false) => {
+                Ok(Applied::Nothing) => {
                     answer(reply, value(&SetResult { restarted: false }, t));
                     Flow::Keep
                 }
-                Ok(true) => {
+                Ok(Applied::Changed { switched_off }) => {
                     // 节点在运行的要重启；配置有误、退避着的这就按新的配置起来。别的阶段（没加入、停着……）下次起来时生效。
                     let restarted = node.is_some() || matches!(state, CoreState::ConfigError { .. } | CoreState::Backoff { .. });
                     answer(reply, value(&SetResult { restarted }, t));
-                    self.restart(node, RestartReason::Settings).await
+                    let flow = self.restart(node, RestartReason::Settings).await;
+                    // 关了虚拟网卡或者防火墙：节点（有的话）已经停下、拆了自己的规则，被杀掉的进程留下的这时拆掉。
+                    // 节点没在运行（停着、没加入、退避着）时也拆，不用等它下次起来。
+                    if switched_off {
+                        crate::vnet::clean_leftovers("关闭了虚拟网卡或防火墙").await;
+                    }
+                    flow
                 }
             },
             method::RESTART => {
@@ -769,6 +793,7 @@ impl Core {
                 // 有人要它重试：controller 的裁决和退避都从头来。
                 self.verdict = None;
                 self.delay = FIRST_RETRY;
+                self.next_join = None;
                 self.restart(node, RestartReason::Requested).await
             }
             method::DOWN | method::LEAVE => {
@@ -804,10 +829,11 @@ impl Core {
         }
     }
 
-    /// 节点在运行的话让它停下（客户端在这期间看到 `restarting`），下一轮按新的情况重新来。
+    /// 节点在运行的话让它停下，下一轮按新的情况重新来。客户端从这时起看到 `restarting`，直到下一轮定下阶段：节点没在
+    /// 运行时也是，否则下一轮按名字找账户让出的那一会儿，客户端会读到旧的阶段（比如修好之前的 `config_error`）。
     async fn restart(&mut self, node: Option<&mut Node>, reason: RestartReason) -> Flow {
-        let Some(node) = node else { return Flow::Again };
         self.set_state(CoreState::Restarting { reason });
+        let Some(node) = node else { return Flow::Again };
         match self.stop(node).await {
             Some(outcome) => Flow::Exit(outcome),
             None => Flow::Again,
@@ -815,7 +841,7 @@ impl Core {
     }
 
     /// `set`：全部校验过才写，写一次。返回有没有真的改了什么。
-    fn set(&self, asked: &Asked) -> Result<bool, Refusal> {
+    fn set(&self, asked: &Asked) -> Result<Applied, Refusal> {
         let t = asked.t;
         let params: SetParams = serde_json::from_value(asked.params.clone()).map_err(|error| bad_request(t, &error))?;
         // 名字、值写得不对：说明本身就是给人看的，不再套一层"请求有误"。
@@ -830,8 +856,9 @@ impl Core {
         }
         // 不再起作用的 `can-forward` 照收，什么也不改。
         if changes.iter().all(|change| matches!(change, Change::CanForward(_))) {
-            return Ok(false);
+            return Ok(Applied::Nothing);
         }
+        let switched_off = changes.iter().any(|change| matches!(change, Change::Network(false) | Change::Firewall(false)));
         Config::apply(&self.shared.state.config_path(), &changes).map_err(|error| {
             if error.chain().any(|cause| cause.is::<InvalidConfig>()) {
                 (ErrorCode::BadRequest, format!("{error:#}"))
@@ -839,7 +866,7 @@ impl Core {
                 internal(t, &format!("{error:#}"))
             }
         })?;
-        Ok(true)
+        Ok(Applied::Changed { switched_off })
     }
 
     /// `join`：注册，记下 controller 和它给的 netmap，然后把节点运行起来。
