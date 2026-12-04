@@ -38,10 +38,18 @@ impl Backend for Fake {
     }
 
     fn ask(&self, asked: Asked) -> impl Future<Output = Result<Value, Refusal>> + Send + 'static {
-        std::future::ready(match asked.method.as_str() {
+        // `join` 要做一会儿。
+        let slow = asked.method == method::JOIN;
+        let result = match asked.method.as_str() {
             method::RESTART => Err((ErrorCode::WrongState, "not now".to_owned())),
             _ => Ok(json!({"method": asked.method, "params": asked.params, "who": asked.who})),
-        })
+        };
+        async move {
+            if slow {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result
+        }
     }
 }
 
@@ -588,4 +596,23 @@ async fn log_subscriptions_take_turns_and_a_farewell_does_not_wait_behind_them()
     assert_eq!(order, [vec![b'a', 0], vec![b'b', 0], vec![b'a', 1], vec![b'b', 1]], "轮流写");
     outbox.close(b"bye".to_vec());
     assert!(matches!(outbox.next(), Next::Last(bye) if bye == b"bye"), "没写出去的日志不再挡在告别前面");
+}
+
+#[tokio::test]
+async fn a_client_that_stops_writing_still_gets_its_answers() {
+    let (server, _state) = server(Access::default());
+    let (mut client, _) = greeted(&server, someone(&["u:0"], true)).await;
+    send(&mut client, &json!({"type": "call", "id": 1, "method": "join", "params": {"token": "x"}})).await;
+    send(&mut client, &json!({"type": "call", "id": 2, "method": "state"})).await;
+    send(&mut client, &json!({"type": "subscribe", "id": 3, "topic": "status"})).await;
+    // 发完就关了写的一侧（`printf … | socat - UNIX:…` 这样的脚本）。
+    client.shutdown().await.unwrap();
+    let mut answered = Vec::new();
+    while let Some(message) = recv(&mut client).await {
+        if message["type"] == "result" {
+            answered.push(message["id"].as_u64().unwrap());
+        }
+    }
+    answered.sort_unstable();
+    assert_eq!(answered, [1, 2], "做完的调用都回了，然后连接结束");
 }
