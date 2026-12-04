@@ -109,12 +109,9 @@ jobs:
         run: |
           shellcheck -s sh -S warning deploy/install.sh scripts/test-install.sh scripts/setup-e2e-env.sh \
             scripts/test-postgres.sh scripts/check-test-postgres.sh scripts/test-compose.sh
-          for pair in "write_node_service deploy/systemd/i3t.service" \
-                      "write_controller_service deploy/systemd/i3t-controller.service" \
-                      "write_polkit_rule deploy/polkit/50-i3t-resolved.rules"; do
-            set -- $pair
-            awk -v f="$1() {" '$0 == f { getline; on = 1; next } on && /^EOF$/ { exit } on' deploy/install.sh | diff -u "$2" -
-          done
+          # 节点的单元和 polkit 规则由 `i3t service install` 原样写出（编进程序里），不在脚本里。
+          awk -v f="write_controller_service() {" '$0 == f { getline; on = 1; next } on && /^EOF$/ { exit } on' deploy/install.sh \
+            | diff -u deploy/systemd/i3t-controller.service -
       - name: Build
         run: cargo build -p i3t -p i3t-controller-bin -p i3tctl -p i3t-release
       - uses: ./.github/actions/test-postgres

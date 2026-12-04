@@ -1,8 +1,10 @@
 <#
-Runs deploy/install.ps1 for real on a throwaway Windows machine (CI): installs the node from DIR as a system service,
-joins it to a controller started here on loopback with `i3t join`, checks that it comes online, that `i3t run` points at
-the service, that the service comes back after its process is killed, installs over it, then uninstalls and checks
-nothing is left. Needs administrator rights and changes the machine: do not run it on yours.
+Runs deploy/install.ps1 for real on a throwaway Windows machine (CI): installs the node from DIR as a system service
+through `i3t service install`, checks that a standard user is refused until listed and then reaches the node without
+elevation, joins it to a controller started here on loopback with `i3t join`, checks that it comes online, that
+`i3t run` points at the service, that `i3t service` stops, starts and reports it, that the service comes back after its
+process is killed, installs over it without touching the node's identity, then uninstalls and checks nothing is left.
+Needs administrator rights and changes the machine: do not run it on yours.
 
 The controller needs a PostgreSQL: start the test one first (scripts/test-postgres.sh start) and put what it prints
 into the environment.
@@ -22,6 +24,10 @@ $state = Join-Path $env:ProgramData 'i3t'
 $controller = $null
 $fileServer = $null
 $certThumbprint = $null
+# A directory a standard user can write to, for the batch files run as that user, and the user.
+$shared = $null
+$standardUser = $null
+$asCount = 0
 
 function Step([string]$text) {
     Write-Host "`n=== $text"
@@ -101,6 +107,28 @@ function Invoke-I3t([string]$arguments) {
     return [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($out | Out-String) }
 }
 
+# Runs a cmd command line as another account. Its output and exit code are written to files by the batch itself:
+# Windows PowerShell 5.1 has been seen to report no exit code for a process started with -Credential.
+function Invoke-As($credential, [string]$commandLine) {
+    $script:asCount++
+    $batch = Join-Path $shared "run-$($script:asCount).cmd"
+    $text = Join-Path $shared "run-$($script:asCount).txt"
+    $code = Join-Path $shared "run-$($script:asCount).code"
+    Set-Content -LiteralPath $batch -Encoding Ascii -Value @('@echo off', "$commandLine > `"$text`" 2>&1", "echo %errorlevel% > `"$code`"")
+    $process = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList @('/c', "`"$batch`"") -Credential $credential `
+        -WorkingDirectory $shared -PassThru -WindowStyle Hidden
+    if (-not $process.WaitForExit(90000)) {
+        & taskkill.exe /F /T /PID $process.Id | Out-Null
+        Fail "timed out as $($credential.UserName): $commandLine"
+    }
+    $said = Get-Content -LiteralPath $text -Raw -ErrorAction SilentlyContinue
+    $exit = (Get-Content -LiteralPath $code -Raw -ErrorAction SilentlyContinue)
+    $exit = if ($exit -and ($exit.Trim() -match '^-?\d+$')) { [int]$exit.Trim() } else { -999 }
+    Write-Host "--- [$($credential.UserName)] $commandLine => exit $exit"
+    Write-Host $said
+    return [pscustomobject]@{ Code = $exit; Text = "$said" }
+}
+
 try {
     Step 'controller on loopback'
     # A new empty database on the test PostgreSQL, so that running this twice against one server works.
@@ -136,6 +164,12 @@ try {
     if (-not (Get-Command i3t -ErrorAction SilentlyContinue)) { Fail 'i3t is not on the PATH of this session' }
     $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     if (@($machinePath -split ';') -notcontains $installed) { Fail 'the install directory is not on the machine PATH' }
+    $serviceStatus = Invoke-I3t 'service status'
+    if (($serviceStatus.Code -ne 0) -or ($serviceStatus.Text -notmatch 'running')) { Fail "i3t service status: $($serviceStatus.Text)" }
+    $logs = Invoke-I3t 'service logs -n 20'
+    if (($logs.Code -ne 0) -or (-not $logs.Text.Trim())) { Fail "i3t service logs: $($logs.Text)" }
+    $key = (& i3t key | Out-String).Trim()
+    if (-not $key) { Fail 'the node has no key before joining' }
 
     Step 'the state directory is closed to ordinary users and owned by Administrators or SYSTEM'
     $access = (& icacls.exe $state | Out-String)
@@ -153,7 +187,27 @@ try {
     Step 'i3t run points at the service'
     $run = Invoke-I3t 'run'
     if ($run.Code -eq 0) { Fail 'i3t run started a node' }
-    if ($run.Text -notmatch 'Start-Service i3t') { Fail "i3t run: unexpected answer: $($run.Text)" }
+    if ($run.Text -notmatch 'i3t service start') { Fail "i3t run: unexpected answer: $($run.Text)" }
+
+    Step 'a standard user is refused until listed; as operator it reaches the node and may join, without elevation'
+    $shared = Join-Path $env:SystemDrive ('i3t-shared-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $shared | Out-Null
+    & icacls.exe $shared /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+    $standardUser = 'i3tstd' + (Get-Random -Minimum 1000 -Maximum 9999)
+    $plain = 'Xp1!' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    & net.exe user $standardUser $plain /add | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "net user $standardUser /add failed" }
+    $credential = New-Object System.Management.Automation.PSCredential("$env:COMPUTERNAME\$standardUser", (ConvertTo-SecureString $plain -AsPlainText -Force))
+    $program = "`"$(Join-Path $installed 'i3t.exe')`""
+    $refused = Invoke-As $credential "$program status"
+    if (($refused.Code -ne 1) -or ($refused.Text -notmatch 'local allow')) { Fail "an unlisted standard user was not refused: $($refused.Text)" }
+    & i3t local allow $standardUser --operator
+    if ($LASTEXITCODE -ne 0) { Fail 'i3t local allow failed' }
+    $listed = Invoke-As $credential "$program status"
+    if ($listed.Code -ne 3) { Fail "a listed standard user cannot ask the node (exit $($listed.Code)): $($listed.Text)" }
+    # A token the controller does not know: the answer is about the token, not about the account's rights.
+    $joining = Invoke-As $credential "echo not-a-token| $program join"
+    if (($joining.Code -eq 0) -or ($joining.Text -match 'local allow')) { Fail "a standard operator could not ask to join: $($joining.Text)" }
 
     Step 'i3t join joins through the running service'
     # Piped the way a user does it. Windows PowerShell puts a byte order mark in front when the console code page is UTF-8.
@@ -166,14 +220,29 @@ try {
     $node = Get-CimInstance Win32_Service -Filter "Name='i3t'"
     if ($node.StartName -ne 'LocalSystem') { Fail "the service runs as $($node.StartName)" }
 
+    Step 'the listed standard user sees the running node and restarts it; once denied it is refused'
+    $listed = Invoke-As $credential "$program status"
+    if ($listed.Code -ne 0) { Fail "a listed standard user cannot see the running node: $($listed.Text)" }
+    $restarted = Invoke-As $credential "$program restart"
+    if ($restarted.Code -ne 0) { Fail "a standard operator cannot restart the node: $($restarted.Text)" }
+    Wait-Online
+    & i3t local deny $standardUser
+    $denied = Invoke-As $credential "$program status"
+    if ($denied.Code -ne 1) { Fail "a denied standard user still reaches the node: $($denied.Text)" }
+
     Step 'with the service stopped, i3t says so and how to start it'
-    Stop-Service -Name i3t
+    & i3t service stop
+    if ($LASTEXITCODE -ne 0) { Fail 'i3t service stop failed' }
+    if (Test-ServiceRunning) { Fail 'the service still runs after i3t service stop' }
     $stopped = Invoke-I3t 'status'
     if ($stopped.Code -ne 1) { Fail "i3t status with the service stopped exited $($stopped.Code), not 1: $($stopped.Text)" }
-    if ($stopped.Text -notmatch 'Start-Service i3t') { Fail "i3t status does not say how to start the service: $($stopped.Text)" }
+    if ($stopped.Text -notmatch 'i3t service start') { Fail "i3t status does not say how to start the service: $($stopped.Text)" }
+    $serviceStatus = Invoke-I3t 'service status'
+    if (($serviceStatus.Code -ne 3) -or ($serviceStatus.Text -notmatch 'stopped')) { Fail "i3t service status with the service stopped: $($serviceStatus.Text)" }
     $refused = Invoke-I3t 'set can-exit on'
     if ($refused.Code -eq 0) { Fail "i3t set went through with the service stopped: $($refused.Text)" }
-    Start-Service -Name i3t
+    & i3t service start
+    if ($LASTEXITCODE -ne 0) { Fail 'i3t service start failed' }
     Wait-Online
     Wait-Vnet
 
@@ -190,9 +259,12 @@ try {
     Wait-Online
     Wait-Vnet
 
-    Step 'install over the joined node, piped the way the one-line command does it'
+    Step 'install over the joined node, piped the way the one-line command does it: the node keeps its identity'
+    $before = (Get-CimInstance Win32_Service -Filter "Name='i3t'").ProcessId
     $env:I3T_FROM = $dir
     Get-Content -LiteralPath $installer -Raw | Invoke-Expression
+    if ((Get-CimInstance Win32_Service -Filter "Name='i3t'").ProcessId -ne $before) { Fail 'installing the same program again restarted the service' }
+    if ((& i3t key | Out-String).Trim() -ne $key) { Fail "installing again changed the node's key" }
     Wait-Online
     Wait-Vnet
 
@@ -511,5 +583,7 @@ httpd.serve_forever()
     if ($fileServer -and (-not $fileServer.HasExited)) { Stop-Process -Id $fileServer.Id -Force -ErrorAction SilentlyContinue }
     if ($controller -and (-not $controller.HasExited)) { Stop-Process -Id $controller.Id -Force -ErrorAction SilentlyContinue }
     if ($certThumbprint) { Remove-Item -LiteralPath "Cert:\LocalMachine\Root\$certThumbprint" -Force -ErrorAction SilentlyContinue }
+    if ($standardUser) { & net.exe user $standardUser /delete | Out-Null }
+    if ($shared) { Remove-Item -LiteralPath $shared -Recurse -Force -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }

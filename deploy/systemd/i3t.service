@@ -8,7 +8,7 @@ Wants=network-online.target
 
 [Service]
 # 程序放在状态目录里，服务账号对它可写，节点自己更新时不需要提权。
-# 一键部署（建用户、装程序与命令行包装脚本、polkit 规则、SELinux）见 deploy/install.sh。
+# sudo i3t service install 原样写出这个文件，并建用户、装程序、polkit 规则、SELinux 标签（deploy/install.sh 调用它）。
 ExecStart=/var/lib/i3t/bin/i3t run
 # 进程被 SIGKILL 或 OOM 杀掉时，内核会收回 TUN 网卡，但防火墙规则还在；在这里立刻拆掉孤儿规则，不留到下次启动。
 # 加上 "-" 前缀：即使去掉了下面的能力或者程序是旧版本，也不影响服务正常停止和重启。
@@ -33,7 +33,7 @@ LimitNOFILE=1048576
 # 加两条防火墙规则（执行的 iptables、nft 带着它）；CAP_NET_RAW 是老的 xtables 后端的 iptables 要的；CAP_NET_BIND_SERVICE
 # 是名字服务的 53 端口（本节点虚拟 IP 上）。NoNewPrivileges=yes 不影响 ambient 的能力。
 # 让 systemd-resolved 接受非 root 进程的 DNS 设置，还要安装 deploy/polkit/50-i3t-resolved.rules。
-# 不要虚拟网卡的机器：i3t set network off，删掉 AmbientCapabilities=，并把 CapabilityBoundingSet= 留空。
+# 不要虚拟网卡的机器：sudo i3t service install --no-vnet，它关掉虚拟网卡，再加一个把这两行留空的 drop-in（no-vnet.conf）。
 # 只有这几项能力：节点进程不是 root，碰不了别的。
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
