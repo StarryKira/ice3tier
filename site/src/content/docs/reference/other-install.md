@@ -45,14 +45,29 @@ i3tctl update set --source <地址或目录>
 | macOS（Apple 芯片） | `macos-aarch64` |
 | macOS（Intel） | `macos-x86_64` |
 
-不用安装脚本、直接运行的话，顺序相同：
+不用安装脚本时，controller 直接运行：
 
 ```sh
 i3t-controller --data-dir /var/lib/i3t-controller \
   --database-url postgres://<用户>:<密码>@<主机>/<库名> --public-addr <公网地址>:20331
-echo <注册令牌> | i3t join
-i3t run
 ```
+
+节点程序自己就能装成系统服务（Linux 上要有 systemd）。把注册令牌放进一个文件，装好就加入：
+
+```sh
+chmod +x i3t-<平台>
+sudo ./i3t-<平台> service install --join-token-file <令牌文件>
+```
+
+Windows 上在以管理员身份运行的终端里，在解压出来的目录里执行 `.\i3t.exe service install --join-token-file <令牌文件>`，`wintun.dll` 要在旁边。再执行一次就是升级，节点的身份不变。
+
+只想在前台运行（容器里、自己的 init 下）：
+
+```sh
+i3t run --join-token-file <令牌文件>
+```
+
+它一直运行，没加入网络时也不退出；别的终端里的 `i3t status`、`i3t join` 都是问它。
 
 controller 的数据目录里是它的密钥 `controller.key` 和更新包的缓存；网络、节点和设置都在 PostgreSQL 数据库里，16 或更新的版本。连接串写成 `postgres://用户:密码@主机[:端口]/库名`，也可以写成 `host=… user=… dbname=…` 的形式。`i3t-controller` 先看选项 `--database-url`，再看环境变量 `I3T_DATABASE_URL`，最后读数据目录里只有一行的 `database.url` 文件。连接串里有密码，所以最好用环境变量或者文件，不要写在命令行上。到数据库的连接不加密：数据库要放在同一台机器上，或者可信的内网里。
 

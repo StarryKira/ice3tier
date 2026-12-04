@@ -171,8 +171,7 @@ sudo i3t status
    已经加入的节点：
 
    ```sh
-   sudo i3t set can-relay on
-   sudo systemctl restart i3t   # macOS：sudo launchctl kickstart -k system/com.github.fuqiuluo.ice3tier
+   sudo i3t set can-relay on   # 节点自己重启，使它生效
    ```
 
 2. 在服务器上放行 UDP 20330 和 TCP 20330。
