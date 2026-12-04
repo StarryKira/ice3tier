@@ -559,3 +559,36 @@ async fn a_second_core_on_the_same_state_directory_refuses_to_start() {
     drop(client);
     assert_eq!(core.shut_down().await, Outcome::Stopped);
 }
+
+#[tokio::test]
+async fn changing_settings_while_the_token_file_waits_to_retry_does_not_join_again_at_once() {
+    let controller = FakeController::start().await;
+    let token = EnrollToken { controller: controller.info.address.clone(), key: controller.info.key, secret: "from-file".into() };
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&attempts);
+    // controller 一接上就断开：加入不成，Core 隔一会儿再试。
+    let serving = tokio::spawn(async move {
+        loop {
+            let (tcp, _) = controller.listener.accept().await.unwrap();
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(tcp);
+        }
+    });
+    let core = Running::managed(Some(&token.to_string()));
+    let mut client = core.client().await;
+    let deadline = Instant::now() + WAIT;
+    while attempts.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "Core 没有拿令牌去加入");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    wait_for(&mut client, |state| *state == CoreState::Unjoined).await;
+    let before = attempts.load(std::sync::atomic::Ordering::SeqCst);
+    for mtu in ["1400", "1380", "1360"] {
+        ok(&mut client, method::SET, set("mtu", mtu)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), before, "改设置不该让 Core 马上再去加入");
+    serving.abort();
+    drop(client);
+    assert_eq!(core.shut_down().await, Outcome::Stopped);
+}
