@@ -123,9 +123,10 @@ curl -x socks5h://127.0.0.1:1080 https://example.com
 
 ```sh
 i3t-controller --data-dir /var/lib/i3t-controller --database-url postgres://<用户>:<密码>@<主机>/<库名> --public-addr <公网地址>:20331
-echo <注册令牌> | i3t join
-i3t run
+echo <注册令牌> | i3t run --join-token-file -
 ```
+
+`i3t run` 一直运行，第一次启动时用这个令牌加入。想不用安装脚本、自己把节点装成系统服务的话：`sudo ./i3t service install --join-token-file <文件>`（Windows 上以管理员身份执行 `i3t.exe service install …`）。
 
 连接串里有数据库的密码。不想把它写在命令行上的话，放进环境变量 `I3T_DATABASE_URL`，或者写进数据目录里名叫 `database.url` 的文件。
 

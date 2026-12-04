@@ -218,12 +218,14 @@ S → {"type":"bye","reason":"restarting"}
 
 | 角色 | 能做的 | 谁 |
 |---|---|---|
-| `admin` | 全部 | Unix：root，Core 自己的账户。Windows：SYSTEM，Core 自己的账户，令牌里 Administrators 组已启用（提权）的 |
+| `admin` | 全部 | Unix：root，Core 自己的账户。Windows：SYSTEM，Core 自己的账户（提权的管理员运行系统服务的 Core 时除外：未提权的另一半算普通用户），令牌里 Administrators 组已启用（提权）的 |
 | `operator` | reader 的全部，加上 `set`、`restart`、`join`、`log` | `[local] operators` 里列出的 |
 | `reader` | `status`、`ping`、`state`、`settings`，订阅 `status`、`state` | `[local] readers` 里列出的 |
 | 其他人 | 握手被拒（`refused`，`unauthorized`） | |
 
 默认谁也不列，也就是和现在一样：只有 root、服务账户、提权的管理员能问。
+
+Windows 上受限的令牌（`CreateRestrictedToken` 建的、账户本身只用于拒绝的）和 AppContainer 里的程序一律握手失败：它们是账户故意关进沙箱的程序，不能凭账户的名义用节点。
 
 ### 7.3 配置
 
@@ -242,6 +244,9 @@ operators = []
 ### 7.4 限制
 
 - 同时最多 64 条连接（含还在握手的，超了不等 `hello` 就回 `refused`）；同一个身份最多 16 条。超了回 `refused`（`busy`）。
+- 其中 8 条留给 admin：别的账户占满了，root 和管理员照样连得上。
+- Unix 上接受连接时内核就给出了对端的 uid：同一个身份的 16 条、留给 admin 的 8 条从那时就算，连上不握手的连接也算在它名下，一个账户挤不掉别人。Windows 上读到 `hello` 之前认不出对端，这样的连接最多 16 条，占满了只挡住新的握手，已经连着的不受影响。
+- 同时最多 8 条 `busy` 在写；再多的直接断开，不为它们开任务。
 - 握手 5 秒超时。
 - 一条连接上还没写出去的应答（含正在做的调用）最多 32 个，到了就先不读新的请求：只发不读的客户端撑不大 Core 的内存。
 - 一条连接最多 16 个订阅，超了回 `error`（`bad_request`）。
