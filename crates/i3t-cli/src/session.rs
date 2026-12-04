@@ -38,6 +38,8 @@ pub struct Target {
     endpoint: Endpoint,
     greeting: Greeting,
     probe: fn() -> Service,
+    /// 状态目录是没有指定时的默认目录，不是 `--state-dir` 给的。
+    default_dir: bool,
 }
 
 impl Target {
@@ -46,7 +48,15 @@ impl Target {
     #[must_use]
     pub fn new(state_dir: &Path, version: &str, probe: fn() -> Service) -> Self {
         let greeting = Greeting { client: format!("i3t/{version}"), lang: Some(i3t_lang::current().code().to_owned()) };
-        Self { state_dir: state_dir.to_path_buf(), endpoint: Endpoint::of(state_dir), greeting, probe }
+        Self { state_dir: state_dir.to_path_buf(), endpoint: Endpoint::of(state_dir), greeting, probe, default_dir: false }
+    }
+
+    /// 状态目录是没有用 `--state-dir` 指定时的默认目录。系统服务的状态目录不在（没装过，或者 `--purge` 卸载了）时，
+    /// 默认目录是当前账户自己的：那里也没有人在听，就照样问服务管理器，说得出"服务没装"。
+    #[must_use]
+    pub fn by_default(mut self, default_dir: bool) -> Self {
+        self.default_dir = default_dir;
+        self
     }
 
     #[must_use]
@@ -100,13 +110,14 @@ impl Target {
         if i3t_local::unix::too_long(self.endpoint.path()) {
             return anyhow!((t.endpoint_too_long)(&endpoint));
         }
-        // 只有系统服务的端点才去问服务管理器：别的状态目录是有人在终端里自己运行的。
-        let service = if self.endpoint.is_system() { (self.probe)() } else { Service::Unknown };
+        // 系统服务的端点，或者没有指定状态目录时才去问服务管理器：指定了的状态目录是有人在终端里自己运行的。
+        let system = self.endpoint.is_system();
+        let service = if system || self.default_dir { (self.probe)() } else { Service::Unknown };
         anyhow!(match service {
             Service::NotInstalled => (t.not_installed)(INSTALL_SERVICE),
             Service::Stopped => (t.service_stopped)(START_SERVICE),
-            Service::Running => (t.no_endpoint)(&endpoint, SERVICE_LOGS),
-            Service::Unknown => (t.not_found)(&endpoint),
+            Service::Running if system => (t.no_endpoint)(&endpoint, SERVICE_LOGS),
+            Service::Running | Service::Unknown => (t.not_found)(&endpoint),
         })
     }
 }
@@ -192,6 +203,25 @@ mod tests {
     use i3t_model::local::{Failure, timestamp};
 
     use super::*;
+
+    #[test]
+    fn nobody_listening_in_the_default_directory_asks_the_service_manager() {
+        fn not_installed() -> Service {
+            Service::NotInstalled
+        }
+        fn running() -> Service {
+            Service::Running
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let t = &texts().core;
+        let endpoint = Endpoint::of(dir.path()).to_string();
+        let chosen = Target::new(dir.path(), "0.0.0", not_installed);
+        assert_eq!(chosen.absent().to_string(), (t.not_found)(&endpoint), "--state-dir 给的目录：有人自己运行");
+        let default = chosen.by_default(true);
+        assert_eq!(default.absent().to_string(), (t.not_installed)(INSTALL_SERVICE), "服务没装、系统的状态目录也不在");
+        let default = Target::new(dir.path(), "0.0.0", running).by_default(true);
+        assert_eq!(default.absent().to_string(), (t.not_found)(&endpoint), "服务在跑，问的却不是它的端点");
+    }
 
     #[test]
     fn every_state_has_something_to_say_and_a_retry_counts_down() {

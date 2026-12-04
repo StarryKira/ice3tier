@@ -544,8 +544,10 @@ async fn logs_go_to_operators_with_a_backlog_and_a_count_of_what_a_slow_reader_m
     let (mut slow, _) = connect(&server, operator(), 256);
     send(&mut slow, &json!({"type": "hello", "api": API, "client": "test/1"})).await;
     recv(&mut slow).await.unwrap();
-    send(&mut slow, &json!({"type": "subscribe", "id": 1, "topic": "log", "params": {"level": "debug"}})).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // 订阅时要上一条：收到它就说明订阅已经登记好了，后面的每一条都算得上，不靠睡一会儿。
+    log("debug", "ready".into());
+    send(&mut slow, &json!({"type": "subscribe", "id": 1, "topic": "log", "params": {"level": "debug", "backlog": 1}})).await;
+    assert_eq!(recv(&mut slow).await.unwrap()["value"]["message"], "ready");
     for index in 0..4000 {
         log("debug", format!("burst {index}"));
         if index % 500 == 0 {
@@ -569,4 +571,21 @@ async fn logs_go_to_operators_with_a_backlog_and_a_count_of_what_a_slow_reader_m
     log("warn", "after unsubscribe".into());
     send(&mut slow, &json!({"type": "call", "id": 9, "method": "state"})).await;
     assert_eq!(recv(&mut slow).await.unwrap()["id"], 9, "取消之后不再推");
+}
+
+#[tokio::test]
+async fn log_subscriptions_take_turns_and_a_farewell_does_not_wait_behind_them() {
+    let outbox = Outbox::default();
+    for n in 0..3u8 {
+        outbox.stream(1, vec![b'a', n]).await;
+        outbox.stream(2, vec![b'b', n]).await;
+    }
+    let mut order = Vec::new();
+    for _ in 0..4 {
+        let Next::Frame(frame, _) = outbox.next() else { panic!("还有要写的") };
+        order.push(frame);
+    }
+    assert_eq!(order, [vec![b'a', 0], vec![b'b', 0], vec![b'a', 1], vec![b'b', 1]], "轮流写");
+    outbox.close(b"bye".to_vec());
+    assert!(matches!(outbox.next(), Next::Last(bye) if bye == b"bye"), "没写出去的日志不再挡在告别前面");
 }

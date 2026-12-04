@@ -121,11 +121,18 @@ cleanup_work() {
 
 # 1 while this script has stopped a controller service that was up, and has not started it again yet.
 CONTROLLER_STOPPED=0
+# A root-owned copy of the node program that `i3t service install` runs from when the temporary directory is mounted
+# noexec; removed on the way out.
+SEED_STAGE=""
 
 on_exit() {
     if [ "$CONTROLLER_STOPPED" -eq 1 ]; then
         CONTROLLER_STOPPED=0
         ${SUDO:-} systemctl start i3t-controller 2>/dev/null || true
+    fi
+    if [ -n "$SEED_STAGE" ]; then
+        ${SUDO:-} rm -f "$SEED_STAGE" 2>/dev/null || true
+        SEED_STAGE=""
     fi
     cleanup_work
 }
@@ -851,6 +858,18 @@ install_node() {
         install_node_plain
         return
     fi
+    # The program installs itself, so it has to run. The copy in the temporary directory cannot when that directory
+    # is mounted noexec (hardened hosts): then a root-owned copy next to where the command-line one goes is run.
+    seed="${WORK}/i3t"
+    if ! "$seed" --version >/dev/null 2>&1; then
+        if $SUDO test -L "$ROOT_BIN_DIR"; then
+            die "refusing to install through symbolic link: ${ROOT_BIN_DIR}"
+        fi
+        $SUDO install -d -m 0755 "$ROOT_BIN_DIR"
+        SEED_STAGE=$($SUDO mktemp "${ROOT_BIN_DIR}/.i3t.seed.XXXXXX") || die "failed to stage the program in ${ROOT_BIN_DIR}"
+        $SUDO install -o 0 -g 0 -m 0755 "$seed" "$SEED_STAGE" || die "failed to stage the program in ${ROOT_BIN_DIR}"
+        seed="$SEED_STAGE"
+    fi
     set -- service install
     operator=$(installing_user)
     if [ -n "$operator" ]; then
@@ -864,7 +883,13 @@ install_node() {
         [ "$CAN_RELAY" -eq 1 ] && set -- "$@" --can-relay
         [ "$CAN_EXIT" -eq 1 ] && set -- "$@" --can-exit
     fi
-    $SUDO "${WORK}/i3t" "$@"
+    _n_status=0
+    $SUDO "$seed" "$@" || _n_status=$?
+    if [ -n "$SEED_STAGE" ]; then
+        $SUDO rm -f "$SEED_STAGE"
+        SEED_STAGE=""
+    fi
+    return "$_n_status"
 }
 
 # The controller's log for one start of the service: by invocation ID when systemd gives one, falling back to a UTC

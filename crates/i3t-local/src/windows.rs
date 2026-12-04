@@ -27,7 +27,7 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_WRITE_DATA, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_WRITE_DATA, OPEN_EXISTING, READ_CONTROL, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -80,13 +80,55 @@ pub(crate) async fn connect(endpoint: &Endpoint) -> Result<Stream, ConnectError>
     // SAFETY: `handle` 是刚打开的有效句柄，交给 `OwnedHandle` 关闭。
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
     let owner = owner_of_kernel_object(handle.as_raw_handle()).map_err(ConnectError::Io)?;
-    let me = current_user().map_err(ConnectError::Io)?;
-    let trusted = owner == SYSTEM || owner == ADMINISTRATORS || (!endpoint.is_system() && owner == me);
-    if !trusted {
+    if !trusted_owner(endpoint, &owner).map_err(ConnectError::Io)? {
         return Err(ConnectError::Impostor(owner));
     }
     // SAFETY: 句柄是以 FILE_FLAG_OVERLAPPED 打开的管道客户端，所有权交给 tokio。
     unsafe { NamedPipeClient::from_raw_handle(handle.into_raw_handle()) }.map_err(ConnectError::Io)
+}
+
+/// 属主是 `owner` 的管道是不是 Core 开的：系统服务的要是 SYSTEM 或 Administrators，其它的还可以是自己。
+fn trusted_owner(endpoint: &Endpoint, owner: &str) -> io::Result<bool> {
+    Ok(owner == SYSTEM || owner == ADMINISTRATORS || (!endpoint.is_system() && owner == current_user()?))
+}
+
+/// `endpoint` 上已经有的管道是不是 Core 开的（属主可信，同 [`connect`]）。Core 起来时发现管道名已经被占了，据此分辨
+/// 是另一个 Core 在用同一个状态目录（这个就不该再起来），还是别的程序抢先建了同名的管道（照样起来，只是没有本机
+/// 接口）。只为读属主打开它，同步地做；实例一直都忙、看不了属主时是 `false`。
+///
+/// # Errors
+///
+/// 打开管道时出了"没有这个管道"、"实例都忙"之外的错。
+pub fn served_by_core(endpoint: &Endpoint) -> io::Result<bool> {
+    let name = wide(endpoint.path().as_os_str())?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let handle = loop {
+        // SAFETY: `name` 以 0 结尾；不给安全属性和模板。只要读属主，只给识别级别的模拟。
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                READ_CONTROL,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            break handle;
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error().map(i32::cast_unsigned) {
+            Some(ERROR_FILE_NOT_FOUND) => return Ok(false),
+            Some(ERROR_PIPE_BUSY) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Some(ERROR_PIPE_BUSY) => return Ok(false),
+            _ => return Err(error),
+        }
+    };
+    // SAFETY: `handle` 是刚打开的有效句柄，交给 `OwnedHandle` 关闭。
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    trusted_owner(endpoint, &owner_of_kernel_object(handle.as_raw_handle())?)
 }
 
 /// 运行这个进程的账户的 SID，写成 `S-1-5-…`。

@@ -7,6 +7,12 @@
 //! - 第一个实例用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 建：别人抢先建了同名管道时 Core 建不出来，记一条错误。
 //! - 管道的属主明确写上：SYSTEM 运行时是 SYSTEM，提权的管理员是 Administrators，否则是当前账户。客户端连上之后
 //!   先看属主（`i3t-local`）：普通用户建不出属主是这两个组的管道，所以抢先建了同名管道的也冒充不了 Core。
+//!   Core 自己起来时发现管道已经有了，也这样看：属主可信的是另一个 Core（[`AlreadyServed`](super::AlreadyServed)），
+//!   不是的是别人抢先建的，照样起来、没有本机接口。
+//! - 提权的管理员（不是 SYSTEM）运行系统服务的 Core 时，未提权的同一个账户（UAC 拆开的另一半）算普通用户：不是
+//!   admin，管道上也只有 Authenticated Users 那一份权限，建不了新的实例。
+//! - 受限的令牌（`CreateRestrictedToken`、账户本身只用于拒绝的）和 AppContainer（沙箱里的程序）一律不认：它们是
+//!   这个账户故意放进笼子里的程序，不能凭账户的名义用节点。
 //! - 对端身份：读到握手之后（命名管道要先读到数据才能模拟）`ImpersonateNamedPipeClient`，取线程令牌里的账户和
 //!   已启用的组，马上 `RevertToSelf`。客户端打开管道时只给"识别"级别的模拟，所以这里也只能认出它是谁。
 
@@ -28,7 +34,8 @@ use tokio::task::JoinSet;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NONE_MAPPED, HANDLE};
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{
-    LookupAccountNameW, PSID, RevertToSelf, SID_AND_ATTRIBUTES, SID_NAME_USE, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenUser,
+    IsTokenRestricted, LookupAccountNameW, PSID, RevertToSelf, SID_AND_ATTRIBUTES, SID_NAME_USE, SidTypeAlias, SidTypeGroup, SidTypeUser,
+    SidTypeWellKnownGroup, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenIsAppContainer, TokenUser,
 };
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
 use windows_sys::Win32::System::SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY};
@@ -57,6 +64,8 @@ pub(crate) struct Listener {
     name: PathBuf,
     sddl: String,
     next: NamedPipeServer,
+    /// 系统服务的管道。
+    system: bool,
 }
 
 impl Listener {
@@ -74,17 +83,22 @@ impl Listener {
         } else {
             &me.user
         };
-        let everyone = if endpoint.is_system() { format!("(A;;{READ_WRITE:#x};;;AU)") } else { String::new() };
-        let sddl = format!("O:{owner}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{}){everyone}", me.user);
+        let system = endpoint.is_system();
+        let everyone = if system { format!("(A;;{READ_WRITE:#x};;;AU)") } else { String::new() };
+        // 提权运行的系统服务的 Core：提权的自己已经在 BA 那一项里，不再按账户给，未提权的另一半只有 AU 那一份。
+        let mine = if system && me.privileged { String::new() } else { format!("(A;;FA;;;{})", me.user) };
+        let sddl = format!("O:{owner}D:P(A;;FA;;;SY)(A;;FA;;;BA){mine}{everyone}");
         let name = endpoint.path();
         let next = create(name, &sddl, true).map_err(|error| {
-            if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed()) {
-                anyhow::anyhow!("管道 {} 已经存在：另一个节点在用同一个状态目录运行，或者被别的程序抢先占用", name.display())
-            } else {
-                anyhow::Error::new(error).context(format!("建立管道 {}", name.display()))
+            if error.raw_os_error() != Some(ERROR_ACCESS_DENIED.cast_signed()) {
+                return anyhow::Error::new(error).context(format!("建立管道 {}", name.display()));
+            }
+            match i3t_local::windows::served_by_core(endpoint) {
+                Ok(true) => super::AlreadyServed(name.display().to_string()).into(),
+                _ => anyhow::anyhow!("管道 {} 已经被别的程序抢先占用", name.display()),
             }
         })?;
-        Ok(Self { name: name.to_path_buf(), sddl, next })
+        Ok(Self { name: name.to_path_buf(), sddl, next, system })
     }
 }
 
@@ -119,9 +133,10 @@ pub(crate) async fn accept<B: Backend>(mut listener: Listener, server: Arc<Serve
                     }
                 };
                 let pipe = std::mem::replace(&mut listener.next, next);
+                let system = listener.system;
                 match connected {
                     // 读到握手之前认不出对端：按"不知道是谁"的名额算。
-                    Ok(()) => server::dispatch(&server, &mut connections, pipe, None, Box::new(identify)),
+                    Ok(()) => server::dispatch(&server, &mut connections, pipe, None, Box::new(move |pipe, _| identify(pipe, system))),
                     Err(error) => tracing::debug!(%error, "本机接口：等待客户端连接失败"),
                 }
             }
@@ -131,13 +146,13 @@ pub(crate) async fn accept<B: Backend>(mut listener: Listener, server: Arc<Serve
 }
 
 /// 握手时取对端身份：模拟客户端，取线程令牌，马上回到自己。全在这一次调用里做完，不跨 `await`：
-/// 模拟是按线程的。
-fn identify(pipe: &NamedPipeServer, _groups: bool) -> Pin<Box<dyn Future<Output = io::Result<Identity>> + Send>> {
-    let identity = impersonated(pipe.as_raw_handle());
+/// 模拟是按线程的。`system` 是系统服务的管道。
+fn identify(pipe: &NamedPipeServer, system: bool) -> Pin<Box<dyn Future<Output = io::Result<Identity>> + Send>> {
+    let identity = impersonated(pipe.as_raw_handle(), system);
     Box::pin(async move { identity })
 }
 
-fn impersonated(pipe: HANDLE) -> io::Result<Identity> {
+fn impersonated(pipe: HANDLE, system: bool) -> io::Result<Identity> {
     // SAFETY: `pipe` 是一个连着客户端、已经读到过数据的管道实例的句柄。
     if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
         return Err(io::Error::last_os_error());
@@ -158,9 +173,22 @@ fn impersonated(pipe: HANDLE) -> io::Result<Identity> {
     }
     // SAFETY: `token` 是刚打开的有效句柄，交给 `OwnedHandle` 关闭。
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    // SAFETY: 令牌句柄有效、带 TOKEN_QUERY。
+    if unsafe { IsTokenRestricted(token.as_raw_handle()) } != 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "受限的令牌（restricted token）不能用本机接口"));
+    }
+    let app_container = token_information(&token, TokenIsAppContainer)?;
+    // SAFETY: 系统在缓冲区开头写了一个 DWORD。
+    if unsafe { app_container.as_ptr().cast::<u32>().read() } != 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "AppContainer 里的程序不能用本机接口"));
+    }
     let user = token_information(&token, TokenUser)?;
     // SAFETY: 系统在缓冲区开头写了一个 TOKEN_USER，其中的 SID 指向同一个缓冲区里面，缓冲区这时还在。
-    let user = sid_string(unsafe { user.as_ptr().cast::<TOKEN_USER>().read() }.User.Sid)?;
+    let user = unsafe { user.as_ptr().cast::<TOKEN_USER>().read() }.User;
+    if user.Attributes & SE_GROUP_USE_FOR_DENY_ONLY.cast_unsigned() != 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "账户只用于拒绝的令牌不能用本机接口"));
+    }
+    let user = sid_string(user.Sid)?;
     let groups = token_information(&token, TokenGroups)?;
     let groups = groups.as_ptr().cast::<TOKEN_GROUPS>();
     // SAFETY: 系统在缓冲区开头写了一个 TOKEN_GROUPS，后面跟着 `GroupCount` 个 SID_AND_ATTRIBUTES，SID 都指向同一个
@@ -179,11 +207,14 @@ fn impersonated(pipe: HANDLE) -> io::Result<Identity> {
         }
     }
     let me = me()?;
-    let admin = user == SYSTEM || user == me.user || principals.iter().any(|sid| sid == ADMINISTRATORS);
+    // 提权运行的系统服务的 Core：同一个账户只有提权的那一半是 admin（Administrators 组已启用），未提权的算普通用户。
+    let same_account = user == me.user && !(system && me.privileged);
+    let admin = user == SYSTEM || same_account || principals.iter().any(|sid| sid == ADMINISTRATORS);
     Ok(Identity { key: user.clone(), display: user, principals, admin })
 }
 
-/// `[local]` 里的一项解析成 SID。直接写的 SID 照收（检查写法）；账户和组按名字在本机和域里找。
+/// `[local]` 里的一项解析成 SID。直接写的 SID 照收（检查写法）；账户和组按名字在本机和域里找，账户只认用户，
+/// `group:` 只认组：`i3t local allow Users` 不会把整个 Users 组放进来。
 pub(crate) fn principal(account: &Account) -> io::Result<Option<String>> {
     let (Account::User(name) | Account::Group(name)) = account;
     if name.starts_with("S-1-") {
@@ -237,6 +268,13 @@ pub(crate) fn principal(account: &Account) -> io::Result<Option<String>> {
         let error = io::Error::last_os_error();
         return if error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_NONE_MAPPED) { Ok(None) } else { Err(error) };
     }
+    let fits = match account {
+        Account::User(_) => kind == SidTypeUser,
+        Account::Group(_) => [SidTypeGroup, SidTypeAlias, SidTypeWellKnownGroup].contains(&kind),
+    };
+    if !fits {
+        return Ok(None);
+    }
     sid_string(sid.as_mut_ptr().cast()).map(Some)
 }
 
@@ -273,7 +311,8 @@ mod tests {
         let endpoint = Endpoint::of(dir.path());
         assert!(endpoint.path().to_string_lossy().starts_with(r"\\.\pipe\i3t-"), "{}", endpoint.path().display());
         let listener = Listener::bind(&endpoint).unwrap();
-        assert!(Listener::bind(&endpoint).is_err(), "第一个实例已经有了");
+        let second = Listener::bind(&endpoint).err().expect("第一个实例已经有了");
+        assert!(second.is::<crate::local::AlreadyServed>(), "属主可信的管道是另一个 Core 开的：{second:#}");
         let (_state, states) = watch::channel(CoreState::Running);
         let server = Arc::new(Server::new(Quiet, Access::default(), "t".into(), None, states));
         let serving = tokio::spawn(accept(listener, server));
@@ -297,6 +336,9 @@ mod tests {
         assert_eq!(principal(&Account::User(name)).unwrap().as_deref(), Some(me.user.as_str()));
         assert_eq!(principal(&Account::User(SYSTEM.into())).unwrap().as_deref(), Some(SYSTEM));
         assert_eq!(principal(&Account::Group("Administrators".into())).unwrap().as_deref(), Some(ADMINISTRATORS));
+        assert_eq!(principal(&Account::User("Administrators".into())).unwrap(), None, "组不当账户");
+        let name = std::env::var("USERNAME").unwrap();
+        assert_eq!(principal(&Account::Group(name)).unwrap(), None, "账户不当组");
         assert_eq!(principal(&Account::User("S-1-not-a-sid".into())).unwrap(), None);
         assert_eq!(principal(&Account::User("i3t-no-such-user-0xdead".into())).unwrap(), None);
     }

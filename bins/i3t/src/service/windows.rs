@@ -138,7 +138,8 @@ pub fn probe() -> i3t_cli::Service {
     match open(ServiceAccess::QUERY_STATUS) {
         Ok(None) => i3t_cli::Service::NotInstalled,
         Ok(Some(service)) => match service.query_status().map(|status| status.current_state) {
-            Ok(ServiceState::Stopped | ServiceState::StopPending) => i3t_cli::Service::Stopped,
+            Ok(ServiceState::Stopped) => i3t_cli::Service::Stopped,
+            // 正在停止的还没停：`i3t service stop` 要等它停了，不能说"已经停着"。
             Ok(_) => i3t_cli::Service::Running,
             Err(_) => i3t_cli::Service::Unknown,
         },
@@ -189,24 +190,35 @@ fn register(program: &Path) -> windows_service::Result<()> {
 ///
 /// # Errors
 ///
-/// 没有管理员权限，或者 SCM 拒绝。
-fn unregister() -> windows_service::Result<()> {
-    let Some(service) = open(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE)? else { return Ok(()) };
+/// 没有管理员权限，SCM 拒绝，或者服务停不下来。
+fn unregister() -> anyhow::Result<()> {
+    let needs_admin = texts().service.needs_admin;
+    let Some(service) = open(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE).context(needs_admin)? else {
+        return Ok(());
+    };
     stop_and_wait(&service)?;
-    service.delete()
+    service.delete().context(needs_admin)
 }
 
-/// 要服务停下，等到它停了为止（最多 [`STOP_TIMEOUT`]）。本来就停着、正好自己停了都不算错。
-fn stop_and_wait(service: &Service) -> windows_service::Result<()> {
-    if service.query_status()?.current_state != ServiceState::Stopped {
+/// 要服务停下，等到它停了为止。本来就停着、正好自己停了都不算错。
+///
+/// # Errors
+///
+/// SCM 拒绝，或者 [`STOP_TIMEOUT`] 之内没有停下。
+fn stop_and_wait(service: &Service) -> anyhow::Result<()> {
+    let needs_admin = texts().service.needs_admin;
+    if service.query_status().context(needs_admin)?.current_state != ServiceState::Stopped {
         match service.stop() {
             Ok(_) => {}
             Err(error) if is_os_error(&error, ERROR_SERVICE_NOT_ACTIVE) || is_os_error(&error, ERROR_SERVICE_CANNOT_ACCEPT_CTRL) => {}
-            Err(error) => return Err(error),
+            Err(error) => return Err(error).context(needs_admin),
         }
     }
     let deadline = Instant::now() + STOP_TIMEOUT;
-    while service.query_status()?.current_state != ServiceState::Stopped && Instant::now() < deadline {
+    while service.query_status().context(needs_admin)?.current_state != ServiceState::Stopped {
+        if Instant::now() >= deadline {
+            anyhow::bail!((texts().service.stop_timeout)(STOP_TIMEOUT.as_secs(), i3t_cli::SERVICE_LOGS));
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
     Ok(())
@@ -240,13 +252,17 @@ pub(super) fn install(seed: &super::Seed, _options: &super::Install, running: &s
     // 安装目录只有管理员写得了，执行它问版本没有危险。
     let installed = running.version.clone().or_else(|| program.is_file().then(|| super::version_of(Command::new(&program))).flatten());
     let mut files: Vec<(&str, Vec<u8>)> = Vec::new();
-    if seed.replaces(&program, installed.as_ref()) && std::fs::read(&program).ok().as_deref() != Some(seed.bytes.as_slice()) {
+    let replacing = seed.replaces(&program, installed.as_ref());
+    if replacing && std::fs::read(&program).ok().as_deref() != Some(seed.bytes.as_slice()) {
         files.push((PROGRAM, seed.bytes.clone()));
     }
     let seed_dir = seed.path.parent().map(Path::to_path_buf).unwrap_or_default();
     let same_dir = matches!((seed_dir.canonicalize(), dir.canonicalize()), (Ok(a), Ok(b)) if a == b);
     for name in BESIDE.into_iter().filter(|_| !same_dir) {
-        if let Ok(bytes) = std::fs::read(seed_dir.join(name))
+        // 装着的程序比这个新、没有换它时，它旁边的文件也不换回旧的（也就不用为它重启服务）；缺了的照样补上。
+        let wanted = replacing || !dir.join(name).is_file();
+        if wanted
+            && let Ok(bytes) = std::fs::read(seed_dir.join(name))
             && std::fs::read(dir.join(name)).ok() != Some(bytes.clone())
         {
             files.push((name, bytes));
@@ -305,7 +321,7 @@ pub(super) fn after_install(_options: &super::Install) {}
 /// 停下、注销服务。
 pub(super) fn uninstall() -> anyhow::Result<()> {
     super::say(texts().service.stopping);
-    unregister().context(texts().service.needs_admin)
+    unregister()
 }
 
 /// 程序：这个程序自己在安装目录里时删不掉，留给安装的那一层（`install.ps1`、安装包）。
@@ -329,18 +345,22 @@ pub(super) fn start() -> anyhow::Result<()> {
 
 pub(super) fn stop() -> anyhow::Result<()> {
     let service = open(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP)?.context(texts().service.needs_admin)?;
-    stop_and_wait(&service).context(texts().service.needs_admin)
+    stop_and_wait(&service)
 }
 
 /// 服务的日志：状态目录里的 `i3t.log`，只有管理员读得了。
 pub(super) fn logs(follow: bool, lines: usize) -> anyhow::Result<ExitCode> {
     let path = super::state_dir()?.join(crate::SERVICE_LOG);
-    if !path.exists() {
-        anyhow::bail!((texts().service.no_log)(&path.display().to_string()));
+    // 不在、读不了（普通用户进不了状态目录）分开说；读得了之后的错照实说。
+    match std::fs::metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => anyhow::bail!((texts().service.no_log)(&path.display().to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(error).with_context(|| path.display().to_string()).context(texts().service.needs_admin);
+        }
+        Err(error) => return Err(error).with_context(|| path.display().to_string()),
     }
-    super::tail::tail(&path, lines, follow, &mut std::io::stdout().lock())
-        .with_context(|| path.display().to_string())
-        .context(texts().service.needs_admin)?;
+    super::tail::tail(&path, lines, follow, &mut std::io::stdout().lock()).with_context(|| path.display().to_string())?;
     Ok(ExitCode::SUCCESS)
 }
 

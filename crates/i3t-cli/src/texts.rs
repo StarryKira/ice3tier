@@ -339,6 +339,8 @@ pub struct Service {
     pub restarting: &'static str,
     /// 服务一直没有回应：等了几秒、看日志的命令。
     pub no_answer: fn(u64, &str) -> String,
+    /// 服务这么多秒还没有停下：秒数、看日志的命令。
+    pub stop_timeout: fn(u64, &str) -> String,
     pub joining: &'static str,
     /// 加入过网络的节点用新的令牌加入，先离开。
     pub leaving_first: &'static str,
@@ -665,6 +667,7 @@ static ZH: Texts = Texts {
         starting: "启动服务",
         restarting: "重启服务，换上新的程序和定义",
         no_answer: |seconds, logs| format!("服务 {seconds} 秒内没有回应。查看它的日志：{logs}"),
+        stop_timeout: |seconds, logs| format!("服务 {seconds} 秒内没有停下。查看它的日志：{logs}"),
         joining: "加入网络",
         leaving_first: "这个节点加入过网络：先离开，再用新的令牌加入",
         ready_unjoined: "装好了，服务在运行，等着加入网络。下一步：echo <令牌> | i3t join（需要时加 --can-relay 或 --can-exit）",
@@ -1009,6 +1012,7 @@ static EN: Texts = Texts {
         starting: "Starting the service",
         restarting: "Restarting the service with the new program and definition",
         no_answer: |seconds, logs| format!("The service didn't answer within {seconds} s. Its log: {logs}"),
+        stop_timeout: |seconds, logs| format!("The service didn't stop within {seconds} s. Its log: {logs}"),
         joining: "Joining the network",
         leaving_first: "This node has joined a network before: leaving it first, then joining with the new token",
         ready_unjoined: "Installed. The service runs and waits to join a network. Next: echo <token> | i3t join (add --can-relay or --can-exit if needed)",

@@ -41,14 +41,17 @@ pub async fn join(state: &StateDir, token: &str, options: JoinOptions, program: 
 
     let config_path = state.config_path();
     Config::write_template_if_missing(&config_path)?;
+    // 声明的能力先只放进这次的自我介绍里：controller 不收、连不上时配置文件不变。
     let declared = [(Capability::Exit, options.can_exit), (Capability::Relay, options.can_relay)];
-    for (capability, _) in declared.into_iter().filter(|&(_, on)| on) {
-        Config::set_declared(&config_path, capability, true)?;
-    }
-    let config = Config::load(&config_path)?;
+    let mut config = Config::load(&config_path)?;
+    config.declare.exit |= options.can_exit;
+    config.declare.relay |= options.can_relay;
 
     let controller = ControllerInfo { address: token.controller.clone(), key: token.key };
     let netmap = control::enroll(&controller, &key, &token.secret, hello(&config, program)).await?;
+    for (capability, _) in declared.into_iter().filter(|&(_, on)| on) {
+        Config::set_declared(&config_path, capability, true)?;
+    }
     state.save_controller(&controller)?;
     state.save_netmap(&netmap)?;
     Ok(netmap)

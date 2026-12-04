@@ -67,20 +67,35 @@ impl fmt::Display for Endpoint {
     }
 }
 
-/// 两个路径是不是同一个目录：能解析链接时按解析后的比，否则按绝对路径比。
+/// 两个路径是不是同一个目录：能解析链接时按解析后的比，否则按绝对路径比（Windows 上不分大小写）。
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
-        _ => std::path::absolute(a).ok() == std::path::absolute(b).ok(),
+        _ => match (std::path::absolute(a), std::path::absolute(b)) {
+            (Ok(a), Ok(b)) if cfg!(windows) => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        },
+    }
+}
+
+/// Windows 上解析出来的路径带着 `\\?\`（`\\?\UNC\` 是网络路径）：去掉它，和解析不了时的写法一样。
+fn without_verbatim(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
     }
 }
 
 /// Windows 上其它状态目录的管道名：`i3t-` 加上状态目录路径的 SHA-256 的前 16 个十六进制字符。
-/// 路径先解析链接（能解析的话），再转成小写：Windows 的路径不分大小写。
+/// 路径先解析链接（能解析的话，去掉解析出来的 `\\?\`），再转成小写：Windows 的路径不分大小写。Core 和解析不了这个
+/// 目录的客户端（比如进不去的普通用户）算出来的是同一个。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn pipe_suffix(state_dir: &Path) -> String {
-    let resolved = state_dir.canonicalize().unwrap_or_else(|_| state_dir.to_path_buf());
-    let text = resolved.to_string_lossy().to_lowercase();
+    let resolved = state_dir.canonicalize().map_or_else(|_| state_dir.to_string_lossy().into_owned(), |path| without_verbatim(&path));
+    let text = resolved.to_lowercase();
     let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
     digest.as_ref()[..8].iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -110,5 +125,12 @@ mod tests {
         assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_eq!(suffix, pipe_suffix(Path::new("/no/such/dir")));
         assert_ne!(suffix, pipe_suffix(Path::new("/no/such/other")));
+    }
+
+    #[test]
+    fn a_resolved_windows_path_is_written_as_an_unresolved_one() {
+        assert_eq!(without_verbatim(Path::new(r"\\?\C:\ProgramData\i3t")), r"C:\ProgramData\i3t");
+        assert_eq!(without_verbatim(Path::new(r"\\?\UNC\server\share\i3t")), r"\\server\share\i3t");
+        assert_eq!(without_verbatim(Path::new(r"C:\i3t")), r"C:\i3t");
     }
 }

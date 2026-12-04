@@ -293,13 +293,14 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
     let t = &texts().ui;
     let version: Version = VERSION.parse().context(t.bad_version)?;
+    let default_dir = cli.state_dir.is_none();
     let dir = match cli.state_dir {
         Some(dir) => dir,
         None => default_state_dir()?,
     };
     // 除了节点程序自己（`run`、`self-check`），别的命令都不打开状态目录：经本机 RPC 问节点程序、请它去做。
     // 谁能做什么由它按调用者的账户决定，列在 `[local]` 里的普通用户不用提权。
-    let target = Target::new(&dir, VERSION, service_probe);
+    let target = Target::new(&dir, VERSION, service_probe).by_default(default_dir);
     match cli.command {
         Command::Status => ask(commands::status(&target)),
         Command::Routes => ask(commands::routes(&target)),
@@ -375,6 +376,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Outcome::Restart => ExitCode::from(RESTART_EXIT_CODE),
             })
         }
+        // 归系统服务的节点：密钥由它的 Core 生成（以服务账户），问它要公钥。root 直接写会留下服务账户读不了的密钥。
+        Command::Init if belongs_to_service(&dir) => ask(commands::key(&target)),
         Command::Init => {
             // 和节点程序启动时做的一样：目录只有节点程序的账户进得去，已有的目录属主不可信就不用它。
             println!("{}", StateDir::open(dir)?.key_or_generate()?.public());
@@ -462,17 +465,17 @@ fn read_join_token(file: &Path) -> anyhow::Result<String> {
     Ok(token.trim_start_matches('\u{feff}').trim().to_owned())
 }
 
-/// 在终端里执行的 `i3t run` 要用的是系统服务的状态目录，而系统服务装着：这个节点归服务运行。
+/// 在终端里执行的 `i3t run`、`i3t init` 要用的是系统服务的状态目录，而系统服务装着：这个节点归服务运行。
 ///
 /// 服务管理器启动的 Core 不算：Windows 上它带着 `--service`（不经过这里），Linux、macOS 上它的父进程是
-/// systemd、launchd（进程号 1）。
+/// systemd、launchd（进程号 1）。目录比较和本机 RPC 定端点时一样（解析不了链接时按绝对路径比）：系统的状态目录
+/// 这时还不在也认得出。
 fn belongs_to_service(dir: &Path) -> bool {
-    let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
     #[cfg(unix)]
     if std::os::unix::process::parent_id() == 1 {
         return false;
     }
-    system_state_dir().is_some_and(|system| same(&system, dir)) && matches!(service_probe(), Service::Running | Service::Stopped)
+    local::Endpoint::of(dir).is_system() && matches!(service_probe(), Service::Running | Service::Stopped)
 }
 
 /// 服务控制管理器启动的 Core：日志写进状态目录里的文件（服务没有终端），停止的通知来自 SCM。

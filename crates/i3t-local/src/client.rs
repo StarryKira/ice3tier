@@ -135,6 +135,8 @@ pub struct Client<S = Stream> {
     stream: S,
     next_id: u64,
     welcome: Welcome,
+    /// 上一次调用做到一半没做完（超时、读写出错、调用的 future 被丢下）：流里可能留着半帧，再用会错位。
+    broken: bool,
 }
 
 impl Client<Stream> {
@@ -185,7 +187,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         if welcome.api != API {
             return Err(if welcome.api < API { OpenError::CoreOlder(welcome.api) } else { OpenError::CoreNewer(welcome.api) });
         }
-        Ok(Self { stream, next_id: 1, welcome })
+        Ok(Self { stream, next_id: 1, welcome, broken: false })
     }
 
     /// 握手时 Core 说的：它的版本、能力、这条连接的角色、它在哪个阶段。
@@ -200,6 +202,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     ///
     /// 见 [`CallError`]。
     pub async fn call<T: DeserializeOwned>(&mut self, method: &str, params: Value, wait: Duration) -> Result<T, CallError> {
+        if self.broken {
+            return Err(CallError::Closed);
+        }
+        // 先记成坏的：调用的 future 中途被丢下（调用方不等了）时它就留着这个记号。
+        self.broken = true;
+        let result = self.exchange(method, params, wait).await;
+        // 回答读完整了的（结果、错误、读不懂的结果）连接还能用；超时、读写出错、对面断开、告别了的不能。
+        self.broken = !matches!(result, Ok(_) | Err(CallError::Failed(_) | CallError::Unreadable(_)));
+        result
+    }
+
+    async fn exchange<T: DeserializeOwned>(&mut self, method: &str, params: Value, wait: Duration) -> Result<T, CallError> {
         let id = self.next_id;
         self.next_id += 1;
         let call = ToCore::Call(Call { id, method: method.to_owned(), params });
@@ -316,8 +330,16 @@ mod tests {
         assert!(matches!(error, CallError::Unreadable(_)), "{error}");
         let error = client.call::<Value>("status", Value::Null, wait).await.unwrap_err();
         assert!(matches!(error, CallError::Bye(ByeReason::Restarting)), "{error}");
+        let error = client.call::<Value>("status", Value::Null, wait).await.unwrap_err();
+        assert!(matches!(error, CallError::Closed), "告别了的连接不再用：{error}");
+
+        // 等到一半超时了：流里可能还留着半帧，这条连接不再用，免得读错位。
+        let (stream, _fake) = fake_core(vec![welcome.clone()]);
+        let mut client = Client::handshake(stream, &greeting()).await.unwrap();
         let error = client.call::<Value>("status", Value::Null, Duration::from_millis(50)).await.unwrap_err();
         assert!(matches!(error, CallError::Timeout), "{error}");
+        let error = client.call::<Value>("status", Value::Null, wait).await.unwrap_err();
+        assert!(matches!(error, CallError::Closed), "{error}");
 
         let (stream, fake) = fake_core(vec![welcome]);
         let mut client = Client::handshake(stream, &greeting()).await.unwrap();

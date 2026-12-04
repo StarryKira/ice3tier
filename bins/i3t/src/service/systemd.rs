@@ -84,6 +84,9 @@ pub(super) fn install(seed: &Seed, options: &Install, running: &Running) -> anyh
     defined |= drop_in(NO_VNET_CONF, vnet_off.then_some(NO_VNET_TEXT))?;
     if !options.no_polkit && !vnet_off {
         polkit()?;
+    } else if let Ok(Some(dir)) = place::existing(Path::new(POLKIT_DIR)) {
+        // 不要虚拟网卡、不要这条规则时，以前装的也去掉：和不要虚拟网卡的 drop-in 一样，装成什么样以这一次为准。
+        dir.remove(POLKIT_RULE)?;
     }
     if defined {
         manage("systemctl", &["daemon-reload"])?;
@@ -153,15 +156,23 @@ fn run_quietly(program: &Path, args: &[&str]) -> bool {
 }
 
 /// 服务账户可写的 Core 的程序是什么版本：以服务账户执行它，在它自己的会话里（拿不到安装者的终端）。
+///
+/// `uid`、`gid` 降权时标准库先调 `setgroups(0, NULL)`，root 的附加组不会带过去。另外不许它再拿到更多权限
+/// （`PR_SET_NO_NEW_PRIVS`：服务账户换成链接、指向一个 setuid 的程序也没用），链接不执行。
 fn core_version(core: &Path, owner: Owner) -> Option<Version> {
-    if !core.is_file() {
+    if !std::fs::symlink_metadata(core).is_ok_and(|meta| meta.file_type().is_file()) {
         return None;
     }
     let mut command = Command::new(core);
     command.uid(owner.uid).gid(owner.gid).current_dir("/").env_clear().env("PATH", "/usr/bin:/bin");
-    // SAFETY: 在子进程里 exec 之前只调用 setsid，它是 async-signal-safe 的，不分配内存、不碰锁。
+    // SAFETY: 在子进程里 exec 之前只调用 prctl 和 setsid，都是 async-signal-safe 的系统调用，不分配内存、不碰锁。
     unsafe {
-        command.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1 || libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
     version_of(command)
 }

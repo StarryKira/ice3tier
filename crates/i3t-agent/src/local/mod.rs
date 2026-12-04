@@ -58,10 +58,19 @@ const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 #[error("{0} 上已经有另一个节点在听：同一个状态目录只能运行一个节点")]
 pub(crate) struct AlreadyServed(pub(crate) String);
 
-/// 开着的本机 RPC。进程活多久它开多久，节点有没有在运行都一样。
+/// 开着的本机 RPC。进程活多久它开多久，节点有没有在运行都一样。没有 [`Rpc::stop`] 就丢弃时（出错提前返回）
+/// 也关掉监听。
 pub(crate) struct Rpc<B> {
     server: Arc<Server<B>>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl<B> Drop for Rpc<B> {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
 }
 
 impl<B: Backend> Rpc<B> {
@@ -83,7 +92,7 @@ impl<B: Backend> Rpc<B> {
         let server = Arc::new(Server::new(backend, Access::default(), version, supervisor, state).with_logs(logs));
         tracing::info!(%endpoint, ?supervisor, "本机接口已启动");
         let task = tokio::spawn(platform::accept(listener, Arc::clone(&server)));
-        Ok(Self { server, task })
+        Ok(Self { server, task: Some(task) })
     }
 
     /// 换一份访问规则。之后握手的连接按它来，已经连着的保持握手时定下的角色。
@@ -92,11 +101,13 @@ impl<B: Backend> Rpc<B> {
     }
 
     /// 关掉。调用之前先把 [`CoreState`] 设成要告别的阶段：客户端收到它和 `bye`，最多等 [`server::BYE_TIMEOUT`]。
-    pub(crate) async fn stop(self) {
+    pub(crate) async fn stop(mut self) {
         self.server.drained(server::BYE_TIMEOUT).await;
-        self.task.abort();
-        // 等它真的结束：监听的套接字文件在它结束时删掉。
-        let _ = self.task.await;
+        if let Some(task) = self.task.take() {
+            task.abort();
+            // 等它真的结束：监听的套接字文件在它结束时删掉。
+            let _ = task.await;
+        }
     }
 }
 
