@@ -81,6 +81,17 @@ fn cleanup_with(machine: &mut impl Machine, platform: Platform, present: &[Strin
     }
 }
 
+/// 卸载时：`i3t hosts --apply` 写进 hosts 文件的区块还在就去掉它，去掉了说一声。没有、读写不了都不说。
+pub(crate) fn forget_names() {
+    let path = hosts_file();
+    let Ok(existing) = fs::read_to_string(&path) else { return };
+    if let Some(rest) = remove_hosts_block(&existing)
+        && fs::write(&path, rest).is_ok()
+    {
+        println!("{}", (texts().network.hosts_removed)(&path.display().to_string()));
+    }
+}
+
 /// 检测到 `i3t hosts --apply` 写入的完整区块时，提示移除命令。读取 `hosts` 文件失败时跳过检查。
 fn names_left_behind() {
     let path = hosts_file();

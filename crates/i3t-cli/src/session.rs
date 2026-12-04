@@ -11,15 +11,12 @@ use serde::de::DeserializeOwned;
 
 use crate::texts::texts;
 
-/// 启动系统服务的命令，写在"服务已停止"的报错里。
-const START_SERVICE: &str = if cfg!(windows) {
-    "Start-Service i3t"
-} else if cfg!(target_os = "macos") {
-    // 停着的服务通常是被卸下了（bootout），要重新装载；装载着的由 launchd 自己拉起来。
-    "sudo launchctl bootstrap system /Library/LaunchDaemons/com.github.fuqiuluo.ice3tier.plist"
-} else {
-    "sudo systemctl start i3t"
-};
+/// 启动系统服务的命令，写在"服务已停止"的报错里。Windows 上要在以管理员身份运行的终端里执行。
+pub const START_SERVICE: &str = if cfg!(windows) { "i3t service start" } else { "sudo i3t service start" };
+/// 安装系统服务的命令。
+pub const INSTALL_SERVICE: &str = if cfg!(windows) { "i3t service install" } else { "sudo i3t service install" };
+/// 看系统服务日志的命令。
+pub const SERVICE_LOGS: &str = if cfg!(windows) { "i3t service logs" } else { "sudo i3t service logs" };
 
 /// 系统的服务管理器说 ice3tier 的服务怎么样。连不上系统服务的端点时靠它说清楚是哪一种情况。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,9 +103,9 @@ impl Target {
         // 只有系统服务的端点才去问服务管理器：别的状态目录是有人在终端里自己运行的。
         let service = if self.endpoint.is_system() { (self.probe)() } else { Service::Unknown };
         anyhow!(match service {
-            Service::NotInstalled => t.not_installed.to_owned(),
+            Service::NotInstalled => (t.not_installed)(INSTALL_SERVICE),
             Service::Stopped => (t.service_stopped)(START_SERVICE),
-            Service::Running => (t.no_endpoint)(&endpoint),
+            Service::Running => (t.no_endpoint)(&endpoint, SERVICE_LOGS),
             Service::Unknown => (t.not_found)(&endpoint),
         })
     }

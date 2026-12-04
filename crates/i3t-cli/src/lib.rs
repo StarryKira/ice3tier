@@ -14,4 +14,4 @@ mod session;
 pub mod show;
 pub mod texts;
 
-pub use session::{Service, Session, Target, describe};
+pub use session::{INSTALL_SERVICE, SERVICE_LOGS, START_SERVICE, Service, Session, Target, describe};

@@ -5,7 +5,6 @@
 #[cfg(any(windows, test))]
 mod log_file;
 mod network;
-#[cfg(windows)]
 mod service;
 #[cfg(target_os = "linux")]
 mod tune;
@@ -75,9 +74,6 @@ enum Command {
         #[arg(long, hide = true)]
         service: bool,
     },
-    // Windows 上把节点登记成系统服务、注销它。安装脚本用。
-    #[cfg(windows)]
-    #[command(hide = true)]
     Service {
         #[command(subcommand)]
         command: ServiceCommand,
@@ -144,11 +140,37 @@ enum NetworkCommand {
     Cleanup,
 }
 
-#[cfg(windows)]
 #[derive(Subcommand)]
 enum ServiceCommand {
-    Install,
-    Uninstall,
+    Install {
+        #[arg(long = "operator", value_parser = parse_account)]
+        operators: Vec<Account>,
+        #[arg(long = "reader", value_parser = parse_account)]
+        readers: Vec<Account>,
+        #[arg(long)]
+        no_vnet: bool,
+        #[arg(long)]
+        no_polkit: bool,
+        #[arg(long)]
+        join_token_file: Option<PathBuf>,
+        #[arg(long, requires = "join_token_file")]
+        can_relay: bool,
+        #[arg(long, requires = "join_token_file")]
+        can_exit: bool,
+    },
+    Uninstall {
+        #[arg(long)]
+        purge: bool,
+    },
+    Start,
+    Stop,
+    Status,
+    Logs {
+        #[arg(short, long)]
+        follow: bool,
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+    },
 }
 
 /// `i3t hosts` 执行的操作：输出条目区块、写入 hosts 文件（`--apply`）或移除区块（`--remove`）。
@@ -224,6 +246,28 @@ fn command(lang: Lang) -> clap::Command {
                 })
                 .mut_subcommand("list", |sub| sub.about(h.local_list))
         })
+        .mut_subcommand("service", |sub| {
+            sub.about(h.service)
+                .mut_subcommand("install", |sub| {
+                    sub.about(h.service_install)
+                        .mut_arg("operators", |arg| arg.help(h.service_operator).value_name(v.account))
+                        .mut_arg("readers", |arg| arg.help(h.service_reader).value_name(v.account))
+                        .mut_arg("no_vnet", |arg| arg.help(h.service_no_vnet))
+                        .mut_arg("no_polkit", |arg| arg.help(h.service_no_polkit))
+                        .mut_arg("join_token_file", |arg| arg.help(h.service_join_token_file).value_name(v.file))
+                        .mut_arg("can_relay", |arg| arg.help(h.can_relay))
+                        .mut_arg("can_exit", |arg| arg.help(h.can_exit))
+                })
+                .mut_subcommand("uninstall", |sub| sub.about(h.service_uninstall).mut_arg("purge", |arg| arg.help(h.service_purge)))
+                .mut_subcommand("start", |sub| sub.about(h.service_start))
+                .mut_subcommand("stop", |sub| sub.about(h.service_stop))
+                .mut_subcommand("status", |sub| sub.about(h.service_status))
+                .mut_subcommand("logs", |sub| {
+                    sub.about(h.service_logs)
+                        .mut_arg("follow", |arg| arg.help(h.service_follow))
+                        .mut_arg("lines", |arg| arg.help(h.service_lines).value_name(v.lines))
+                })
+        })
 }
 
 fn main() -> ExitCode {
@@ -243,11 +287,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         network::cleanup()?;
         return Ok(ExitCode::SUCCESS);
     }
-    // 登记和注销服务也不碰状态目录：它由安装脚本建，访问控制也是脚本设的。
-    #[cfg(windows)]
-    if let Command::Service { command } = &cli.command {
-        change_service(command)?;
-        return Ok(ExitCode::SUCCESS);
+    // 系统服务的命令改的是这台机器，不经本机 RPC；状态目录固定是系统服务的那一个。
+    if let Command::Service { command } = cli.command {
+        return service_command(command);
     }
     let t = &texts().ui;
     let version: Version = VERSION.parse().context(t.bad_version)?;
@@ -315,18 +357,17 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Network { command: NetworkCommand::Cleanup } => unreachable!("Cleanup 已在前面处理"),
-        #[cfg(windows)]
         Command::Service { .. } => unreachable!("Service 已在前面处理"),
         #[cfg(windows)]
         Command::Run { r#static, join_token_file, service: true } => {
             run_as_service(StateDir::open(dir)?, version, Start { r#static, join_token_file })
         }
         Command::Run { r#static, join_token_file, .. } => {
-            let state = StateDir::open(dir)?;
-            #[cfg(windows)]
-            if runs_as_service(&state) {
-                bail!((texts().service.run_is_service)(service::NAME));
+            // 先查再打开状态目录：root 在终端里运行时，不该在服务账户的目录里留下 root 的文件。
+            if belongs_to_service(&dir) {
+                bail!((texts().service.run_is_service)(i3t_cli::START_SERVICE));
             }
+            let state = StateDir::open(dir)?;
             let start = Start { r#static, join_token_file };
             Ok(match run_core(&state, &version, start, &LogTo::Stderr, local::detect_supervisor(), shutdown_signal())? {
                 Outcome::Stopped => ExitCode::SUCCESS,
@@ -360,51 +401,7 @@ fn ask(command: impl Future<Output = anyhow::Result<ExitCode>>) -> anyhow::Resul
 /// 问服务管理器 ice3tier 的系统服务怎么样：连不上系统服务的本机 RPC 时，据此说清楚是没装、停着，还是别的。
 /// 谁都问得了，不用提权。问不到时是 [`Service::Unknown`]。
 fn service_probe() -> Service {
-    #[cfg(windows)]
-    {
-        service::probe()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // `LoadState=not-found` 是没有这个单元；`ActiveState` 说它在不在运行。
-        let Ok(shown) = std::process::Command::new("systemctl").args(["show", "i3t.service", "--property=LoadState,ActiveState"]).output()
-        else {
-            return Service::Unknown;
-        };
-        if !shown.status.success() {
-            return Service::Unknown;
-        }
-        let shown = String::from_utf8_lossy(&shown.stdout);
-        let property = |name: &str| shown.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix('=')).map(str::trim);
-        match (property("LoadState"), property("ActiveState")) {
-            (Some("not-found" | "masked"), _) => Service::NotInstalled,
-            (Some(_), Some("active" | "activating" | "reloading")) => Service::Running,
-            (Some(_), Some(_)) => Service::Stopped,
-            _ => Service::Unknown,
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let Ok(printed) = std::process::Command::new("launchctl").args(["print", "system/com.github.fuqiuluo.ice3tier"]).output() else {
-            return Service::Unknown;
-        };
-        if !printed.status.success() {
-            // launchd 里没有这个服务时它说 "Could not find service"：装了、被卸下（bootout）了的也是这样，
-            // 所以再看服务的定义在不在。别的失败说不清。
-            let said = String::from_utf8_lossy(&printed.stderr);
-            if !said.contains("Could not find service") {
-                return Service::Unknown;
-            }
-            let defined = Path::new("/Library/LaunchDaemons/com.github.fuqiuluo.ice3tier.plist").exists();
-            return if defined { Service::Stopped } else { Service::NotInstalled };
-        }
-        let running = String::from_utf8_lossy(&printed.stdout).lines().any(|line| line.trim() == "state = running");
-        if running { Service::Running } else { Service::Stopped }
-    }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    {
-        Service::Unknown
-    }
+    service::probe()
 }
 
 /// `i3t run` 命令行上给的。
@@ -465,11 +462,17 @@ fn read_join_token(file: &Path) -> anyhow::Result<String> {
     Ok(token.trim_start_matches('\u{feff}').trim().to_owned())
 }
 
-/// 这个状态目录里的节点是不是由系统服务运行的：服务登记着，目录就是服务用的那一个。
-#[cfg(windows)]
-fn runs_as_service(state: &StateDir) -> bool {
-    let same = |a: &std::path::Path, b: &std::path::Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
-    system_state_dir().is_some_and(|system| same(&system, state.path())) && service::is_installed()
+/// 在终端里执行的 `i3t run` 要用的是系统服务的状态目录，而系统服务装着：这个节点归服务运行。
+///
+/// 服务管理器启动的 Core 不算：Windows 上它带着 `--service`（不经过这里），Linux、macOS 上它的父进程是
+/// systemd、launchd（进程号 1）。
+fn belongs_to_service(dir: &Path) -> bool {
+    let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    #[cfg(unix)]
+    if std::os::unix::process::parent_id() == 1 {
+        return false;
+    }
+    system_state_dir().is_some_and(|system| same(&system, dir)) && matches!(service_probe(), Service::Running | Service::Stopped)
 }
 
 /// 服务控制管理器启动的 Core：日志写进状态目录里的文件（服务没有终端），停止的通知来自 SCM。
@@ -505,22 +508,27 @@ fn service_log(state: &StateDir) -> std::sync::Arc<log_file::LogFile> {
     std::sync::Arc::new(log)
 }
 
-/// `i3t service install`、`i3t service uninstall`。
-#[cfg(windows)]
-fn change_service(command: &ServiceCommand) -> anyhow::Result<()> {
-    let t = &texts().service;
+/// `i3t service …`。
+fn service_command(command: ServiceCommand) -> anyhow::Result<ExitCode> {
     match command {
-        ServiceCommand::Install => {
-            let program = std::env::current_exe().context(t.needs_admin)?;
-            service::install(&program).context(t.needs_admin)?;
-            println!("{}", (t.installed)(service::NAME));
+        ServiceCommand::Install { operators, readers, no_vnet, no_polkit, join_token_file, can_relay, can_exit } => {
+            // 令牌先读：读不了时什么都还没有改。
+            let join = match join_token_file {
+                Some(file) => {
+                    let token = read_join_token(&file).with_context(|| (texts().service.token_unreadable)(&file.display().to_string()))?;
+                    Some(service::Join { token, can_relay, can_exit })
+                }
+                None => None,
+            };
+            let names = |accounts: Vec<Account>| accounts.iter().map(ToString::to_string).collect();
+            service::install(&service::Install { operators: names(operators), readers: names(readers), no_vnet, no_polkit, join })
         }
-        ServiceCommand::Uninstall => {
-            service::uninstall().context(t.needs_admin)?;
-            println!("{}", (t.uninstalled)(service::NAME));
-        }
+        ServiceCommand::Uninstall { purge } => service::uninstall(purge),
+        ServiceCommand::Start => service::start(),
+        ServiceCommand::Stop => service::stop(),
+        ServiceCommand::Status => Ok(service::status()),
+        ServiceCommand::Logs { follow, lines } => service::logs(follow, lines),
     }
-    Ok(())
 }
 
 /// 自检没有通过的原因，按这个程序的语言写。它会被旧程序收下、报给 controller。

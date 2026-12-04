@@ -14,7 +14,6 @@ pub struct Texts {
     pub network: Net,
     #[cfg(target_os = "linux")]
     pub linux: Linux,
-    #[cfg(windows)]
     pub service: Service,
 }
 
@@ -65,6 +64,21 @@ pub struct Help {
     pub local_operator: &'static str,
     pub local_deny: &'static str,
     pub local_list: &'static str,
+    pub service: &'static str,
+    pub service_install: &'static str,
+    pub service_operator: &'static str,
+    pub service_reader: &'static str,
+    pub service_no_vnet: &'static str,
+    pub service_no_polkit: &'static str,
+    pub service_join_token_file: &'static str,
+    pub service_uninstall: &'static str,
+    pub service_purge: &'static str,
+    pub service_start: &'static str,
+    pub service_stop: &'static str,
+    pub service_status: &'static str,
+    pub service_logs: &'static str,
+    pub service_follow: &'static str,
+    pub service_lines: &'static str,
 }
 
 #[derive(Debug)]
@@ -74,17 +88,18 @@ pub struct Values {
     pub node: &'static str,
     pub count: &'static str,
     pub account: &'static str,
+    pub lines: &'static str,
 }
 
 /// 和节点程序（Core）说话：连不上它的原因、它在哪个阶段、各个操作做完之后说的话。
 #[derive(Debug)]
 pub struct Core {
-    /// 系统服务没有安装。
-    pub not_installed: &'static str,
+    /// 系统服务没有安装：安装它的命令。
+    pub not_installed: fn(&str) -> String,
     /// 系统服务装了，停着：启动它的命令。
     pub service_stopped: fn(&str) -> String,
-    /// 系统服务在运行，端点却不在：端点。
-    pub no_endpoint: fn(&str) -> String,
+    /// 系统服务在运行，端点却不在：端点、看服务日志的命令。
+    pub no_endpoint: fn(&str, &str) -> String,
     /// 没有找到正在运行的节点程序：端点。
     pub not_found: fn(&str) -> String,
     /// 端点的路径太长，节点程序开不出来：路径。
@@ -285,17 +300,83 @@ pub struct Net {
     pub hosts_left: fn(&str) -> String,
 }
 
-/// Windows 上装成系统服务之后说的话。参数都是服务的名字。
-#[cfg(windows)]
+/// `i3t service`：装卸、启停系统服务，看它的状态和日志；以及 `i3t run` 和系统服务之间的事。
 #[derive(Debug)]
 pub struct Service {
-    pub installed: fn(&str) -> String,
-    pub uninstalled: fn(&str) -> String,
-    /// 在终端里执行 `i3t run`，而这个节点是由系统服务运行的。
+    /// 在终端里执行 `i3t run`，而这个节点是由系统服务运行的：启动服务的命令。
     pub run_is_service: fn(&str) -> String,
+    /// 要 root（Unix）或者以管理员身份运行（Windows）。
     pub needs_admin: &'static str,
     /// `i3t run --service` 不是服务控制管理器启动的。
     pub not_started_by_system: &'static str,
+    /// 这个系统上没有 `i3t service`。
+    pub unsupported: &'static str,
+    /// Linux 上没有 systemd。
+    pub no_systemd: &'static str,
+    /// 系统服务没有安装：安装它的命令。
+    pub not_installed: fn(&str) -> String,
+    /// 服务管理器的命令失败了：命令、它说的。
+    pub manager_failed: fn(&str, &str) -> String,
+    /// 读不了 `--join-token-file`：文件。
+    pub token_unreadable: fn(&str) -> String,
+
+    /// 安装的一步：做什么。
+    pub placing: fn(&str) -> String,
+    /// 装着的程序比这个新，留着它：位置、它的版本、这个程序的版本。
+    pub kept_newer: fn(&str, &str, &str) -> String,
+    /// 状态目录所在的文件系统不许执行程序：状态目录、程序放到的目录。
+    pub noexec: fn(&str, &str) -> String,
+    /// SELinux 开着，却没有给程序目录打标签的命令：目录。
+    pub selinux_unlabeled: fn(&str) -> String,
+    pub defining: fn(&str) -> String,
+    pub polkit: fn(&str) -> String,
+    /// systemd-resolved 在运行，却没有地方放 polkit 规则。
+    pub no_polkit_dir: &'static str,
+    pub creating_user: fn(&str) -> String,
+    /// 没有 wintun.dll：Windows 上虚拟网卡用不了。
+    pub no_wintun: fn(&str) -> String,
+    pub starting: &'static str,
+    pub restarting: &'static str,
+    /// 服务一直没有回应：等了几秒、看日志的命令。
+    pub no_answer: fn(u64, &str) -> String,
+    pub joining: &'static str,
+    /// 加入过网络的节点用新的令牌加入，先离开。
+    pub leaving_first: &'static str,
+    /// 装好了，节点还没有加入网络。
+    pub ready_unjoined: &'static str,
+    pub ready_running: &'static str,
+    /// 装好了，节点没在运行：它的阶段说明在下一行。
+    pub ready_not_running: &'static str,
+    /// firewalld 开着：网卡。
+    pub firewalld: fn(&str) -> String,
+
+    pub stopping: &'static str,
+    /// 卸载了，状态目录留着：目录。
+    pub removed: fn(&str) -> String,
+    /// 卸载了，连状态目录：目录。
+    pub purged: fn(&str) -> String,
+    pub started: &'static str,
+    pub stopped: &'static str,
+    pub already_running: &'static str,
+    pub already_stopped: &'static str,
+
+    /// `i3t service status` 的各项。
+    pub field_service: &'static str,
+    pub field_state: &'static str,
+    pub field_pid: &'static str,
+    pub field_since: &'static str,
+    pub field_last_exit: &'static str,
+    pub field_restarts: &'static str,
+    pub field_definition: &'static str,
+    pub running: &'static str,
+    pub stopped_state: &'static str,
+    pub not_installed_state: &'static str,
+    pub unknown_state: &'static str,
+    pub exit_code: fn(i64) -> String,
+    pub killed_by: fn(&str) -> String,
+
+    /// 还没有日志文件：文件。
+    pub no_log: fn(&str) -> String,
 }
 
 /// `i3t tune` 的终端文案。该命令仅支持 Linux，其他平台仅提示仅支持 Linux（[`Ui::tune_linux_only`]），
@@ -368,8 +449,23 @@ static ZH: Texts = Texts {
         local_operator: "以 operator 身份：还能加入和离开网络、修改设置、重启节点（默认 reader，只能查看）",
         local_deny: "不再允许这个账户使用本机接口，立刻生效",
         local_list: "列出获准使用本机接口的账户",
+        service: "系统服务：安装、卸载、启动、停止，查看它的状态和日志",
+        service_install: "把这个程序装成系统服务并启动它，要 root 或管理员。已经装过时就是升级或修复，不动节点的身份",
+        service_operator: "让这个账户以 operator 身份使用本机接口（可以写多次）",
+        service_reader: "让这个账户以 reader 身份使用本机接口（可以写多次）",
+        service_no_vnet: "不要虚拟网卡（i3t set network off）；Linux 上服务也不拿建网卡要的能力",
+        service_no_polkit: "Linux：不装让节点设置 systemd-resolved 的 polkit 规则",
+        service_join_token_file: "装好之后用这个文件里的注册令牌加入网络（- 表示标准输入）；加入过网络的节点先离开",
+        service_uninstall: "停下并卸载系统服务，删掉程序；节点的密钥和设置留着。要 root 或管理员",
+        service_purge: "连状态目录（密钥、配置文件）一起删",
+        service_start: "启动系统服务，要 root 或管理员",
+        service_stop: "停下系统服务（节点和它的本机接口都停下），要 root 或管理员",
+        service_status: "问服务管理器系统服务的状态，不经本机接口，不用提权",
+        service_logs: "系统服务的日志，要 root 或管理员（节点在运行时，operator 可以在桌面程序里看）",
+        service_follow: "输出之后接着等新的日志",
+        service_lines: "先输出最后这么多行",
     },
-    values: Values { dir: "目录", file: "文件", node: "节点", count: "次数", account: "账户" },
+    values: Values { dir: "目录", file: "文件", node: "节点", count: "次数", account: "账户", lines: "行数" },
     ui: Ui {
         none: "没有",
         unknown: "未知",
@@ -468,11 +564,11 @@ static ZH: Texts = Texts {
         vnet_traffic: |sent, received, traffic, dropped| format!("发 {sent} 包，收 {received} 包，{traffic}，丢 {dropped} 包"),
     },
     core: Core {
-        not_installed: "ice3tier 的系统服务没有安装。用安装脚本安装它；只想在终端里运行的话，另开一个终端执行 i3t run",
+        not_installed: |install| format!("ice3tier 的系统服务没有安装。安装它：{install}；只想在终端里运行的话，另开一个终端执行 i3t run"),
         service_stopped: |start| format!("ice3tier 的系统服务已停止。启动它：{start}"),
-        no_endpoint: |endpoint| {
+        no_endpoint: |endpoint, logs| {
             format!(
-                "ice3tier 的系统服务在运行，本机接口 {endpoint} 却不在：它可能刚启动，或者没能开出本机接口。请稍后再试，或者查看服务的日志"
+                "ice3tier 的系统服务在运行，本机接口 {endpoint} 却不在：它可能刚启动，或者没能开出本机接口。请稍后再试，或者查看服务的日志：{logs}"
             )
         },
         not_found: |endpoint| format!("没有找到正在运行的节点程序（本机接口 {endpoint}）。启动它：i3t run"),
@@ -548,13 +644,58 @@ static ZH: Texts = Texts {
             )
         },
     },
-    #[cfg(windows)]
     service: Service {
-        installed: |name| format!("已注册系统服务 {name}，已配置开机自动启动"),
-        uninstalled: |name| format!("已注销系统服务 {name}"),
-        run_is_service: |name| format!("节点已安装为系统服务，请通过服务管理器启动：Start-Service {name}"),
-        needs_admin: "操作系统服务失败（需要以管理员身份运行）",
+        run_is_service: |start| format!("这台机器上的节点由系统服务运行，不在终端里运行。启动服务：{start}"),
+        needs_admin: if cfg!(windows) { "这个命令要以管理员身份运行" } else { "这个命令要 root：在前面加上 sudo" },
         not_started_by_system: "--service 只在由 Windows 的服务管理器启动时使用",
+        unsupported: "这个系统上没有 i3t service：用自己的服务管理器运行 i3t run",
+        no_systemd: "这台机器上没有 systemd，i3t service 装不了服务。用自己的 init 运行 i3t run（可以带 --join-token-file）",
+        not_installed: |install| format!("ice3tier 的系统服务没有安装。安装它：{install}"),
+        manager_failed: |command, said| format!("{command} 失败：{said}"),
+        token_unreadable: |file| format!("读不了注册令牌的文件 {file}"),
+        placing: |path| format!("安装程序 {path}"),
+        kept_newer: |path, installed, seed| format!("{path} 是更新的 {installed}（节点自己更新过），留着它；这个程序是 {seed}"),
+        noexec: |state, dir| format!("{state} 所在的文件系统不许执行程序（noexec），节点的程序放在 {dir}"),
+        selinux_unlabeled: |dir| format!("SELinux 开着，却没有 semanage 和 chcon：服务起不来（203/EXEC）时给 {dir} 打上 bin_t 标签"),
+        defining: |path| format!("写服务的定义 {path}"),
+        polkit: |path| format!("装上让节点设置 systemd-resolved 的 polkit 规则 {path}"),
+        no_polkit_dir: "systemd-resolved 在运行，却没有 /etc/polkit-1/rules.d：装上 polkit，或者用 sudo i3t hosts --apply 把名字写进 hosts 文件",
+        creating_user: |user| format!("建服务账户 {user}"),
+        no_wintun: |dir| format!("{dir} 里没有 wintun.dll：虚拟网卡用不了"),
+        starting: "启动服务",
+        restarting: "重启服务，换上新的程序和定义",
+        no_answer: |seconds, logs| format!("服务 {seconds} 秒内没有回应。查看它的日志：{logs}"),
+        joining: "加入网络",
+        leaving_first: "这个节点加入过网络：先离开，再用新的令牌加入",
+        ready_unjoined: "装好了，服务在运行，等着加入网络。下一步：echo <令牌> | i3t join（需要时加 --can-relay 或 --can-exit）",
+        ready_running: "装好了，节点在运行。查看：i3t status",
+        ready_not_running: "装好了，服务在运行，节点没在运行：",
+        firewalld: |device| {
+            format!(
+                "firewalld 开着：别的节点连不上本机经 {device} 提供的服务时，执行 sudo firewall-cmd --permanent --zone=trusted --add-interface={device} && sudo firewall-cmd --reload"
+            )
+        },
+        stopping: "停下服务",
+        removed: |dir| format!("已卸载服务、删掉程序。节点的密钥和设置留在 {dir}（加 --purge 一起删）"),
+        purged: |dir| format!("已卸载服务、删掉程序和状态目录 {dir}"),
+        started: "服务已启动。",
+        stopped: "服务已停下。",
+        already_running: "服务本来就在运行。",
+        already_stopped: "服务本来就停着。",
+        field_service: "服务",
+        field_state: "状态",
+        field_pid: "进程",
+        field_since: "启动于",
+        field_last_exit: "上次退出",
+        field_restarts: "重启过",
+        field_definition: "定义",
+        running: "在运行",
+        stopped_state: "停着",
+        not_installed_state: "没有安装",
+        unknown_state: "问不到",
+        exit_code: |code| format!("退出码 {code}"),
+        killed_by: |signal| format!("被信号 {signal} 终止"),
+        no_log: |path| format!("还没有日志文件 {path}"),
     },
     #[cfg(target_os = "linux")]
     linux: Linux {
@@ -624,8 +765,23 @@ static EN: Texts = Texts {
         local_operator: "As operator: also join and leave networks, change settings and restart the node (default: reader, look only)",
         local_deny: "Stop letting this account use the local interface, at once",
         local_list: "List the accounts allowed to use the local interface",
+        service: "System service: install, uninstall, start, stop, and show its state and log",
+        service_install: "Install this program as the system service and start it; needs root or administrator. Run again to upgrade or repair; the node's identity is kept",
+        service_operator: "Let this account use the local interface as operator (repeatable)",
+        service_reader: "Let this account use the local interface as reader (repeatable)",
+        service_no_vnet: "No virtual adapter (i3t set network off); on Linux the service also goes without the capabilities the adapter needs",
+        service_no_polkit: "Linux: do not install the polkit rule that lets the node set up systemd-resolved",
+        service_join_token_file: "Once installed, join the network with the enrolment token in this file (- for standard input); a node that has joined before leaves first",
+        service_uninstall: "Stop and remove the system service and the program; the node's key and settings are kept. Needs root or administrator",
+        service_purge: "Delete the state directory (key, configuration) as well",
+        service_start: "Start the system service; needs root or administrator",
+        service_stop: "Stop the system service (the node and its local interface stop); needs root or administrator",
+        service_status: "Ask the service manager about the system service: not through the local interface, no admin rights needed",
+        service_logs: "The system service's log; needs root or administrator (while the node runs, operators can watch it in the desktop app)",
+        service_follow: "Keep waiting for new lines",
+        service_lines: "Start with this many last lines",
     },
-    values: Values { dir: "DIR", file: "FILE", node: "NODE", count: "COUNT", account: "ACCOUNT" },
+    values: Values { dir: "DIR", file: "FILE", node: "NODE", count: "COUNT", account: "ACCOUNT", lines: "LINES" },
     ui: Ui {
         none: "None",
         unknown: "unknown",
@@ -730,11 +886,15 @@ static EN: Texts = Texts {
         vnet_traffic: |sent, received, traffic, dropped| format!("packets sent {sent}, received {received}, {traffic}, dropped {dropped}"),
     },
     core: Core {
-        not_installed: "The ice3tier service isn't installed. Install it with the install script; to run in a terminal instead, start i3t run in another one",
-        service_stopped: |start| format!("The ice3tier service is stopped. Start it: {start}"),
-        no_endpoint: |endpoint| {
+        not_installed: |install| {
             format!(
-                "The ice3tier service is running, but its local interface {endpoint} isn't there: it may have just started, or it couldn't open the interface. Try again in a moment, or look at the service's log"
+                "The ice3tier service isn't installed. Install it: {install}; to run in a terminal instead, start i3t run in another one"
+            )
+        },
+        service_stopped: |start| format!("The ice3tier service is stopped. Start it: {start}"),
+        no_endpoint: |endpoint, logs| {
+            format!(
+                "The ice3tier service is running, but its local interface {endpoint} isn't there: it may have just started, or it couldn't open the interface. Try again in a moment, or look at the service's log: {logs}"
             )
         },
         not_found: |endpoint| format!("No running node found (local interface {endpoint}). Start it: i3t run"),
@@ -816,13 +976,70 @@ static EN: Texts = Texts {
             format!("{path} still has names from i3t hosts --apply, which don't work without the virtual adapter: i3t hosts --remove")
         },
     },
-    #[cfg(windows)]
     service: Service {
-        installed: |name| format!("Registered system service {name}; it starts at boot"),
-        uninstalled: |name| format!("Removed system service {name}"),
-        run_is_service: |name| format!("The node is installed as a system service, which runs it: Start-Service {name}"),
-        needs_admin: "Changing the system service failed (run as administrator)",
+        run_is_service: |start| {
+            format!("The node on this machine is run by the system service, not in a terminal. Start the service: {start}")
+        },
+        needs_admin: if cfg!(windows) {
+            "This command needs to run as administrator"
+        } else {
+            "This command needs root: put sudo in front of it"
+        },
         not_started_by_system: "--service is only for the Windows service manager",
+        unsupported: "i3t service isn't available on this system: run i3t run with your own service manager",
+        no_systemd: "This machine has no systemd, so i3t service can't install the service. Run i3t run with your own init (--join-token-file works there)",
+        not_installed: |install| format!("The ice3tier service isn't installed. Install it: {install}"),
+        manager_failed: |command, said| format!("{command} failed: {said}"),
+        token_unreadable: |file| format!("Can't read the enrolment token file {file}"),
+        placing: |path| format!("Installing the program {path}"),
+        kept_newer: |path, installed, seed| {
+            format!("{path} is the newer {installed} (the node updated itself), so it stays; this program is {seed}")
+        },
+        noexec: |state, dir| {
+            format!("The file system of {state} doesn't allow running programs (noexec); the node's program goes to {dir}")
+        },
+        selinux_unlabeled: |dir| {
+            format!("SELinux is on, but neither semanage nor chcon is here: if the service fails with 203/EXEC, label {dir} bin_t")
+        },
+        defining: |path| format!("Writing the service definition {path}"),
+        polkit: |path| format!("Installing the polkit rule that lets the node set up systemd-resolved: {path}"),
+        no_polkit_dir: "systemd-resolved runs, but /etc/polkit-1/rules.d isn't there: install polkit, or write the names into the hosts file with sudo i3t hosts --apply",
+        creating_user: |user| format!("Creating the service account {user}"),
+        no_wintun: |dir| format!("No wintun.dll in {dir}: the virtual adapter won't work"),
+        starting: "Starting the service",
+        restarting: "Restarting the service with the new program and definition",
+        no_answer: |seconds, logs| format!("The service didn't answer within {seconds} s. Its log: {logs}"),
+        joining: "Joining the network",
+        leaving_first: "This node has joined a network before: leaving it first, then joining with the new token",
+        ready_unjoined: "Installed. The service runs and waits to join a network. Next: echo <token> | i3t join (add --can-relay or --can-exit if needed)",
+        ready_running: "Installed; the node is running. Check it: i3t status",
+        ready_not_running: "Installed; the service runs, but the node doesn't:",
+        firewalld: |device| {
+            format!(
+                "firewalld is on: if other nodes can't reach services on this node over {device}, run sudo firewall-cmd --permanent --zone=trusted --add-interface={device} && sudo firewall-cmd --reload"
+            )
+        },
+        stopping: "Stopping the service",
+        removed: |dir| format!("Removed the service and the program. The node's key and settings stay in {dir} (--purge deletes them)"),
+        purged: |dir| format!("Removed the service, the program and the state directory {dir}"),
+        started: "The service is started.",
+        stopped: "The service is stopped.",
+        already_running: "The service was already running.",
+        already_stopped: "The service was already stopped.",
+        field_service: "service",
+        field_state: "state",
+        field_pid: "process",
+        field_since: "since",
+        field_last_exit: "last exit",
+        field_restarts: "restarts",
+        field_definition: "definition",
+        running: "running",
+        stopped_state: "stopped",
+        not_installed_state: "not installed",
+        unknown_state: "unknown",
+        exit_code: |code| format!("exit code {code}"),
+        killed_by: |signal| format!("killed by signal {signal}"),
+        no_log: |path| format!("No log file yet: {path}"),
     },
     #[cfg(target_os = "linux")]
     linux: Linux {

@@ -32,10 +32,8 @@ tokio = { workspace = true, features = ["test-util"] }
 workspace = true
 
 [target."cfg(unix)".dependencies]
-rlimit = "0.11.0"
-
-[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = "0.2.191"
+rlimit = "0.11.0"
 
 [target."cfg(windows)".dependencies]
 windows-service = "0.8.1"

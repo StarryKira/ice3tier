@@ -1,10 +1,11 @@
 #!/bin/sh
 # Runs deploy/install.sh for real on a throwaway machine (CI): installs the node from DIR as a system service (systemd
-# on Linux, launchd on macOS), checks that the service runs and waits before the node has joined, joins it to a
-# controller started here on loopback with `sudo i3t join`, checks that it comes online, that accounts the node allows
-# use it without sudo, that `sudo i3t run` points at the service and that asking for help does not restart it,
-# installs over it, then uninstalls and checks nothing is left. Needs passwordless sudo and changes the machine: do
-# not run it on yours.
+# on Linux, launchd on macOS) through `i3t service install`, checks that the service runs and waits before the node
+# has joined, that the account that ran the installer joins it without sudo to a controller started here on loopback,
+# that it comes online, that other accounts use it once the node allows them, that `sudo i3t run` points at the
+# service and that asking for help does not restart it, that `i3t service` stops, starts and reports the service,
+# installs over it without touching the node's identity, then uninstalls and checks nothing is left. Needs
+# passwordless sudo and changes the machine: do not run it on yours.
 #
 # The controllers need a PostgreSQL: start the test one first (scripts/test-postgres.sh start) and export what it prints.
 #
@@ -175,15 +176,24 @@ case "$unjoined" in
     *'Not joined'*) ;;
     *) fail "i3t status does not say the node has not joined: $unjoined" ;;
 esac
-[ -n "$(sudo i3t key)" ] || fail "the node has no key before joining"
+key=$(sudo i3t key)
+[ -n "$key" ] || fail "the node has no key before joining"
+[ "$(readlink /usr/local/bin/i3t)" = /usr/local/libexec/i3t/i3t ] || fail "/usr/local/bin/i3t does not point at the root-owned program"
+i3t service status >"$work/service.out" || fail "i3t service status says the service is not running: $(cat "$work/service.out")"
+grep -q 'running' "$work/service.out" || fail "i3t service status: $(cat "$work/service.out")"
+logs=$(sudo i3t service logs -n 20) || fail "i3t service logs failed: $logs"
+[ -n "$logs" ] || fail "i3t service logs printed nothing"
 
 step "sudo i3t run points at the service"
 points_at_service i3t run
 points_at_service i3t --state-dir /var/lib/i3t/ run
 points_at_service env I3T_STATE_DIR="$work/elsewhere" i3t --state-dir /var/lib/i3t run
 
-step "sudo i3t join joins through the running service"
-printf '%s\n' "$token" | sudo i3t join --can-relay
+step "the account that installed joins through the running service, without sudo"
+code=0
+i3t status >"$work/local.out" 2>&1 || code=$?
+[ "$code" -eq 3 ] || fail "the installing account cannot ask the node without sudo (exit $code): $(cat "$work/local.out")"
+printf '%s\n' "$token" | i3t join --can-relay
 wait_online
 wait_vnet
 sudo i3t status
@@ -193,6 +203,7 @@ if [ "$os" = "Linux" ]; then
 fi
 
 step "an account not listed in [local] is refused; once listed it uses the node without sudo, at once"
+sudo i3t local deny "$(id -un)"
 if i3t status >"$work/local.out" 2>&1; then fail "an unlisted account got the status: $(cat "$work/local.out")"; fi
 grep -q 'local allow' "$work/local.out" || fail "the refusal does not say how to allow the account: $(cat "$work/local.out")"
 sudo i3t local allow "$(id -un)"
@@ -209,30 +220,22 @@ if i3t status >"$work/local.out" 2>&1; then fail "a denied account still got the
 wait_online
 
 step "with the service stopped, i3t says so and how to start it; it does not touch the state directory"
-if [ "$os" = "Linux" ]; then
-    sudo systemctl stop i3t
-else
-    sudo launchctl bootout "system/$label"
-    i=0
-    while pgrep -x i3t >/dev/null; do
-        i=$((i + 1))
-        [ "$i" -lt 30 ] || fail "the node is still running 30 s after it was told to stop"
-        sleep 1
-    done
-fi
+if i3t service stop >"$work/stop.out" 2>&1; then fail "i3t service stop went through without sudo: $(cat "$work/stop.out")"; fi
+sudo i3t service stop
+if pgrep -x i3t >/dev/null; then fail "a node is still running after i3t service stop"; fi
 code=0
 stopped=$(sudo i3t status 2>&1) || code=$?
 [ "$code" -eq 1 ] || fail "i3t status with the service stopped exited $code, not 1: $stopped"
 case "$stopped" in
-    *'service is stopped'*) ;;
-    *) fail "i3t status does not say the service is stopped: $stopped" ;;
+    *'service is stopped'*'i3t service start'*) ;;
+    *) fail "i3t status does not say the service is stopped and how to start it: $stopped" ;;
 esac
+code=0
+i3t service status >"$work/service.out" || code=$?
+[ "$code" -eq 3 ] || fail "i3t service status with the service stopped exited $code, not 3: $(cat "$work/service.out")"
+grep -q 'stopped' "$work/service.out" || fail "i3t service status does not say stopped: $(cat "$work/service.out")"
 if refused=$(sudo i3t set can-exit on 2>&1); then fail "i3t set went through with the service stopped: $refused"; fi
-if [ "$os" = "Linux" ]; then
-    sudo systemctl start i3t
-else
-    sudo launchctl bootstrap system "/Library/LaunchDaemons/$label.plist"
-fi
+sudo i3t service start
 wait_online
 
 step "asking for help leaves the service alone"
@@ -242,9 +245,11 @@ sudo i3t --help join >/dev/null
 sudo i3t run --help >/dev/null
 [ "$(pgrep -x i3t)" = "$before" ] || fail "asking for help restarted the service"
 
-step "install over the joined node"
+step "install over the joined node: the node keeps its identity"
+before=$(pgrep -x i3t) || fail "no node process"
 sudo sh "$repo/deploy/install.sh" --from "$dir"
-sleep 3
+[ "$(pgrep -x i3t)" = "$before" ] || fail "installing the same program again restarted the node"
+[ "$(sudo i3t key)" = "$key" ] || fail "installing again changed the node's key"
 wait_online
 wait_vnet
 if [ "$os" = "Darwin" ]; then
@@ -258,6 +263,8 @@ if [ "$os" = "Darwin" ]; then
 fi
 
 step "uninstall without --purge keeps state, and reinstall brings the node back"
+sudo i3t hosts --apply >/dev/null
+grep -q '^# BEGIN ice3tier' /etc/hosts || fail "i3t hosts --apply wrote nothing into /etc/hosts"
 if [ "$os" = "Linux" ]; then
     step "verify Linux privilege boundary: i3t-writable binary is NEVER executed as root"
     [ -f /usr/local/libexec/i3t/i3t ] || fail "root-owned /usr/local/libexec/i3t/i3t is missing"
@@ -289,15 +296,13 @@ EOF
     sudo i3t hosts >/dev/null 2>&1 || true
     sudo i3t tune >/dev/null 2>&1 || true
     sudo i3t network status >/dev/null 2>&1 || true
+    sudo i3t status >/dev/null 2>&1 || true
+    sudo i3t service status >/dev/null 2>&1 || true
     sudo i3t --state-dir "$work/custom-state" --version >/dev/null 2>&1 || true
     sudo sh "$repo/deploy/install.sh" --uninstall
 
-    if grep -q '^0 ' "$canary_log"; then
-        fail "i3t-writable binary was executed as root (uid=0): $(cat "$canary_log")"
-    fi
-    if ! grep -q ' --version$' "$canary_log"; then
-        fail "expected sudo i3t --version to invoke the node binary as non-root user i3t"
-    fi
+    # `sudo i3t` runs the root-owned program; the one the service account can write is only ever run by systemd.
+    [ ! -s "$canary_log" ] || fail "the i3t-writable binary was executed: $(cat "$canary_log")"
 else
     sudo sh "$repo/deploy/install.sh" --uninstall
 fi
@@ -305,6 +310,13 @@ for path in /usr/local/bin/i3t /usr/local/libexec/i3t /etc/systemd/system/i3t.se
     [ ! -e "$path" ] || fail "$path is still there after --uninstall"
 done
 if pgrep -x i3t >/dev/null; then fail "an i3t process is still running after --uninstall"; fi
+if grep -q '^# BEGIN ice3tier' /etc/hosts; then fail "the hosts block is still there after --uninstall"; fi
+if [ "$os" = "Linux" ]; then
+    if ip -o link show | grep -q ': i3t[0-9]'; then fail "a virtual adapter is left after --uninstall: $(ip -o link show)"; fi
+    if command -v nft >/dev/null && sudo nft list tables | grep -q i3t; then
+        fail "firewall rules are left after --uninstall: $(sudo nft list tables)"
+    fi
+fi
 sudo test -f /var/lib/i3t/controller.json || fail "state was deleted without --purge"
 code=0
 gone=$(sudo "$dir/i3t" status 2>&1) || code=$?
