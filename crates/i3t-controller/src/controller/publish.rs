@@ -187,6 +187,13 @@ impl Inner {
             tracing::warn!("检测到先前结果未明的事务已提交，将按当前数据库状态重算各网络");
             self.catch_up_with_store()?;
             self.out_of_step = false;
+            // 补齐时 MCP 令牌也照库里重建了。
+            self.mcp_speculative = false;
+        }
+        if self.mcp_speculative && !settled.pending {
+            // 结果都查明了，没有一次算数：先按撤销了算的令牌照库里的来。
+            self.mcp.reload(&self.store)?;
+            self.mcp_speculative = false;
         }
         Ok(settled.pending.then(|| now + RETRY_DELAY))
     }

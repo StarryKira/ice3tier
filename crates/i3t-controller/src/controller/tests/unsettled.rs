@@ -218,6 +218,36 @@ fn an_mcp_token_revoked_by_a_commit_whose_answer_was_lost_is_refused_at_once_and
 }
 
 #[test]
+fn an_mcp_token_whose_revocation_did_not_count_is_usable_again_once_that_is_known() {
+    use i3t_model::admin::mcp::{CreateMcpToken, McpScope, McpTokenState};
+
+    use super::super::McpRefusal;
+
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = Scratch::new();
+    let database = scratch.database();
+    let lab = Lab::around(Controller::open(dir.path(), &database, ADDR.to_owned()).unwrap().controller);
+    let request = CreateMcpToken { name: "kept".to_owned(), scopes: vec![McpScope::Read], network: None, expires_in_secs: 3600 };
+    let token = lab.controller.create_mcp_token(&request).unwrap();
+
+    // 撤销的提交做到一半，数据库那边把连接掐了：没有算数。
+    let stalled = stall_commits(&database, "UPDATE", "mcp_tokens");
+    let backend = lab.controller.lock().store.backend();
+    be_impatient(&lab);
+    let error = lab.controller.revoke_mcp_token(token.info.id).unwrap_err();
+    assert!(is_unknown(&error), "{error:?}");
+    assert_eq!(lab.controller.mcp_grant(&token.token).unwrap_err(), McpRefusal::Revoked, "不知道的时候先按撤销了算");
+    stalled.0.execute_batch(&format!("SELECT pg_terminate_backend({backend})"));
+    stalled.release();
+
+    // 查明没有算数：库里它还有效，内存里跟着库，列表和验证说的一样。
+    tick_until_settled(&lab);
+    assert_eq!(lab.controller.mcp_tokens().unwrap()[0].state, McpTokenState::Active);
+    assert!(lab.controller.mcp_grant(&token.token).is_ok(), "库里没撤销，内存里也不能一直拒绝它");
+    assert!(!lab.controller.lock().mcp_speculative);
+}
+
+#[test]
 fn an_mcp_token_issued_by_a_commit_whose_answer_was_lost_is_listed_so_that_it_can_be_revoked() {
     use i3t_model::admin::mcp::{CreateMcpToken, McpScope, McpTokenState};
 

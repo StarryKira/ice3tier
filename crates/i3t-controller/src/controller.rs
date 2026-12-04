@@ -202,6 +202,9 @@ pub(crate) struct Inner {
     /// 有一次提交当时不知道结果、后来查出来是算了数的：提交之后该做的事（重算 netmap、断开被删的节点）那时没有做，
     /// 内存里的状态和数据库对不上，要照数据库补齐（见 [`Inner::settle_commits`]）。
     pub(crate) out_of_step: bool,
+    /// 撤销 MCP 令牌的提交当时不知道结果，内存里先按撤销了算。查明之后照数据库重建那一份：没有算数的话令牌在库里还是
+    /// 有效的，内存里不能一直拒绝它，否则列表说它有效、调用却被拒，重启之后又悄悄能用了。
+    pub(crate) mcp_speculative: bool,
     /// 管理令牌的哈希，和 [`Controller::is_admin_token`] 查的是同一个。照数据库补齐时按库里记的改它。
     pub(crate) admin_token: Arc<Mutex<Option<[u8; DIGEST_LEN]>>>,
     /// 和 [`Controller`] 手上的是同一个。先拿着这把大锁、再拿它的锁（见 [`switchboard`]）。
@@ -337,6 +340,7 @@ impl Controller {
             wake: Arc::clone(&wake),
             flush_after: None,
             out_of_step: false,
+            mcp_speculative: false,
             admin_token: Arc::clone(&admin_token),
             switchboard: Arc::clone(&switchboard),
             mcp: Arc::clone(&mcp),

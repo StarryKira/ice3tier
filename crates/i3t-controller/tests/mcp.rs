@@ -357,6 +357,8 @@ async fn the_endpoint_takes_one_json_rpc_message_per_post_and_nothing_else() {
     };
     let not_json = raw("{ not json").await;
     assert_eq!((not_json.status, not_json.error_code()), (StatusCode::BAD_REQUEST, -32700));
+    // JSON-RPC 2.0：读不出请求的 `id` 时，错误应答里的 `id` 是 `null`，不是没有。
+    assert_eq!(not_json.body.get("id"), Some(&Value::Null));
     let batch = raw(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#).await;
     assert_eq!((batch.status, batch.error_code()), (StatusCode::BAD_REQUEST, -32600), "不收成批的");
     let nothing = raw(r#"{"jsonrpc":"2.0"}"#).await;
@@ -672,6 +674,9 @@ async fn a_token_limited_to_a_network_sees_and_changes_only_that_network() {
         let answer = server.legacy(&jwt, "tools/call", json!({ "name": global, "arguments": {} })).await;
         assert_eq!((answer.status, answer.error_code()), (StatusCode::FORBIDDEN, 403), "{global}");
         assert!(answer.body["error"]["message"].as_str().unwrap().contains("limited to one network"), "{}", answer.body);
+        // 它有 `read`，缺的不是 scope：不说 `insufficient_scope`，也不要它已经有的 scope。
+        assert_eq!(answer.body["error"]["data"], json!({ "error": "network_limited" }), "{global}");
+        assert!(answer.headers.get(header::WWW_AUTHENTICATE).is_none(), "{global}");
     }
     // 管整个 controller 的权限也签不给它。
     for global in [McpScope::NetworksWrite, McpScope::UpdatesWrite] {
@@ -996,6 +1001,8 @@ async fn every_change_the_admin_api_can_make_can_be_made_through_a_tool_with_the
     let group_id = group["id"].clone();
     let group = server.tool(&jwt, "group_rename", json!({ "network": home, "group": group_id, "name": "boxes" })).await.done();
     assert_eq!(group["name"], "boxes");
+    let unnamed = server.tool(&jwt, "group_rename", json!({ "network": home, "group": group_id })).await.failed();
+    assert_eq!(unnamed.field.as_deref(), Some("name"), "没写新名字不能悄悄算成功");
     let group = server.tool(&jwt, "group_members_change", json!({ "network": home, "group": group_id, "add": [a, b] })).await.done();
     assert_eq!(group["nodes"].as_array().unwrap().len(), 2);
     let group = server.tool(&jwt, "group_members_change", json!({ "network": home, "group": group_id, "remove": [b] })).await.done();

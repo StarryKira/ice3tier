@@ -309,6 +309,8 @@ impl Controller {
             store.mcp_token(id)?.ok_or(Error::NotFound(Entity::McpToken))
         });
         let settled = !matches!(outcome, Err(Error::Store(StoreError::CommitUnknown(_))));
+        // 不知道撤销成了没有：先按撤销了算，查明之后照库里的来（见 [`Inner::mcp_speculative`]）。
+        inner.mcp_speculative |= !settled;
         if let Some(jti) = jti.filter(|_| outcome.is_ok() || !settled)
             && let Some(listed) = self.mcp.listed().get_mut(&jti)
         {

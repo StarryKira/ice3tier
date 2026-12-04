@@ -139,9 +139,8 @@ impl IntoResponse for Refusal {
             error["data"] = data;
         }
         let mut body = json!({ "jsonrpc": "2.0", "error": error });
-        if let Some(id) = self.id {
-            body["id"] = id;
-        }
+        // JSON-RPC 2.0 第 5 节：错误应答必须有 `id`，读不出请求的 `id` 时是 `null`。
+        body["id"] = self.id.unwrap_or(Value::Null);
         let mut response = (self.status, Json(body)).into_response();
         // 头的值里只有 ASCII（见 `challenge`），放不进去的话宁可不带这个头。
         if let Some(challenge) = self.challenge.and_then(|challenge| HeaderValue::from_str(&challenge).ok()) {
@@ -408,8 +407,15 @@ async fn call(app: &App, grant: &McpGrant, params: &Map<String, Value>) -> Resul
             tools::Denied::Limited => format!("The tool {name} acts on the whole controller; this token is limited to one network"),
         };
         let mut refusal = Refusal::new(StatusCode::FORBIDDEN, FORBIDDEN, description.clone());
-        refusal.data = Some(json!({ "error": "insufficient_scope", "scope": tool.scope }));
-        refusal.challenge = Some(challenge(Some(("insufficient_scope", &description)), Some(tool.scope)));
+        match denied {
+            // 缺 scope：按 RFC 6750 说要哪一项，管理员签一个带它的令牌就行。
+            tools::Denied::Scope => {
+                refusal.data = Some(json!({ "error": "insufficient_scope", "scope": tool.scope }));
+                refusal.challenge = Some(challenge(Some(("insufficient_scope", &description)), Some(tool.scope)));
+            }
+            // scope 是有的，只是令牌限在一个网络：不是 `insufficient_scope`，也不要它已经有的 scope。
+            tools::Denied::Limited => refusal.data = Some(json!({ "error": "network_limited" })),
+        }
         return Err(refusal);
     }
     tracing::debug!(tool = name, token = %grant.name, jti = %grant.jti, "MCP 调用工具");

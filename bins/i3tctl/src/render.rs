@@ -992,7 +992,19 @@ pub fn created_mcp_token(created: &CreatedMcpToken, network: Option<&str>, endpo
     println!("{}\n", (t.mcp_token_created)(info.id, &info.name, &scope_names(info), &limit, &lang.time(info.expires_at)));
     println!("    {}\n", created.token);
     println!("{}\n", t.mcp_token_use);
-    println!("    claude mcp add --transport http ice3tier {endpoint} --header \"Authorization: Bearer {}\"", created.token);
+    println!("    {}", claude_mcp_add(endpoint, &created.token));
+}
+
+/// 把 MCP 端点加进 Claude Code 的那一行，和 web UI 给的一样（`web/src/lib/commands.ts`）。端点里有 shell 会另作他解的
+/// 字符（IPv6 字面地址的方括号，zsh 当作通配）时用单引号包起来；JWT 不是三段 base64url 时请求头也用单引号。
+fn claude_mcp_add(endpoint: &str, token: &str) -> String {
+    let url_safe = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:=+/-".contains(&b));
+    let token_safe = !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+    let quote = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
+    let endpoint = if url_safe(endpoint) { endpoint.to_owned() } else { quote(endpoint) };
+    let header = format!("Authorization: Bearer {token}");
+    let header = if token_safe { format!("\"{header}\"") } else { quote(&header) };
+    format!("claude mcp add --transport http ice3tier {endpoint} --header {header}")
 }
 
 pub fn rules(rules: &[Rule]) {
@@ -1228,6 +1240,22 @@ fn node_name(node: &NodeRef) -> &str {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_claude_command_quotes_what_a_shell_would_misread() {
+        let jwt = "eyJ0.eyJz.c2ln";
+        assert_eq!(
+            super::claude_mcp_add("http://127.0.0.1:20332/api/v1/mcp", jwt),
+            r#"claude mcp add --transport http ice3tier http://127.0.0.1:20332/api/v1/mcp --header "Authorization: Bearer eyJ0.eyJz.c2ln""#
+        );
+        assert_eq!(
+            super::claude_mcp_add("http://[::1]:20332/api/v1/mcp", jwt),
+            r#"claude mcp add --transport http ice3tier 'http://[::1]:20332/api/v1/mcp' --header "Authorization: Bearer eyJ0.eyJz.c2ln""#,
+            "zsh 会把方括号当通配"
+        );
+        assert!(super::claude_mcp_add("http://h/x", "a'b$(c)").ends_with(r#"--header 'Authorization: Bearer a'\''b$(c)'"#));
+    }
+
     use i3t_model::control::exit_test::{ConnectStep, ExitTestResult, ExitVia, TlsStep};
 
     use super::*;

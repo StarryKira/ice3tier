@@ -758,7 +758,11 @@ fn all() -> Vec<Tool> {
             &["group", "name"],
             Run::Network(|controller, network, mut args| {
                 let group = args.take("group")?;
-                reply(controller.update_group(network, group, &args.rest::<UpdateGroup>()?))
+                // 名字是这个工具唯一要改的：没写时 `update_group` 什么也不做就回成功，这里先说缺了它。
+                let name = args.take("name")?;
+                let mut update = args.rest::<UpdateGroup>()?;
+                update.name = Some(name);
+                reply(controller.update_group(network, group, &update))
             }),
         ),
         spec("group_members_change", ConfigWrite, Sets, "Add or remove group members", "Adds nodes to a group and removes others, in one step. Adding a member or removing a non-member does nothing. Changes who may reach whom at once.").with(
