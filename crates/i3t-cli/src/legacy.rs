@@ -33,12 +33,18 @@ struct Record {
     token: String,
 }
 
-/// 读记录。没有这个文件、读不了（没有权限）、内容不对，或者地址不是回环地址时都是 `None`：当作没有老的节点。
+/// 读记录。没有这个文件、读不了（没有权限）、是链接、内容不对，或者地址不是回环地址时都是 `None`：当作没有老的节点。
 fn record(state_dir: &Path) -> Option<Record> {
-    let text = std::fs::read(state_dir.join(RECORD)).ok()?;
+    let path = state_dir.join(RECORD);
+    if !std::fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+        return None;
+    }
+    let text = std::fs::read(&path).ok()?;
     let record: Record = serde_json::from_slice(&text).ok()?;
+    // 令牌原样写进请求头：只认看得见的 ASCII 字符，换行之类的写不进去。
+    let token_ok = !record.token.is_empty() && record.token.bytes().all(|byte| byte.is_ascii_graphic());
     // 令牌只发给本机：记录里写着别的地址就不用它。
-    record.addr.ip().is_loopback().then_some(record)
+    (record.addr.ip().is_loopback() && token_ok).then_some(record)
 }
 
 /// 经老的接口问状态。没有老的节点在运行时是 `None`。

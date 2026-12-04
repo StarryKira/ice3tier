@@ -452,7 +452,8 @@ pub fn parse_timestamp(text: &str) -> Option<SystemTime> {
     let (time, fraction) = time.split_once('.').unwrap_or((time, ""));
     let mut time = time.splitn(3, ':').map(str::parse::<u64>);
     let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
-    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    // 年份有上限：再大的不是时刻，算天数时也会溢出。
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
     let millis = if fraction.is_empty() { 0 } else { format!("{fraction:0<3}").get(..3)?.parse::<u64>().ok()? };
@@ -632,8 +633,12 @@ pub enum CoreState {
         #[serde(default)]
         retry_at: String,
     },
-    /// 节点正在重启，马上回来。`reason` 是 [`RestartReason::Update`] 时进程也要换，别的都在进程内。
-    Restarting { reason: RestartReason },
+    /// 节点正在重启，马上回来。`reason` 是 [`RestartReason::Update`] 时进程也要换，别的都在进程内。没写原因的当作
+    /// 不认识的原因。
+    Restarting {
+        #[serde(default)]
+        reason: RestartReason,
+    },
     /// Core 正在停止。
     Stopping,
     /// 更新的 Core 给的、这个版本不认识的阶段。
@@ -664,7 +669,7 @@ impl CoreState {
 }
 
 /// 为什么重启。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestartReason {
     /// 程序更新完了：进程退出，由服务管理器拉起新的程序。
@@ -678,6 +683,7 @@ pub enum RestartReason {
     /// 上次没起来，到点再试。
     Retry,
     #[serde(other)]
+    #[default]
     Unknown,
 }
 
@@ -882,6 +888,12 @@ mod tests {
         for bad in ["", "2026-12-03", "2026-12-03T10:00:05", "2026-13-03T10:00:05Z", "1969-12-31T23:59:59Z", "x-y-zTa:b:cZ"] {
             assert_eq!(parse_timestamp(bad), None, "{bad:?}");
         }
+        // 别人发来的、大得离谱的年份：不是时刻，也不能让算天数的地方溢出。
+        assert_eq!(parse_timestamp("18446744073709551615-01-01T00:00:00Z"), None);
+        assert_eq!(parse_timestamp("10000-01-01T00:00:00Z"), None);
+        assert!(parse_timestamp("9999-12-31T23:59:59Z").is_some());
+        let state: CoreState = serde_json::from_value(json!({"state": "restarting"})).unwrap();
+        assert_eq!(state, CoreState::Restarting { reason: RestartReason::Unknown }, "没写原因的也读得懂");
     }
 
     #[test]

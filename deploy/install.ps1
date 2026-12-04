@@ -942,14 +942,23 @@ namespace Ice3tier.Installer
     }
 
     if ($removing) {
+        $removed = $false
         if (Test-Path -LiteralPath $exe) {
             # Stops and removes the service, and what a node that was killed may have left behind (firewall rules, the
             # hosts block). The program cannot delete itself: its directory goes below. The state directory too, with
             # the checks of RemoveStateDirectorySafely.
             & $exe service uninstall
-            if ($LASTEXITCODE -ne 0) { throw 'i3t service uninstall failed' }
-        } elseif (Get-Service -Name $service -ErrorAction SilentlyContinue) {
-            # The program is gone but its service is still registered.
+            if ($LASTEXITCODE -eq 0) {
+                $removed = $true
+            } else {
+                Write-Warning 'i3t service uninstall did not finish; removing the service by hand'
+            }
+            # Releases before `i3t service uninstall` cleaned up did not remove the firewall rules a killed node left
+            # behind. Nothing to do is fine too.
+            & $exe network cleanup | Out-Null
+        }
+        if (-not $removed -and (Get-Service -Name $service -ErrorAction SilentlyContinue)) {
+            # The program is gone, too old, or failed, and its service is still registered.
             Stop-Service -Name $service -Force -ErrorAction SilentlyContinue
             & sc.exe delete $service | Out-Null
         }

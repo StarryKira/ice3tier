@@ -816,6 +816,8 @@ struct Pending {
     latest: BTreeMap<u64, Vec<u8>>,
     /// 一条一条推的订阅（日志）还没写出去的，每个订阅最多 [`STREAM_DEPTH`] 条。
     streams: BTreeMap<u64, VecDeque<Vec<u8>>>,
+    /// 上一条是哪个订阅的：几个订阅轮流写，不总是先写编号小的。
+    last_stream: u64,
     /// 告别；有了它之后不再收新的东西。
     bye: Option<Vec<u8>>,
     closed: bool,
@@ -882,6 +884,8 @@ impl Outbox {
     fn close(&self, bye: Vec<u8>) {
         let mut pending = lock(&self.pending);
         pending.closed = true;
+        // 还没写出去的日志不写了：告别只等一会儿，先写应答和最新的状态，再写告别。
+        pending.streams.clear();
         pending.bye = Some(bye);
         drop(pending);
         self.wake.notify_one();
@@ -896,7 +900,13 @@ impl Outbox {
         if let Some((_, frame)) = pending.latest.pop_first() {
             return Next::Frame(frame, None);
         }
-        if let Some(frame) = pending.streams.values_mut().find_map(VecDeque::pop_front) {
+        let last = pending.last_stream;
+        let waiting = |(&id, queue): (&u64, &VecDeque<Vec<u8>>)| (!queue.is_empty()).then_some(id);
+        let turn = pending.streams.range(last.saturating_add(1)..).find_map(waiting).or_else(|| pending.streams.iter().find_map(waiting));
+        if let Some(id) = turn
+            && let Some(frame) = pending.streams.get_mut(&id).and_then(VecDeque::pop_front)
+        {
+            pending.last_stream = id;
             drop(pending);
             self.room.notify_waiters();
             return Next::Frame(frame, None);

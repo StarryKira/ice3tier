@@ -731,7 +731,9 @@ def mtu(lab: Lab, work: Path, t: Checks) -> None:
         refused = i3t(a, "set", "mtu", bad)
         t.check(f"i3t set mtu {bad}：不收，说得出范围", refused.returncode != 0 and "576" in refused.stderr and "1500" in refused.stderr,
                 refused.stdout + refused.stderr)
-    # 节点在运行：它自己重启使新的 MTU 生效，命令等它回来才返回。
+    # 节点在运行：它自己重启使新的 MTU 生效，命令等它回来才返回。日志先清掉：下面等的是重启之后的"装好了"，
+    # 不是第一次启动时的那一行。
+    a.log.write_text("")
     done = i3t(a, "set", "mtu", "1500")
     t.check("i3t set mtu 1500：写下了，节点自己重启", done.returncode == 0 and "1500" in done.stdout and "已重启" in done.stdout,
             done.stdout + done.stderr)

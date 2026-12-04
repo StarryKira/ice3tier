@@ -1,8 +1,8 @@
 //! Unix 上的本机 RPC：Unix 域套接字。这里是两端都要用的部分；监听那一侧在 `i3t-agent` 里。
 //!
 //! - 系统服务的套接字在 `/run/i3t`（Linux）或者 `/var/run/i3t`（其它系统），别的状态目录的放在状态目录里。
-//! - 客户端连上之后先看对面的 uid（Linux 是 `SO_PEERCRED`，macOS 是 `getpeereid`）：要是 root、自己，或者状态目录的
-//!   属主，否则就是别人冒充的，不发任何东西。
+//! - 客户端连上之后先看对面的 uid（Linux 是 `SO_PEERCRED`，macOS 是 `getpeereid`）：要是 root、状态目录的属主，
+//!   或者（不是系统服务的端点时）自己，否则就是别人冒充的，不发任何东西。
 
 use std::fs;
 use std::io;
@@ -52,7 +52,8 @@ pub fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// 连上 `endpoint`，确认对面是 Core：root、自己，或者状态目录的属主。
+/// 连上 `endpoint`，确认对面是 Core：root、状态目录的属主，或者（不是系统服务的端点时）自己。系统服务的 Core 是服务
+/// 账户或者 root，就是状态目录的属主；普通用户自己开的不算，和 Windows 一样。
 pub(crate) async fn connect(endpoint: &Endpoint) -> Result<Stream, ConnectError> {
     if too_long(endpoint.path()) {
         // Core 也绑不上这样的路径（它会记一条错误）：当作没有在运行。
@@ -66,8 +67,9 @@ pub(crate) async fn connect(endpoint: &Endpoint) -> Result<Stream, ConnectError>
         Err(error) => return Err(ConnectError::Io(error)),
     };
     let (uid, _) = peer(&stream).map_err(ConnectError::Io)?;
-    let owner = fs::metadata(endpoint.state_dir()).ok().map(|meta| meta.uid());
-    if uid != 0 && uid != effective_uid() && owner != Some(uid) {
+    let owner = fs::symlink_metadata(endpoint.state_dir()).ok().map(|meta| meta.uid());
+    let mine = !endpoint.is_system() && uid == effective_uid();
+    if uid != 0 && !mine && owner != Some(uid) {
         return Err(ConnectError::Impostor(format!("uid {uid}")));
     }
     Ok(stream)

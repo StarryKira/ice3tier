@@ -219,6 +219,14 @@ pub(crate) fn install(options: &Install) -> anyhow::Result<ExitCode> {
     let seed = Seed::detect()?;
     // 已经在跑的 Core：自己更新过的不换回旧的；服务的定义跟着它的设置走（虚拟网卡开着没有）。
     let running = runtime.block_on(running(&target)).unwrap_or_default();
+    // 要关掉虚拟网卡、在跑的 Core 却开着：先请它关掉。Linux 上服务接着换成不拿能力的定义，不先关的话节点会带着
+    // "开虚拟网卡"的设置、没有能力地起来一次，报一次错。这一步不成也不要紧，装好之后还会再关。
+    if options.no_vnet
+        && running.network == Some(true)
+        && let Err(error) = runtime.block_on(commands::set(&target, "network", "off"))
+    {
+        eprintln!("i3t: {}", i3t_lang::current().chain(error.chain()));
+    }
     platform::install(&seed, options, &running)?;
     runtime.block_on(configure(&target, options))
 }
@@ -235,7 +243,8 @@ async fn configure(target: &Target, options: &Install) -> anyhow::Result<ExitCod
     for account in &options.readers {
         code = worse(code, commands::local_allow(target, account, false).await?);
     }
-    if options.no_vnet {
+    // 已经关着的不再关一次（每改一次设置节点重启一次）；问不到时照样关。
+    if options.no_vnet && commands::settings(target).await.map_or(true, |settings| settings.network) {
         code = worse(code, commands::set(target, "network", "off").await?);
     }
     if let Some(join) = &options.join {
@@ -271,17 +280,34 @@ fn worse(so_far: ExitCode, next: ExitCode) -> ExitCode {
 /// Core 起来之后最多等它这么久。
 const ANSWER_WAIT: Duration = Duration::from_secs(30);
 
-/// 等 Core 回应，返回它在哪个阶段。
+/// 等 Core 回应、定下来（不在起来、重启、加入、停止的路上），返回它在哪个阶段：刚启动的 Core 先报 `starting`，这时
+/// 关虚拟网卡、离开网络都会被拒绝。等到时限还在路上的，返回那时的阶段，后面的请求自己会说清楚；停止中的是要退出的
+/// 旧进程，不算回应了。
 async fn wait_for_core(target: &Target) -> anyhow::Result<CoreState> {
+    let on_the_way = |state: &CoreState| matches!(state, CoreState::Starting | CoreState::Restarting { .. } | CoreState::Joining);
     let deadline = Instant::now() + ANSWER_WAIT;
+    let mut last = None;
     loop {
-        if let Ok(Some(session)) = target.connect().await
-            && !matches!(session.welcome().state, CoreState::Stopping)
-        {
-            return Ok(session.welcome().state.clone());
+        if let Ok(Some(mut session)) = target.connect().await {
+            let mut state = session.welcome().state.clone();
+            loop {
+                if matches!(state, CoreState::Stopping) {
+                    break;
+                }
+                if !on_the_way(&state) || Instant::now() >= deadline {
+                    return Ok(state);
+                }
+                last = Some(state);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                match session.try_call::<CoreState>(method::STATE, (), Duration::from_secs(5)).await {
+                    Ok(next) => state = next,
+                    // 连接断了（进程换了）：重新连。
+                    Err(_) => break,
+                }
+            }
         }
         if Instant::now() >= deadline {
-            bail!((texts().service.no_answer)(ANSWER_WAIT.as_secs(), i3t_cli::SERVICE_LOGS));
+            return last.ok_or_else(|| anyhow::anyhow!((texts().service.no_answer)(ANSWER_WAIT.as_secs(), i3t_cli::SERVICE_LOGS)));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -312,6 +338,11 @@ pub(crate) fn uninstall(purge: bool) -> anyhow::Result<ExitCode> {
     platform::remove_programs()?;
     let shown = state.display().to_string();
     if purge {
+        // Windows：和 Core 打开它时一样查一遍（不是重解析点、属主可信、别人不能写），不是的不删，和 install.ps1 一样。
+        #[cfg(windows)]
+        if std::fs::symlink_metadata(&state).is_ok() {
+            i3t_agent::state::StateDir::open(&state)?;
+        }
         remove_tree(&state)?;
         platform::purge()?;
         println!("{}", (texts().service.purged)(&shown));

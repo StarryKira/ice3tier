@@ -98,7 +98,7 @@ pub(super) fn install(seed: &Seed, _options: &Install, running: &Running) -> any
     } else if restart {
         // 装载着的定义是旧的：卸下、等它停了，再装载新的。
         say(t.restarting);
-        bootout();
+        bootout()?;
         bootstrap()?;
     } else if !matches!(report().service, i3t_cli::Service::Running) {
         say(t.starting);
@@ -120,21 +120,32 @@ fn bootstrap() -> anyhow::Result<()> {
     manage("launchctl", &["bootstrap", "system", &format!("{PLISTS}/{PLIST}")])
 }
 
+/// 等守护进程停下最多等这么久。
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// 卸下守护进程，等它的进程和 launchd 里的记录都没了：bootout 返回时节点可能还在收拾虚拟网卡。
-fn bootout() {
+///
+/// # Errors
+///
+/// [`STOP_TIMEOUT`] 之内没有停下。
+fn bootout() -> anyhow::Result<()> {
     succeeds("launchctl", &["bootout", DOMAIN_LABEL]);
     let core = super::state_dir().map(|dir| dir.join("bin").join(PROGRAM)).unwrap_or_default();
     let pattern = format!("^{} run", core.display());
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while (loaded() || succeeds("pgrep", &["-f", &pattern])) && Instant::now() < deadline {
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while loaded() || succeeds("pgrep", &["-f", &pattern]) {
+        if Instant::now() >= deadline {
+            anyhow::bail!((texts().service.stop_timeout)(STOP_TIMEOUT.as_secs(), i3t_cli::SERVICE_LOGS));
+        }
         std::thread::sleep(Duration::from_millis(250));
     }
+    Ok(())
 }
 
 /// 停下、卸下守护进程，删掉它的定义。
 pub(super) fn uninstall() -> anyhow::Result<()> {
     say(texts().service.stopping);
-    bootout();
+    bootout()?;
     if let Some(dir) = place::existing(Path::new(PLISTS))? {
         dir.remove(PLIST)?;
     }
@@ -168,8 +179,7 @@ pub(super) fn start() -> anyhow::Result<()> {
 
 /// 停下就是卸下：装载着的守护进程停了会被 launchd 拉起来。
 pub(super) fn stop() -> anyhow::Result<()> {
-    bootout();
-    Ok(())
+    bootout()
 }
 
 pub(super) fn logs(follow: bool, lines: usize) -> anyhow::Result<ExitCode> {
@@ -208,10 +218,13 @@ pub(super) fn report() -> Report {
 /// `launchctl print` 的输出：取每一项第一次出现的值，那是守护进程自己的（后面嵌套的块里也有同名的项）。
 fn parse_print(printed: &str) -> Report {
     let value = |name: &str| printed.lines().find_map(|line| line.trim().strip_prefix(name)?.trim_start().strip_prefix('=').map(str::trim));
-    let running = value("state") == Some("running");
+    // `spawn scheduled`：退出了、launchd 过一会儿（ThrottleInterval）就把它拉起来，算在运行。
+    let running = matches!(value("state"), Some("running" | "spawn scheduled"));
+    // 在运行时不说上一次怎么退出的，和 systemd、Windows 一样。
     let last_exit = value("last terminating signal")
         .map(|signal| Exit::Signal(signal.to_owned()))
-        .or_else(|| value("last exit code").and_then(|code| code.parse().ok()).map(Exit::Code));
+        .or_else(|| value("last exit code").and_then(|code| code.parse().ok()).map(Exit::Code))
+        .filter(|_| !running);
     Report {
         service: if running { i3t_cli::Service::Running } else { i3t_cli::Service::Stopped },
         pid: value("pid").and_then(|pid| pid.parse().ok()),
@@ -235,7 +248,11 @@ mod tests {
         assert_eq!(report.service, i3t_cli::Service::Running);
         assert_eq!(report.pid, Some(812));
         assert_eq!(report.restarts, Some(2));
-        assert_eq!(report.last_exit, Some(Exit::Code(75)));
+        assert_eq!(report.last_exit, None, "在运行时不说上一次怎么退出的");
+        let respawning = parse_print("x = {\n\tstate = spawn scheduled\n\tlast exit code = 75\n}\n");
+        assert_eq!((respawning.service, respawning.last_exit), (i3t_cli::Service::Running, None), "马上又会起来");
+        let exited = parse_print("x = {\n\tstate = not running\n\tlast exit code = 75\n}\n");
+        assert_eq!(exited.last_exit, Some(Exit::Code(75)));
 
         let never = parse_print("x = {\n\tstate = not running\n\tlast exit code = (never exited)\n}\n");
         assert_eq!(never.service, i3t_cli::Service::Stopped);

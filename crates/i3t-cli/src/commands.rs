@@ -142,7 +142,11 @@ pub async fn join(target: &Target, token: &str, can_exit: bool, can_relay: bool)
         fields.add(t.config_file, settings.config_path);
     }
     fields.print();
-    println!("{}", texts().core.joined_starting);
+    // 加入之前有人让它停着（`i3t down`）的，加入之后照样停着：说它停着，不说正在启动。
+    match session.try_call::<CoreState>(method::STATE, Value::Null, QUICK).await {
+        Ok(state @ CoreState::Down) => println!("{}", describe(&state)),
+        _ => println!("{}", texts().core.joined_starting),
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -174,13 +178,14 @@ pub async fn set(target: &Target, setting: &str, value: &str) -> anyhow::Result<
         return Ok(not_running(&settled));
     }
     println!("{}", core.set_restarted);
-    // controller 给这个节点选了别的档位时，本机配置里的这一项暂时不起作用：说一声。
+    // controller 给这个节点选了别的档位时，本机配置里的这一项暂时不起作用：说一声。两种写法（`low_footprint`、
+    // `low-footprint`）是同一个档位。
     if setting == "profile"
         && let Ok(live) = session.try_call::<LiveStatus>(method::STATUS, Value::Null, QUICK).await
-        && let Some(chosen) = live.performance.map(|performance| performance.profile.spelling())
-        && chosen != value
+        && let Some(chosen) = live.performance.map(|performance| performance.profile)
+        && value.parse::<i3t_model::netmap::Profile>().ok() != Some(chosen)
     {
-        println!("{}", (t.profile_chosen)(chosen));
+        println!("{}", (t.profile_chosen)(chosen.spelling()));
     }
     Ok(ExitCode::SUCCESS)
 }

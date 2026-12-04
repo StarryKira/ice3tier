@@ -190,14 +190,16 @@ impl Config {
         Self::edit_local(path, |local| Self::remove_from(local, account))
     }
 
-    /// 从 `[local]` 的两列里去掉 `account`，返回去掉了没有。比较的是写法，不是解析出的账户。
+    /// 从 `[local]` 的两列里去掉 `account`，返回去掉了没有。比较的是写法，不是解析出的账户；Windows 上账户名不分
+    /// 大小写，写法也不分。
     fn remove_from(local: &mut dyn toml_edit::TableLike, account: &Account) -> bool {
         let spelling = account.to_string();
+        let same = |entry: &str| if cfg!(windows) { entry.to_lowercase() == spelling.to_lowercase() } else { entry == spelling };
         let mut removed = false;
         for list in [LocalAccess::READERS, LocalAccess::OPERATORS] {
             if let Some(array) = local.get_mut(list).and_then(toml_edit::Item::as_array_mut) {
                 let before = array.len();
-                array.retain(|entry| entry.as_str() != Some(spelling.as_str()));
+                array.retain(|entry| !entry.as_str().is_some_and(&same));
                 removed |= array.len() != before;
             }
         }

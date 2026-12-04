@@ -277,10 +277,13 @@ if [ "$os" = "Linux" ]; then
     : > "$canary_log"
     chmod 0666 "$canary_log"
     canary_src="$work/canary-i3t.sh"
+    # Who ran it, with which groups, whether it had a controlling terminal (field 7 of stat is 0 without one), and
+    # with what arguments.
     cat <<EOF > "$canary_src"
 #!/bin/sh
 uid=\$(id -u)
-printf '%s %s\n' "\$uid" "\$*" >> "$canary_log"
+tty_nr=\$(cut -d' ' -f7 /proc/\$\$/stat 2>/dev/null)
+printf '%s|%s|%s|%s\n' "\$uid" "\$(id -G)" "\${tty_nr:-?}" "\$*" >> "$canary_log"
 if [ "\$uid" -eq 0 ]; then
     exit 99
 fi
@@ -299,10 +302,35 @@ EOF
     sudo i3t status >/dev/null 2>&1 || true
     sudo i3t service status >/dev/null 2>&1 || true
     sudo i3t --state-dir "$work/custom-state" --version >/dev/null 2>&1 || true
-    sudo sh "$repo/deploy/install.sh" --uninstall
-
     # `sudo i3t` runs the root-owned program; the one the service account can write is only ever run by systemd.
     [ ! -s "$canary_log" ] || fail "the i3t-writable binary was executed: $(cat "$canary_log")"
+
+    step "reinstall with the service stopped, from a noexec temporary directory"
+    # The program in the temporary directory cannot run there: the script runs a root-owned copy. With the service
+    # stopped nobody can say which version is installed, so the installer asks the program the service account can
+    # write: as that account, with its groups only, in a session of its own.
+    noexec=$(sudo mktemp -d)
+    sudo mount -t tmpfs -o noexec,mode=1777 tmpfs "$noexec"
+    TMPDIR="$noexec" sh "$repo/deploy/install.sh" --from "$dir" >"$work/noexec.out" 2>&1 \
+        || fail "installing from a noexec temporary directory failed: $(cat "$work/noexec.out")"
+    sudo umount "$noexec"
+    sudo rmdir "$noexec"
+    noexec=""
+    if sudo find /usr/local/libexec/i3t -name '.i3t.seed.*' | grep -q .; then
+        fail "the staged copy of the program was left behind: $(sudo ls -la /usr/local/libexec/i3t)"
+    fi
+    [ -s "$canary_log" ] || fail "the installer did not ask the installed program which version it is"
+    i3t_uid=$(id -u i3t)
+    i3t_groups=$(id -G i3t)
+    while IFS='|' read -r uid groups tty_nr args; do
+        [ "$uid" = "$i3t_uid" ] || fail "the i3t-writable binary was executed as uid $uid: $(cat "$canary_log")"
+        [ "$groups" = "$i3t_groups" ] || fail "it was executed with the groups $groups, not $i3t_groups"
+        [ "$tty_nr" = "0" ] || fail "it was executed with a controlling terminal ($tty_nr)"
+        [ "$args" = "--version" ] || fail "it was executed with $args"
+    done <"$canary_log"
+    sleep 3
+    wait_online
+    sudo sh "$repo/deploy/install.sh" --uninstall
 else
     sudo sh "$repo/deploy/install.sh" --uninstall
 fi

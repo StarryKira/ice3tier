@@ -56,6 +56,8 @@ use crate::vnet::Vnet;
 
 /// 进程退出之前，等最后一次上报写出去最多等多久。controller 不在线的话没有什么可等的。
 const FAREWELL_TIMEOUT: Duration = Duration::from_secs(2);
+/// 启动时解析 controller 的地址（找外部地址探测的目标）最多等多久。
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// 多久看一次别的节点找到本节点要用的东西（候选端点、挂靠的 relay）变了没有。
 const REACHABILITY_CHECK: Duration = Duration::from_millis(100);
 
@@ -225,8 +227,13 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
         "节点启动"
     );
     let addr_servers = match &controller {
-        // 解析失败时仅少一个外部地址探测目标，不影响启动。
-        Some(controller) => tokio::net::lookup_host(&controller.address).await.map(Iterator::collect).unwrap_or_default(),
+        // 解析失败（或者解析不出来、一直等着）时仅少一个外部地址探测目标，不影响启动，也不拖住停下和重启。
+        Some(controller) => tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host(&controller.address))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(Iterator::collect)
+            .unwrap_or_default(),
         None => Vec::new(),
     };
 
@@ -420,7 +427,9 @@ pub(crate) async fn run(start: Start, shutdown: impl Future<Output = ()>) -> any
     ending(&outcome);
     drop(local_servers);
     vnet.stop().await;
+    // 等定时保存的任务真的停了再存最后一次：两边用同一个临时文件。
     save_quota.abort();
+    let _ = save_quota.await;
     persist::save_quota_now(&state_for_quota, &exit);
     count_flows.abort();
     give_back_memory.abort();

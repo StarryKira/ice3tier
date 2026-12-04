@@ -87,6 +87,10 @@ fn already_there(error: &io::Error, path: &Path) -> bool {
 }
 
 /// 查已经有的目录能不能用；能用但还有别的账户能读、或者还继承着上级目录的权限时，收紧它和里面的每一项。
+///
+/// 只给 SYSTEM 和 Administrators 的地方（`%ProgramData%\i3t`），属主是提权的管理员本人的项（本地安全策略
+/// "Object creator"，或者别的工具建的）改成 Administrators，和新建时一样：管理员本人信得过自己的目录，以 SYSTEM
+/// 运行的服务和别的管理员却不认它的属主，会拒绝用这个目录。
 pub(super) fn secure_existing_dir(path: &Path) -> io::Result<()> {
     let account = Account::current()?;
     let dir = open_for_acl(path)?;
@@ -94,20 +98,56 @@ pub(super) fn secure_existing_dir(path: &Path) -> io::Result<()> {
     if !keeps_acls(&dir) {
         return Ok(());
     }
-    if verdict(&Descriptor::of(&dir)?, &account)? == Verdict::Private {
+    let grantees = account.grantees_in(path.parent());
+    let descriptor = Descriptor::of(&dir)?;
+    let reown = reowns(&descriptor.owner()?, &account, grantees);
+    if verdict(&descriptor, &account)? == Verdict::Private && !reown {
         return Ok(());
     }
     // 先把里面的每一项都查一遍、什么都不改：有一项不能用，整个目录就不用，也不留下改了一半的权限。
     let mut entries = Vec::new();
-    collect(path, &account, &mut entries)?;
-    let grantees = account.grantees_in(path.parent());
+    collect(path, &account, grantees, &mut entries)?;
     let dir_dacl = Descriptor::from_sddl(&sddl(&account, grantees, true))?;
     let file_dacl = Descriptor::from_sddl(&sddl(&account, grantees, false))?;
+    if reown {
+        give_to_administrators(path)?;
+    }
     set_dacl(&dir, &dir_dacl)?;
     for entry in &entries {
-        set_dacl(&entry.file, if entry.directory { &dir_dacl } else { &file_dacl }).map_err(|error| at(&entry.path, &error))?;
+        let fixed = (|| {
+            if entry.reown {
+                give_to_administrators(&entry.path)?;
+            }
+            set_dacl(&entry.file, if entry.directory { &dir_dacl } else { &file_dacl })
+        })();
+        fixed.map_err(|error| at(&entry.path, &error))?;
     }
     Ok(())
+}
+
+/// 属主 `owner` 要不要改成 Administrators：只给 SYSTEM 和 Administrators 的地方，属主是提权的管理员本人。
+fn reowns(owner: &str, account: &Account, grantees: Grantees) -> bool {
+    grantees == Grantees::Administrators && account.privileged && account.user != SYSTEM && owner == account.user
+}
+
+/// 把 `path`（不跟随重解析点）的属主改成 Administrators。提权的管理员令牌里这个组能当属主。
+fn give_to_administrators(path: &Path) -> io::Result<()> {
+    let file = fs::OpenOptions::new()
+        .access_mode(WRITE_OWNER)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let administrators = wide(OsStr::new(ADMINISTRATORS))?;
+    let mut sid: PSID = ptr::null_mut();
+    // SAFETY: `administrators` 以 0 结尾；成功时系统分配 SID，地址写进 `sid`。
+    if unsafe { ConvertStringSidToSidW(administrators.as_ptr(), &raw mut sid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sid = Local(sid);
+    // SAFETY: 句柄有效、带 WRITE_OWNER；`sid` 有效到函数结束。组、访问控制列表和系统列表不改。
+    check(unsafe {
+        SetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, sid.0, ptr::null_mut(), ptr::null(), ptr::null())
+    })
 }
 
 /// 新建一个只有可信的账户能访问的文件，已经有了就失败。
@@ -272,10 +312,12 @@ struct Entry {
     path: PathBuf,
     file: File,
     directory: bool,
+    /// 属主要改成 Administrators（[`reowns`]）。
+    reown: bool,
 }
 
 /// 目录里的每一项（一层层往下），逐项查：不是重解析点，属主可信，别的账户不能写。
-fn collect(dir: &Path, account: &Account, entries: &mut Vec<Entry>) -> io::Result<()> {
+fn collect(dir: &Path, account: &Account, grantees: Grantees, entries: &mut Vec<Entry>) -> io::Result<()> {
     for entry in fs::read_dir(dir).map_err(|error| at(dir, &error))? {
         let path = entry.map_err(|error| at(dir, &error))?.path();
         let file = match open_for_acl(&path) {
@@ -287,13 +329,14 @@ fn collect(dir: &Path, account: &Account, entries: &mut Vec<Entry>) -> io::Resul
         let checked = (|| {
             let meta = file.metadata()?;
             super::check_not_reparse_or_symlink(&meta)?;
-            verdict(&Descriptor::of(&file)?, account)?;
-            Ok(meta.is_dir())
+            let descriptor = Descriptor::of(&file)?;
+            verdict(&descriptor, account)?;
+            Ok((meta.is_dir(), reowns(&descriptor.owner()?, account, grantees)))
         })();
-        let directory = checked.map_err(|error: io::Error| at(&path, &error))?;
-        entries.push(Entry { path: path.clone(), file, directory });
+        let (directory, reown) = checked.map_err(|error: io::Error| at(&path, &error))?;
+        entries.push(Entry { path: path.clone(), file, directory, reown });
         if directory {
-            collect(&path, account, entries)?;
+            collect(&path, account, grantees, entries)?;
         }
     }
     Ok(())
@@ -619,6 +662,11 @@ pub(super) mod tests {
         let admin = Account { user: USER.to_owned(), privileged: true };
         let system = Account { user: SYSTEM.to_owned(), privileged: true };
         // 未启用 Administrators 组时无论在哪里都另给当前账户；启用时没有可查的上级目录则只给 SYSTEM 与 Administrators。
+        assert!(reowns(USER, &admin, Grantees::Administrators), "提权的管理员本人是属主：改成 Administrators");
+        assert!(!reowns(ADMINISTRATORS, &admin, Grantees::Administrators));
+        assert!(!reowns(USER, &admin, Grantees::AlsoCurrent), "它自己的地方不改");
+        assert!(!reowns(USER, &user, Grantees::Administrators), "没提权时改不了，也不该改");
+        assert!(!reowns(SYSTEM, &system, Grantees::Administrators));
         assert_eq!(user.grantees_in(None), Grantees::AlsoCurrent);
         assert_eq!(admin.grantees_in(None), Grantees::Administrators);
         assert_eq!(system.grantees_in(None), Grantees::Administrators);

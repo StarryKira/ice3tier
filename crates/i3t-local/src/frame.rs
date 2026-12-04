@@ -13,13 +13,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 ///
 /// # Errors
 ///
-/// 读失败，或者对端说的长度超过 `limit`（这时不读内容，调用方应当断开）。
+/// 读失败，长度只读到一半就断了，或者对端说的长度超过 `limit`（这时不读内容，调用方应当断开）。
 pub async fn read<R: AsyncRead + Unpin>(reader: &mut R, limit: usize) -> io::Result<Option<Vec<u8>>> {
-    let len = match reader.read_u32().await {
-        Ok(len) => usize::try_from(len).map_err(|_| too_long(usize::MAX, limit))?,
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error),
-    };
+    let mut header = [0; size_of::<u32>()];
+    // 一个字节也没有读到才是在两帧之间关的；读到一部分就断了是帧不完整。
+    let first = reader.read(&mut header).await?;
+    if first == 0 {
+        return Ok(None);
+    }
+    reader.read_exact(&mut header[first..]).await?;
+    let len = usize::try_from(u32::from_be_bytes(header)).map_err(|_| too_long(usize::MAX, limit))?;
     if len > limit {
         return Err(too_long(len, limit));
     }

@@ -4,6 +4,8 @@
 //!   `/var/run/i3t`（其它系统，Core 自己建，0755）。这个目录只有 Core 的账户（或者 root）能写，别人放不进同名的文件；
 //!   目录不是这样的就不用它，记一条错误。
 //! - 套接字文件本身 0666：谁能连由 Core 在握手时按对端身份决定。
+//! - 同一个状态目录只许一个 Core：监听之前锁上状态目录里的 `core.lock`（`flock`，进程没了锁就没了）。锁不上就是另一个
+//!   Core 在用；锁上了，残留的套接字文件就一定是死掉的 Core 留下的。两个 Core 同时起来时不会一个删掉另一个刚绑上的。
 //! - 对端身份：`peer_cred`（Linux 是 `SO_PEERCRED`，macOS 是 `getpeereid`）得到 uid 和主组，附加组按用户名用
 //!   `getgrouplist` 查。只有 `[local]` 里写了组时才查组：查组可能要问目录服务，慢。
 
@@ -35,6 +37,8 @@ pub(crate) struct Listener {
     path: PathBuf,
     /// 套接字文件的设备号和 inode：删之前确认它没有被换掉。
     file: (u64, u64),
+    /// 锁着的 `core.lock`，丢弃时（在删掉套接字文件之后）放开。
+    _lock: fs::File,
 }
 
 impl Listener {
@@ -46,6 +50,7 @@ impl Listener {
     pub(crate) fn bind(endpoint: &Endpoint) -> anyhow::Result<Self> {
         let path = endpoint.path();
         ensure!(!too_long(path), "本机接口的套接字路径 {} 超过系统允许的 {} 字节，请换一个短一些的状态目录", path.display(), SUN_PATH - 1);
+        let lock = lock_state_dir(endpoint.state_dir(), path)?;
         if endpoint.is_system()
             && let Some(dir) = path.parent()
         {
@@ -55,7 +60,7 @@ impl Listener {
         let listener = UnixListener::bind(path).with_context(|| format!("在 {} 上监听", path.display()))?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o666)).with_context(|| format!("设置 {} 的权限", path.display()))?;
         let meta = fs::symlink_metadata(path).with_context(|| format!("查看 {}", path.display()))?;
-        Ok(Self { listener, path: path.to_path_buf(), file: (meta.dev(), meta.ino()) })
+        Ok(Self { listener, path: path.to_path_buf(), file: (meta.dev(), meta.ino()), _lock: lock })
     }
 
     pub(crate) async fn accept(&self) -> io::Result<Stream> {
@@ -133,6 +138,32 @@ fn ensure_run_dir(dir: &Path) -> anyhow::Result<()> {
     );
     ensure!(meta.mode() & 0o022 == 0, "{} 别的账户能写（权限 {:o}），不在这里放本机接口的套接字", dir.display(), meta.mode() & 0o7777);
     Ok(())
+}
+
+/// 锁上状态目录里的 `core.lock`：只有它自己能读写，不跟随链接，执行别的程序时不带过去。锁不上是另一个 Core
+/// 在用这个状态目录（它的端点是 `endpoint`）。
+fn lock_state_dir(state_dir: &Path, endpoint: &Path) -> anyhow::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let path = state_dir.join("core.lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .with_context(|| format!("打开 {}", path.display()))?;
+    // SAFETY: `file` 开着，描述符有效；flock 不碰内存。
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Err(super::AlreadyServed(endpoint.display().to_string()).into());
+        }
+        return Err(error).with_context(|| format!("锁上 {}", path.display()));
+    }
+    Ok(file)
 }
 
 /// 删掉残留的套接字文件：确认它是套接字、没有人在听。
@@ -330,7 +361,8 @@ mod tests {
         let server = listener.accept().await.unwrap();
         assert_eq!(peer(&server).unwrap().0, effective_uid());
         drop((client, server));
-        assert!(Listener::bind(&endpoint).is_err(), "已经有人在听");
+        let second = Listener::bind(&endpoint).err().expect("已经有人在听");
+        assert!(second.is::<crate::local::AlreadyServed>(), "{second:#}");
         assert!(endpoint.path().exists(), "别人的不删");
         drop(listener);
         assert!(!endpoint.path().exists(), "丢弃时删掉");

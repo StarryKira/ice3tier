@@ -36,7 +36,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::config::{Change, Config, InvalidConfig, Setting};
+use crate::config::{Change, Config, InvalidConfig, LocalAccess, Setting};
 use crate::join::{self, JoinOptions, JoinRefusal};
 use crate::local::{self, Access, Account, Asked, Backend, LogHub, Refusal, Rpc};
 use crate::node::{self, Outcome, Source, Start, StopError, UpdateStartup};
@@ -98,8 +98,18 @@ pub async fn run(setup: Setup, shutdown: impl Future<Output = ()>) -> anyhow::Re
             None
         }
     };
-    let mut keeper =
-        Core { shared: Arc::clone(&shared), rpc, asked, runtime, on_config, join_token, verdict: None, failure: None, delay: FIRST_RETRY };
+    let mut keeper = Core {
+        shared: Arc::clone(&shared),
+        rpc,
+        asked,
+        runtime,
+        on_config,
+        join_token,
+        verdict: None,
+        local: None,
+        failure: None,
+        delay: FIRST_RETRY,
+    };
     tokio::pin!(shutdown);
     let outcome = keeper.keep(shutdown).await;
     tracing::info!("节点程序停止");
@@ -226,7 +236,11 @@ impl Backend for Front {
                 method::IDENTITY => value(&shared.identity().map_err(|error| internal(t, &format!("{error:#}")))?, t),
                 method::SETTINGS => value(&shared.settings().map_err(|error| internal(t, &format!("{error:#}")))?, t),
                 method::HOSTS => value(&shared.hosts().map_err(|error| internal(t, &format!("{error:#}")))?, t),
-                method::LOCAL_LIST => value(&shared.listed().map_err(|error| internal(t, &format!("{error:#}")))?, t),
+                method::LOCAL_LIST => {
+                    // 按名字找账户可能要问目录服务（LDAP 之类），慢：放到阻塞线程上，不卡住别的连接。
+                    let listed = tokio::task::spawn_blocking(move || shared.listed()).await.map_err(|error| internal(t, &error))?;
+                    value(&listed.map_err(|error| internal(t, &format!("{error:#}")))?, t)
+                }
                 _ => {
                     // 看护的循环不在了：Core 正在停止。
                     let gone = |method: &str| wrong_state(t, method, &CoreState::Stopping);
@@ -331,6 +345,8 @@ struct Core {
     join_token: Option<String>,
     /// controller 对这个节点的裁决（`revoked`、`rejected`）：重新加入、离开或者有人要它重试之前一直算数。
     verdict: Option<CoreState>,
+    /// 这一轮读到的 `[local]`，还没按名字找成账户（[`Core::resolve_access`]）。
+    local: Option<LocalAccess>,
     /// 节点上次为什么没起来；下一轮据此停在 `backoff`。
     failure: Option<String>,
     /// 下一次没起来时隔多久再试。
@@ -393,7 +409,9 @@ impl Core {
 
     async fn keep<S: Future<Output = ()>>(&mut self, mut shutdown: Shutdown<'_, S>) -> Outcome {
         loop {
-            let step = match self.plan() {
+            let plan = self.plan();
+            self.resolve_access().await;
+            let step = match plan {
                 Plan::Hold(held) => {
                     self.set_state(held.clone());
                     self.hold(&held, shutdown.as_mut()).await
@@ -417,7 +435,7 @@ impl Core {
             Err(error) => return Plan::Hold(self.unusable(&error)),
         };
         (self.on_config)(&config);
-        self.set_access(Access::resolve(&config.local));
+        self.local = Some(config.local.clone());
         // 节点要的三样：controller 的记录、它给的 netmap、节点密钥。缺一样就是没加入（密钥丢了的要重新加入）。
         let joined = match self.shared.source {
             Source::Controller => {
@@ -449,10 +467,20 @@ impl Core {
         }
     }
 
+    /// 按这一轮读到的 `[local]` 换上新的访问规则。按名字找账户可能要问目录服务（LDAP 之类），慢：放到阻塞线程上，
+    /// 本机 RPC 这期间照常答。
+    async fn resolve_access(&mut self) {
+        if let Some(local) = self.local.take() {
+            let access = tokio::task::spawn_blocking(move || Access::resolve(&local)).await.unwrap_or_default();
+            self.set_access(access);
+        }
+    }
+
     /// 节点起不来时停在哪个阶段：配置有误就等人修，别的过一会儿再试。
     fn unusable(&mut self, error: &anyhow::Error) -> CoreState {
         if error.chain().any(|cause| cause.is::<InvalidConfig>()) {
             // `[local]` 读不出来：只放 root、Core 自己的账户（Windows 上还有提权的管理员）进来。
+            self.local = None;
             self.set_access(Access::default());
             tracing::error!("配置文件有误，节点不启动；修正之后执行 i3t restart：{error:#}");
             return CoreState::ConfigError { message: format!("{error:#}"), path: self.shared.state.config_path().display().to_string() };
@@ -766,7 +794,7 @@ impl Core {
             },
             method::JOIN => self.join(asked, reply, &state, shutdown).await,
             method::LOCAL_ALLOW | method::LOCAL_DENY => {
-                answer(reply, self.change_access(&asked));
+                answer(reply, self.change_access(&asked).await);
                 Flow::Keep
             }
             other => {
@@ -867,7 +895,8 @@ impl Core {
     }
 
     /// `local.allow`、`local.deny`：改 `[local]`，改完立刻按新的来。已经连着的连接保持握手时定下的角色。
-    fn change_access(&self, asked: &Asked) -> Result<Value, Refusal> {
+    /// 按名字找账户放到阻塞线程上（见 [`Core::resolve_access`]）。
+    async fn change_access(&self, asked: &Asked) -> Result<Value, Refusal> {
         let t = asked.t;
         let path = self.shared.state.config_path();
         let account = |text: &str| text.parse::<Account>().map_err(|error| (ErrorCode::BadRequest, error.to_string()));
@@ -879,7 +908,8 @@ impl Core {
                 return Err((ErrorCode::BadRequest, t.rpc.listed_role.to_owned()));
             }
             // 写错的名字不写进去：写进去了也不起作用，还不容易看出来。
-            match local::resolve(&account) {
+            let looked_up = account.clone();
+            match tokio::task::spawn_blocking(move || local::resolve(&looked_up)).await.map_err(|error| internal(t, &error))? {
                 Ok(Some(_)) => {}
                 Ok(None) => return Err((ErrorCode::BadRequest, (t.rpc.unresolved)(&account.to_string()))),
                 Err(error) => return Err(internal(t, &error)),
@@ -892,7 +922,8 @@ impl Core {
             value(&LocalDenyResult { removed }, t)?
         };
         let config = Config::load(&path).with_context(|| "重读配置文件").map_err(failed)?;
-        self.set_access(Access::resolve(&config.local));
+        let access = tokio::task::spawn_blocking(move || Access::resolve(&config.local)).await.map_err(|error| internal(t, &error))?;
+        self.set_access(access);
         Ok(result)
     }
 }

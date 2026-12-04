@@ -2,7 +2,9 @@
 //! `i3t.log`），没有 journald。先输出最后几行；要接着看时隔一会儿看一次文件长了没有。
 //!
 //! 日志文件满了会被换掉（newsyslog 改名换新、Windows 的服务改名或者复制之后清空）：文件变得比读到的地方短时，
-//! 从新文件的开头接着读。
+//! 或者（Unix 上）路径指向的已经不是开着的那个文件时，从新文件的开头接着读。
+//!
+//! 输出被关掉（`| head`）不算出错。
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -14,8 +16,15 @@ const POLL: Duration = Duration::from_millis(500);
 /// 往回找行时一次读这么多。
 const CHUNK: u64 = 64 * 1024;
 
-/// 把 `path` 的最后 `lines` 行写到 `out`；`follow` 时接着写新的，直到出错（比如输出被关掉）。
+/// 把 `path` 的最后 `lines` 行写到 `out`；`follow` 时接着写新的，直到出错或者输出被关掉。
 pub(crate) fn tail(path: &Path, lines: usize, follow: bool, out: &mut impl Write) -> io::Result<()> {
+    match follow_file(path, lines, follow, out) {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        done => done,
+    }
+}
+
+fn follow_file(path: &Path, lines: usize, follow: bool, out: &mut impl Write) -> io::Result<()> {
     let mut file = File::open(path)?;
     let mut read = last_lines(&mut file, lines)?;
     read += io::copy(&mut file, out)?;
@@ -25,9 +34,10 @@ pub(crate) fn tail(path: &Path, lines: usize, follow: bool, out: &mut impl Write
     }
     loop {
         std::thread::sleep(POLL);
-        let Ok(now) = std::fs::metadata(path).map(|meta| meta.len()) else { continue };
-        if now < read {
-            // 换了一个新文件，或者被清空了。
+        let Ok(now) = std::fs::metadata(path) else { continue };
+        if now.len() < read || replaced(&file, &now) {
+            // 换了一个新文件，或者被清空了。旧文件里还没读到的先读完。
+            io::copy(&mut file, out)?;
             let Ok(new) = File::open(path) else { continue };
             file = new;
             read = 0;
@@ -38,6 +48,19 @@ pub(crate) fn tail(path: &Path, lines: usize, follow: bool, out: &mut impl Write
             out.flush()?;
         }
     }
+}
+
+/// 路径 `path`（元数据 `now`）指向的已经不是开着的 `file`：改了名、换了新的。
+#[cfg(unix)]
+fn replaced(file: &File, now: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().is_ok_and(|open| (open.dev(), open.ino()) != (now.dev(), now.ino()))
+}
+
+/// Windows 上稳定版的标准库给不出文件的编号：只看长短。日志满了才换，新文件从空的开始，比读到的地方短。
+#[cfg(not(unix))]
+fn replaced(_file: &File, _now: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// 把 `file` 移到最后 `lines` 行开头的地方，返回那个位置。最后一行没有换行符也算一行。
@@ -94,5 +117,39 @@ mod tests {
         assert_eq!(tail_of("\n\n\n", 2), "\n\n");
         let long: String = (0..20_000).map(|n| format!("line {n}\n")).collect();
         assert_eq!(tail_of(&long, 3), "line 19997\nline 19998\nline 19999\n", "跨过好几块往回找");
+    }
+
+    /// 写到一半被关掉的输出。
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_closed_output_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("i3t.log");
+        std::fs::write(&path, "a\nb\n").unwrap();
+        tail(&path, 10, true, &mut Closed).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_replaced_by_a_longer_one_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("i3t.log");
+        std::fs::write(&path, "old\n").unwrap();
+        let file = File::open(&path).unwrap();
+        assert!(!replaced(&file, &std::fs::metadata(&path).unwrap()));
+        std::fs::rename(&path, dir.path().join("i3t.log.0")).unwrap();
+        std::fs::write(&path, "a much longer new file\n").unwrap();
+        assert!(replaced(&file, &std::fs::metadata(&path).unwrap()), "新文件比读到的地方长也认得出");
     }
 }
