@@ -17,7 +17,9 @@ use i3t_model::local::{
 };
 use serde_json::Value;
 
-use crate::session::{Session, Target, describe, explain};
+use i3t_model::update::Version;
+
+use crate::session::{SERVICE_LOGS, Session, Target, describe, explain};
 use crate::texts::texts;
 use crate::{legacy, show};
 
@@ -38,13 +40,25 @@ const SETTLE_WAIT: Duration = Duration::from_secs(20);
 /// 节点自己停下（被吊销、出了错）到 Core 定下它在哪个阶段之间有一小段：`status` 正好问在这一段时最多等这么久。
 const BETWEEN_WAIT: Duration = Duration::from_secs(5);
 
-/// 连上 Core，给只有它做得了的命令用。没有人在听、状态目录里却有老节点的记录时，说正在运行的是老的节点。
+/// 最后一个没有本机 RPC 的版本。
+const LAST_WITHOUT_RPC: Version = Version::new(0, 1, 34);
+
+/// 连上 Core，给只有它做得了的命令用。没有人在听、老的状态接口却答了话时：它的版本没有本机 RPC 的，说正在运行的
+/// 是老的节点；有的（新的 Core 没能开出本机接口，老的接口照常开着）说本机接口没有开出来、去看日志。
 async fn open(target: &Target) -> anyhow::Result<Session> {
-    match target.connect().await? {
-        Some(session) => Ok(session),
-        None if legacy::status(target.state_dir()).await.is_ok_and(|live| live.is_some()) => Err(anyhow!(texts().core.old_node)),
-        None => Err(target.absent()),
+    if let Some(session) = target.connect().await? {
+        return Ok(session);
     }
+    match legacy::status(target.state_dir()).await {
+        Ok(Some(live)) if is_old(&live.version) => Err(anyhow!(texts().core.old_node)),
+        Ok(Some(live)) => Err(anyhow!((texts().core.no_interface)(&live.version, &target.endpoint().to_string(), SERVICE_LOGS))),
+        _ => Err(target.absent()),
+    }
+}
+
+/// 老的状态接口报的版本没有本机 RPC。读不懂的版本号当作老的：本机 RPC 之后的版本号都写得规矩。
+fn is_old(version: &str) -> bool {
+    version.parse::<Version>().map_or(true, |version| version <= LAST_WITHOUT_RPC)
 }
 
 /// `i3t status`：本机的配置、加入的网络，和节点现在的情况。
@@ -373,4 +387,18 @@ pub async fn local_list(target: &Target) -> anyhow::Result<ExitCode> {
     }
     println!("{}: {}", t.endpoint, target.endpoint());
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_old;
+
+    #[test]
+    fn only_versions_before_the_local_rpc_are_old_nodes() {
+        assert!(is_old("0.1.34"));
+        assert!(is_old("0.1.9"));
+        assert!(is_old("not a version"), "读不懂的版本号当作老的");
+        assert!(!is_old("0.1.35"));
+        assert!(!is_old("0.2.0-rc.1"));
+    }
 }

@@ -119,6 +119,8 @@ pub struct Core {
     pub unreadable: &'static str,
     /// 问到的是老的节点程序（只有状态接口）：它做不了这件事。
     pub old_node: &'static str,
+    /// 老的状态接口答了话、版本却是有本机 RPC 的：本机接口没有开出来。参数是版本、本机接口、看服务日志的命令。
+    pub no_interface: fn(&str, &str, &str) -> String,
     /// 经老的状态接口问到的结果前面说一句。
     pub via_old_interface: &'static str,
 
@@ -588,6 +590,9 @@ static ZH: Texts = Texts {
         timeout: "等待节点回答超时",
         unreadable: "无法解析节点返回的内容",
         old_node: "正在运行的是旧版本的节点程序，它只能回答 status、routes 和 ping。请等它更新，或者重启它",
+        no_interface: |version, endpoint, logs| {
+            format!("节点程序 {version} 在运行，本机接口 {endpoint} 却没有开出来。请查看它的日志（系统服务：{logs}）")
+        },
         via_old_interface: "（正在运行的是旧版本的节点程序，以下经它的状态接口查询）",
         starting: "节点正在启动，请稍后再试",
         down: "节点已停下（i3t down）。让它运行：i3t up",
@@ -923,6 +928,11 @@ static EN: Texts = Texts {
         timeout: "Timed out waiting for the node",
         unreadable: "Can't read what the node returned",
         old_node: "An older node is running; it only answers status, routes and ping. Wait for it to update, or restart it",
+        no_interface: |version, endpoint, logs| {
+            format!(
+                "Node {version} is running, but it couldn't open its local interface {endpoint}. Look at its log (for the service: {logs})"
+            )
+        },
         via_old_interface: "(An older node is running; asked through its status interface)",
         starting: "The node is starting; try again in a moment",
         down: "The node is down (i3t down). Bring it up: i3t up",
