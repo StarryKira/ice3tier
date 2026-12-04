@@ -39,8 +39,14 @@ use crate::texts::{Texts, texts_in};
 
 /// 同时最多这么多条连接（含还在握手的）。
 pub(crate) const MAX_CONNECTIONS: usize = 64;
-/// 同一个账户最多这么多条。
+/// 同一个账户最多这么多条。接受连接时就知道是谁的（Unix）从那时算起，不握手、占着名额的连接也算在它名下。
 pub(crate) const MAX_PER_ACCOUNT: usize = 16;
+/// 总数里留给 admin（root、Core 自己的账户……）的：别的账户占满了，管理员照样连得上。
+pub(crate) const RESERVED_FOR_ADMIN: usize = 8;
+/// 还不知道是谁的连接（Windows 上读到握手之前）最多这么多条：连上不握手的占满了它，已经连着的不受影响。
+pub(crate) const MAX_UNIDENTIFIED: usize = 16;
+/// 同时最多这么多条"连接太多"的拒绝在写；再多的直接断开，不再为它们开任务、等它们读。
+const MAX_REFUSING: usize = 8;
 /// 一条连接上最多这么多个还没写出去的应答（含正在做的调用）。
 const MAX_PENDING: usize = 32;
 /// 一条连接上最多这么多个订阅。
@@ -89,6 +95,26 @@ pub(crate) struct Server<B> {
     /// 日志的集散处；没有时不支持订阅 `log`。
     logs: Option<Arc<LogHub>>,
     counts: Arc<Counts>,
+    /// 正在写的"连接太多"的拒绝。
+    refusing: Arc<Semaphore>,
+}
+
+/// 接受连接时就知道的对端：Unix 上内核给的 uid（不用查账户数据库）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Caller {
+    /// 和握手之后的 [`Identity::key`] 一样。
+    pub(crate) key: String,
+    pub(crate) admin: bool,
+}
+
+/// 刚接受的连接怎么办。
+pub(crate) enum Admission {
+    /// 给它一个名额，交给 [`serve`]。
+    Admitted(Slot),
+    /// 满了：回 `busy`（[`refuse_busy`]）。
+    Busy(OwnedSemaphorePermit),
+    /// 满了，回 `busy` 的也太多了：直接断开。
+    Dropped,
 }
 
 /// 开着的连接数。
@@ -103,6 +129,30 @@ struct Counts {
 struct Open {
     total: usize,
     per_account: HashMap<String, usize>,
+    /// 还不知道是谁的。
+    unidentified: usize,
+}
+
+impl Open {
+    /// 记到 `account` 名下，`admin` 不是时不用留给 admin 的名额。`counted` 是这条连接已经算在总数里了。
+    fn enter(&mut self, account: &str, admin: bool, counted: bool) -> bool {
+        let others = self.total - usize::from(counted);
+        let count = self.per_account.get(account).copied().unwrap_or(0);
+        if others >= MAX_CONNECTIONS || (!admin && others >= MAX_CONNECTIONS - RESERVED_FOR_ADMIN) || count >= MAX_PER_ACCOUNT {
+            return false;
+        }
+        *self.per_account.entry(account.to_owned()).or_default() += 1;
+        true
+    }
+
+    fn leave(&mut self, account: &str) {
+        if let Some(count) = self.per_account.get_mut(account) {
+            *count -= 1;
+            if *count == 0 {
+                self.per_account.remove(account);
+            }
+        }
+    }
 }
 
 /// 一条连接占着的名额，丢弃时还回去。
@@ -112,15 +162,24 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
-    /// 记到 `account` 名下；这个账户已经有 [`MAX_PER_ACCOUNT`] 条时不行。
-    fn enter(&mut self, account: &str) -> bool {
+    /// 握手之后知道是谁了：记到它名下。接受时已经记过的（同一个账户）不再记；这个账户的连接已经到了上限，或者
+    /// 不是 admin 而总数只剩留给 admin 的了，不行。
+    fn enter(&mut self, who: &Identity) -> bool {
         let mut open = lock(&self.counts.open);
-        let count = open.per_account.entry(account.to_owned()).or_default();
-        if *count >= MAX_PER_ACCOUNT {
+        match self.account.take() {
+            Some(account) if account == who.key => {
+                self.account = Some(account);
+                return true;
+            }
+            Some(account) => open.leave(&account),
+            None => open.unidentified -= 1,
+        }
+        if !open.enter(&who.key, who.admin, true) {
+            // 还回去的时候按"不知道是谁"还。
+            open.unidentified += 1;
             return false;
         }
-        *count += 1;
-        self.account = Some(account.to_owned());
+        self.account = Some(who.key.clone());
         true
     }
 }
@@ -129,13 +188,9 @@ impl Drop for Slot {
     fn drop(&mut self) {
         let mut open = lock(&self.counts.open);
         open.total -= 1;
-        if let Some(account) = &self.account
-            && let Some(count) = open.per_account.get_mut(account)
-        {
-            *count -= 1;
-            if *count == 0 {
-                open.per_account.remove(account);
-            }
+        match &self.account {
+            Some(account) => open.leave(account),
+            None => open.unidentified -= 1,
         }
         let idle = open.total == 0;
         drop(open);
@@ -157,7 +212,16 @@ impl<B: Backend> Server<B> {
         supervisor: Option<Supervisor>,
         state: watch::Receiver<CoreState>,
     ) -> Self {
-        Self { backend, access: RwLock::new(access), version, supervisor, state, logs: None, counts: Arc::default() }
+        Self {
+            backend,
+            access: RwLock::new(access),
+            version,
+            supervisor,
+            state,
+            logs: None,
+            counts: Arc::default(),
+            refusing: Arc::new(Semaphore::new(MAX_REFUSING)),
+        }
     }
 
     /// 支持订阅 `log`，日志从 `logs` 来。
@@ -184,14 +248,28 @@ impl<B: Backend> Server<B> {
         caps.into_iter().map(str::to_owned).collect()
     }
 
-    /// 刚接受的连接占一个名额；已经有 [`MAX_CONNECTIONS`] 条时是 `None`。
-    pub(crate) fn admit(&self) -> Option<Slot> {
+    /// 刚接受的连接占一个名额。`caller` 是接受时就知道的对端（Unix），这时就按账户算：同一个账户最多
+    /// [`MAX_PER_ACCOUNT`] 条，不是 admin 的用不了留给 admin 的 [`RESERVED_FOR_ADMIN`] 条。不知道是谁的最多
+    /// [`MAX_UNIDENTIFIED`] 条。
+    pub(crate) fn admit(&self, caller: Option<&Caller>) -> Admission {
         let mut open = lock(&self.counts.open);
-        if open.total >= MAX_CONNECTIONS {
-            return None;
+        let admitted = match caller {
+            Some(caller) => open.enter(&caller.key, caller.admin, false),
+            None if open.total < MAX_CONNECTIONS && open.unidentified < MAX_UNIDENTIFIED => {
+                open.unidentified += 1;
+                true
+            }
+            None => false,
+        };
+        if admitted {
+            open.total += 1;
+            return Admission::Admitted(Slot { counts: Arc::clone(&self.counts), account: caller.map(|caller| caller.key.clone()) });
         }
-        open.total += 1;
-        Some(Slot { counts: Arc::clone(&self.counts), account: None })
+        drop(open);
+        match Arc::clone(&self.refusing).try_acquire_owned() {
+            Ok(permit) => Admission::Busy(permit),
+            Err(_) => Admission::Dropped,
+        }
     }
 
     /// 等所有连接结束，最多等 `within`。
@@ -217,18 +295,41 @@ impl<B: Backend> Server<B> {
     }
 }
 
-/// 服务一条连接，直到任何一方断开或者 Core 告别。`slot` 是 [`Server::admit`] 给的名额，没有时回 `busy` 后断开。
-pub(crate) async fn serve<B, S>(server: Arc<Server<B>>, mut stream: S, slot: Option<Slot>, identify: Identify<S>)
+/// 接受连接时就满了（[`Admission::Busy`]）：不等握手，回 `busy` 后断开。
+pub(crate) async fn refuse_busy<S: AsyncWrite + Unpin>(mut stream: S, _refusing: OwnedSemaphorePermit) {
+    tracing::debug!("本机接口：连接数已到上限，拒绝新连接");
+    refuse(&mut stream, ErrorCode::Busy, texts_in(i3t_lang::current()).rpc.busy.to_owned(), None).await;
+}
+
+/// 接受了的连接：按 [`Server::admit`] 的结果服务它、回 `busy`，或者直接断开。
+pub(crate) fn dispatch<B, S>(
+    server: &Arc<Server<B>>,
+    connections: &mut JoinSet<()>,
+    stream: S,
+    caller: Option<&Caller>,
+    identify: Identify<S>,
+) where
+    B: Backend,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    match server.admit(caller) {
+        Admission::Admitted(slot) => {
+            connections.spawn(serve(Arc::clone(server), stream, slot, identify));
+        }
+        Admission::Busy(permit) => {
+            connections.spawn(refuse_busy(stream, permit));
+        }
+        Admission::Dropped => tracing::debug!("本机接口：连接数已到上限，拒绝的也太多，直接断开"),
+    }
+}
+
+/// 服务一条连接，直到任何一方断开或者 Core 告别。`slot` 是 [`Server::admit`] 给的名额。
+pub(crate) async fn serve<B, S>(server: Arc<Server<B>>, mut stream: S, mut slot: Slot, identify: Identify<S>)
 where
     B: Backend,
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let system = texts_in(i3t_lang::current());
-    let Some(mut slot) = slot else {
-        tracing::debug!("本机接口：连接数已到上限 {MAX_CONNECTIONS}，拒绝新连接");
-        refuse(&mut stream, ErrorCode::Busy, system.rpc.busy.to_owned(), None).await;
-        return;
-    };
     let first = match tokio::time::timeout(Duration::from_secs(HELLO_TIMEOUT_SECS), frame::read(&mut stream, MAX_REQUEST_LEN)).await {
         Ok(Ok(Some(first))) => first,
         Ok(Ok(None)) => return,
@@ -246,29 +347,31 @@ where
         return;
     };
     let t = texts_in(hello.lang.as_deref().map_or_else(i3t_lang::current, Lang::from_tag));
+    // 客户端自己说的名字，谁都能写：进日志之前截短、去掉控制字符，免得一行日志被它写成好几行。
+    let client = printable(&hello.client);
     let wants_groups = server.wants_groups();
     let who = match identify(&stream, wants_groups).await {
         Ok(who) => who,
         // 发完握手就断开的客户端：系统已经说不出它是谁了。
         Err(error) if error.kind() == io::ErrorKind::NotConnected => return,
         Err(error) => {
-            tracing::warn!(%error, client = %hello.client, "本机接口：取不到对端的身份，拒绝连接");
+            tracing::warn!(%error, client = %client, "本机接口：取不到对端的身份，拒绝连接");
             refuse(&mut stream, ErrorCode::Internal, t.rpc.identity.to_owned(), None).await;
             return;
         }
     };
     let Some(role) = server.role_of(&who) else {
-        tracing::warn!(who = %who.display, client = %hello.client, "本机接口：拒绝了没有获准的账户（可用 i3t local allow 授权）");
+        tracing::warn!(who = %who.display, client = %client, "本机接口：拒绝了没有获准的账户（可用 i3t local allow 授权）");
         refuse(&mut stream, ErrorCode::Unauthorized, (t.rpc.unauthorized)(&who.display), None).await;
         return;
     };
     if hello.api != API {
-        tracing::info!(who = %who.display, client = %hello.client, api = hello.api, "本机接口：客户端的接口版本不兼容");
+        tracing::info!(who = %who.display, client = %client, api = hello.api, "本机接口：客户端的接口版本不兼容");
         refuse(&mut stream, ErrorCode::ApiMismatch, (t.rpc.api_mismatch)(hello.api, API), Some(API)).await;
         return;
     }
-    if !slot.enter(&who.key) {
-        tracing::info!(who = %who.display, "本机接口：这个账户的连接数已到上限 {MAX_PER_ACCOUNT}");
+    if !slot.enter(&who) {
+        tracing::info!(who = %who.display, "本机接口：这个账户的连接数已到上限 {MAX_PER_ACCOUNT}，或者只剩留给管理员的名额");
         refuse(&mut stream, ErrorCode::Busy, t.rpc.busy.to_owned(), None).await;
         return;
     }
@@ -285,7 +388,7 @@ where
     if frame::write(&mut stream, &welcome).await.is_err() {
         return;
     }
-    tracing::debug!(who = %who.display, ?role, client = %hello.client, "本机接口：已连接");
+    tracing::debug!(who = %who.display, ?role, client = %client, "本机接口：已连接");
 
     let (reader, writer) = tokio::io::split(stream);
     let session = Arc::new(Session {
@@ -325,6 +428,19 @@ where
         }
     }
     tracing::debug!(who = %session.who.display, "本机接口：连接结束");
+}
+
+/// 客户端名字最多记这么多个字符。
+const MAX_CLIENT_NAME: usize = 64;
+
+/// `text` 写进日志的样子：最多 [`MAX_CLIENT_NAME`] 个字符，控制字符（换行、终端的转义……）写成转义。
+fn printable(text: &str) -> String {
+    let mut shown: String =
+        text.chars().take(MAX_CLIENT_NAME).flat_map(|c| if c.is_control() { c.escape_default().collect() } else { vec![c] }).collect();
+    if text.chars().nth(MAX_CLIENT_NAME).is_some() {
+        shown.push('…');
+    }
+    shown
 }
 
 /// 这个阶段要不要向客户端告别：只有进程要退出时才要。节点在进程内重启（改了设置、刚加入……）时连接留着。

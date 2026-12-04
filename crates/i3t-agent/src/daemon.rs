@@ -39,7 +39,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::config::{Change, Config, InvalidConfig, Setting};
 use crate::join::{self, JoinOptions, JoinRefusal};
 use crate::local::{self, Access, Account, Asked, Backend, LogHub, Refusal, Rpc};
-use crate::node::{self, Outcome, Source, Start, StopError};
+use crate::node::{self, Outcome, Source, Start, StopError, UpdateStartup};
 use crate::ping;
 use crate::program::Program;
 use crate::runtime::Runtime;
@@ -63,7 +63,7 @@ pub struct Setup {
     pub program: Program,
     /// 谁在看护这个进程（退出之后谁把它拉起来），本机 RPC 告诉客户端；终端里运行时没有。
     pub supervisor: Option<Supervisor>,
-    /// `--join-token-file` 给的注册令牌：只在从没加入过时用它加入。
+    /// `--join-token-file` 给的注册令牌：只在从没加入过时用它加入。启动时已经加入过的话不用它，被吊销、离开之后也不用。
     pub join_token: Option<String>,
     /// 按工作线程数建节点的运行时。
     pub runtime: fn(usize) -> std::io::Result<tokio::runtime::Runtime>,
@@ -89,7 +89,7 @@ pub async fn run(setup: Setup, shutdown: impl Future<Output = ()>) -> anyhow::Re
     let (core, states) = watch::channel(CoreState::Starting);
     let (commands, asked) = mpsc::channel(16);
     let version = program.version.to_string();
-    let shared = Arc::new(Shared { state, source, program, core, live: Mutex::default(), commands });
+    let shared = Arc::new(Shared { state, source, program, core, live: Mutex::default(), commands, updates: Arc::default() });
     let rpc = match Rpc::start(&Endpoint::of(shared.state.path()), Front(Arc::clone(&shared)), version, supervisor, states, logs) {
         Ok(rpc) => Some(rpc),
         Err(error) if error.is::<local::AlreadyServed>() => return Err(error),
@@ -124,6 +124,8 @@ struct Shared {
     live: Mutex<Option<Live>>,
     /// 要改东西的调用交给看护的循环。
     commands: mpsc::Sender<Command>,
+    /// 更新的启动检查：一个进程做一次，节点在进程内重启时沿用。
+    updates: Arc<UpdateStartup>,
 }
 
 /// 运行着的节点：它自己，和它的运行时。问它的事在它的运行时上做，运行时没了就算没问到。
@@ -252,13 +254,21 @@ impl Shared {
         }
     }
 
+    /// 节点是谁、在哪个网络。读不出的部分（文件坏了：Core 这时停在 `backoff`，`status` 要说得出原因）记一条警告、
+    /// 当作没有，能读的照样给。
     fn identity(&self) -> anyhow::Result<Identity> {
-        let public_key = self.state.key()?.map(|key| key.public().to_string()).unwrap_or_default();
+        fn readable<T>(what: &str, read: anyhow::Result<Option<T>>) -> Option<T> {
+            read.unwrap_or_else(|error| {
+                tracing::warn!("读不出{what}：{error:#}");
+                None
+            })
+        }
+        let public_key = readable("节点密钥", self.state.key()).map(|key| key.public().to_string()).unwrap_or_default();
         let controller = match self.source {
-            Source::Controller => self.state.controller()?.map(|controller| controller.address),
+            Source::Controller => readable("controller 的记录", self.state.controller()).map(|controller| controller.address),
             Source::Static(_) => None,
         };
-        let Some(netmap) = self.netmap()? else { return Ok(Identity { public_key, ..Identity::default() }) };
+        let Some(netmap) = readable("netmap", self.netmap()) else { return Ok(Identity { public_key, controller, ..Identity::default() }) };
         Ok(Identity {
             public_key,
             controller,
@@ -408,12 +418,20 @@ impl Core {
         };
         (self.on_config)(&config);
         self.set_access(Access::resolve(&config.local));
+        // 节点要的三样：controller 的记录、它给的 netmap、节点密钥。缺一样就是没加入（密钥丢了的要重新加入）。
         let joined = match self.shared.source {
-            Source::Controller => state.controller().and_then(|controller| Ok(controller.is_some() && state.netmap()?.is_some())),
+            Source::Controller => {
+                state.controller().and_then(|controller| Ok(controller.is_some() && state.netmap()?.is_some() && state.key()?.is_some()))
+            }
             Source::Static(_) => Ok(true),
         };
         match joined {
-            Ok(true) => {}
+            Ok(true) => {
+                // 加入过的节点不用 `--join-token-file` 的令牌：以后被吊销、离开了，也不拿它自己加入回来。
+                if self.join_token.take().is_some() {
+                    tracing::info!("这个节点已经加入过网络，不用 --join-token-file 的令牌");
+                }
+            }
             Ok(false) => return Plan::Hold(CoreState::Unjoined),
             Err(error) => return Plan::Hold(self.backoff(format!("{error:#}"))),
         }
@@ -529,6 +547,10 @@ impl Core {
         let mut ready = Some(ready);
         let build = self.runtime;
         let ending = Arc::clone(&self.shared);
+        // 节点开始收拾了。它和"起来了"这两件事由节点的线程先后报，看护的循环却可能后看到"起来了"：拿着同一把锁做，
+        // 收拾之后到的"起来了"不再算数，不会把要没了的运行时放回去、把 `restarting` 改回 `running`。
+        let finishing = Arc::new(Mutex::new(false));
+        let finished_flag = Arc::clone(&finishing);
         let start = Start {
             state: self.shared.state.clone(),
             source: self.shared.source.clone(),
@@ -539,11 +561,15 @@ impl Core {
             }),
             ending: Box::new(move |outcome| {
                 // 节点要收拾了：不再问它；换了程序的话让客户端先知道进程要重新起来。
+                let mut finishing = lock(&finished_flag);
+                *finishing = true;
                 lock(&ending.live).take();
                 if matches!(outcome, Ok(Outcome::Restart)) {
                     ending.core.send_replace(CoreState::Restarting { reason: RestartReason::Update });
                 }
+                drop(finishing);
             }),
+            updates: Arc::clone(&self.shared.updates),
         };
         let spawned = std::thread::Builder::new().name("i3t-node".to_owned()).spawn(move || {
             let result = match build(threads) {
@@ -574,11 +600,15 @@ impl Core {
                 }
                 live = async { match ready.as_mut() { Some(ready) => ready.await.ok(), None => std::future::pending().await } } => {
                     ready = None;
-                    if let Some(live) = live {
+                    let finishing = lock(&finishing);
+                    if let Some(live) = live
+                        && !*finishing
+                    {
                         *lock(&self.shared.live) = Some(live);
                         since = Some(Instant::now());
                         self.set_state(CoreState::Running);
                     }
+                    drop(finishing);
                 }
                 result = &mut node.done => {
                     node.ended = true;
@@ -622,8 +652,9 @@ impl Core {
                 tracing::error!("{}", StopError::Rejected);
                 self.verdict = Some(CoreState::Rejected);
             }
-            // 缺的东西下一轮自己看得出来。
-            Some(StopError::NotJoined) => {}
+            // 看护的循环刚看过节点要的东西都在，节点却说缺：中间被删掉了。下一轮看得出来缺什么，可万一看的和节点读的
+            // 不一致，马上再起只会空转：按没起来处理，过一会儿再看。
+            Some(StopError::NotJoined) => self.failure = Some(format!("{error:#}")),
             // 配置有误的话下一轮读配置时会停在 `config_error`；别的过一会儿再试。
             None if error.chain().any(|cause| cause.is::<InvalidConfig>()) => {}
             None => self.failure = Some(format!("{error:#}")),
@@ -699,7 +730,9 @@ impl Core {
                     Flow::Keep
                 }
                 Ok(true) => {
-                    answer(reply, value(&SetResult { restarted: node.is_some() }, t));
+                    // 节点在运行的要重启；配置有误、退避着的这就按新的配置起来。别的阶段（没加入、停着……）下次起来时生效。
+                    let restarted = node.is_some() || matches!(state, CoreState::ConfigError { .. } | CoreState::Backoff { .. });
+                    answer(reply, value(&SetResult { restarted }, t));
                     self.restart(node, RestartReason::Settings).await
                 }
             },

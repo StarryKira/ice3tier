@@ -47,7 +47,7 @@ pub struct Config {
     retired_intercept: Option<Retired>,
     #[serde(default)]
     pub log: Log,
-    /// 本机 RPC 给哪些账户什么角色（`[local]`）。经 RPC 改不了这一节：RPC 不能改它自己的权限。
+    /// 本机 RPC 给哪些账户什么角色（`[local]`）。经 RPC 只有 admin 改得了它（`local.allow`、`local.deny`），`set` 改不了。
     #[serde(default)]
     pub local: LocalAccess,
 }
@@ -155,11 +155,11 @@ impl Config {
         {
             return Err(error).with_context(|| (texts().config_error)(path));
         }
-        fs::write(path, updated).with_context(|| (texts().write_config)(path))
+        crate::state::replace_config_file(path, updated.as_bytes()).with_context(|| (texts().write_config)(path))
     }
 
     /// 让 `account` 以 `role`（[`Role::Reader`] 或 [`Role::Operator`]）使用本机 RPC：写进 `[local]` 对应的那一列，
-    /// 从另一列里去掉。保留原有注释和排版，文件不存在时先写出模板。重启之后生效。
+    /// 从另一列里去掉。保留原有注释和排版，文件不存在时先写出模板。Core 改完马上按新的来。
     ///
     /// # Errors
     ///
@@ -181,7 +181,7 @@ impl Config {
         .map(|_| ())
     }
 
-    /// 不再让 `account` 使用本机 RPC：从 `[local]` 的两列里去掉。返回它原来在不在里面。重启之后生效。
+    /// 不再让 `account` 使用本机 RPC：从 `[local]` 的两列里去掉。返回它原来在不在里面。Core 改完马上按新的来。
     ///
     /// # Errors
     ///
@@ -220,7 +220,7 @@ impl Config {
         }
         let updated = document.to_string();
         Self::parse(&updated).with_context(|| (texts().config_error)(path))?;
-        fs::write(path, updated).with_context(|| (texts().write_config)(path))?;
+        crate::state::replace_config_file(path, updated.as_bytes()).with_context(|| (texts().write_config)(path))?;
         Ok(true)
     }
 

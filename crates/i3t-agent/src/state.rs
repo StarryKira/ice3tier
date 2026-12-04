@@ -309,10 +309,44 @@ impl StateDir {
             let mut file = create_owner_only(&temporary)?;
             file.write_all(bytes)?;
             file.sync_all()?;
+            drop(file);
             fs::rename(&temporary, &path)
         })();
         result.with_context(|| format!("写 {}", path.display()))
     }
+}
+
+/// 换掉配置文件 `path` 的内容：在同一个目录里先写一个临时文件、落盘，再改名盖过去。别的线程这时在读（节点起来时
+/// 读配置），或者写到一半断了电，看到的都是旧的或者新的一整份，不会是截断的、写了一半的。
+///
+/// 临时文件和新建的配置文件一样（[`create_config_file`]）；Unix 上换上原来那份的权限，有人改过的照旧。
+pub(crate) fn replace_config_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "配置文件的路径没有文件名"))?;
+    let mut temporary_name = name.to_os_string();
+    temporary_name.push(".tmp");
+    let temporary = path.with_file_name(temporary_name);
+    ensure_not_reparse_or_symlink(path)?;
+    ensure_not_reparse_or_symlink(&temporary)?;
+    match fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let mut file = create_config_file(&temporary)?;
+    let written = (|| {
+        #[cfg(unix)]
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = written.and_then(|()| fs::rename(&temporary, path)) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// 去掉末尾的分隔符和 `.`（根目录本身保留）：带着它们时系统会跟随最后一级的符号链接或重解析点，检查看到的

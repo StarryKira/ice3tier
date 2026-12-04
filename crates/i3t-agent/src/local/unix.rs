@@ -24,7 +24,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
 
 use super::access::{Account, Identity};
-use super::server::{self, Backend, Server};
+use super::server::{self, Backend, Caller, Server};
 
 /// Core 接受的一条连接。
 pub(crate) type Stream = UnixStream;
@@ -79,8 +79,9 @@ pub(crate) async fn accept<B: Backend>(listener: Listener, server: Arc<Server<B>
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok(stream) => {
-                    let slot = server.admit();
-                    connections.spawn(server::serve(Arc::clone(&server), stream, slot, Box::new(identify)));
+                    // 对端的 uid 这时就有（内核给的，不查账户数据库）：同一个账户占多少条、给 admin 留的名额，握手之前就算。
+                    let caller = peer(&stream).ok().map(|(uid, _)| Caller { key: format!("u:{uid}"), admin: is_admin(uid) });
+                    server::dispatch(&server, &mut connections, stream, caller.as_ref(), Box::new(identify));
                 }
                 Err(error) => {
                     // 比如打开的文件数到了上限：等一下再接，不要空转。
@@ -161,7 +162,12 @@ pub(crate) fn identity(uid: u32, gid: u32, groups: bool) -> Identity {
         }
     }
     let display = name.map_or_else(|| format!("uid {uid}"), |name| format!("{name} (uid {uid})"));
-    Identity { key: format!("u:{uid}"), display, principals, admin: uid == 0 || uid == effective_uid() }
+    Identity { key: format!("u:{uid}"), display, principals, admin: is_admin(uid) }
+}
+
+/// root 和 Core 自己的账户是 admin。
+fn is_admin(uid: u32) -> bool {
+    uid == 0 || uid == effective_uid()
 }
 
 /// `[local]` 里的一项解析成 `u:<uid>` 或者 `g:<gid>`。
@@ -231,27 +237,47 @@ fn gid_of(name: &str) -> io::Result<Option<u32>> {
 }
 
 /// 账户 `name`（主组 `gid`）所在的组，包括主组。
+///
+/// 缓冲区先用主组填满：系统没写到的位置（查到一半出了错、Linux 和 macOS 在缓冲区不够时各填多少不一样）读出来是
+/// 主组，本来就在里面，不会凭空多出一个组（比如全零时的 gid 0，那是 root 或 wheel）。不够时按系统说的个数加大重查，
+/// 最多查到 [`MOST`] 个。
 fn groups_of(name: &str, gid: u32) -> io::Result<Vec<u32>> {
-    const MOST: usize = 1024;
     let Some(name) = c_name(name) else { return Ok(vec![gid]) };
-    let mut groups = vec![0; MOST];
-    let mut count = libc::c_int::try_from(MOST).unwrap_or(libc::c_int::MAX);
-    #[cfg(target_vendor = "apple")]
-    // SAFETY: `name` 以 0 结尾；`groups` 有 `count` 项可写；系统只往 `groups` 和 `count` 里写。
-    let code = unsafe { libc::getgrouplist(name.as_ptr(), gid.cast_signed(), groups.as_mut_ptr(), &raw mut count) };
-    #[cfg(not(target_vendor = "apple"))]
-    // SAFETY: 同上。
-    let code = unsafe { libc::getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &raw mut count) };
-    if code < 0 {
-        // 超过上限：用查到的这些。
-        tracing::debug!(name = %name.to_string_lossy(), "账户所在的组超过 {MOST} 个，只看前 {MOST} 个");
-        count = libc::c_int::try_from(MOST).unwrap_or(libc::c_int::MAX);
+    let mut size = 64;
+    loop {
+        let mut count = libc::c_int::try_from(size).unwrap_or(libc::c_int::MAX);
+        #[cfg(target_vendor = "apple")]
+        let (code, groups) = {
+            let mut groups = vec![gid.cast_signed(); size];
+            // SAFETY: `name` 以 0 结尾；`groups` 有 `count` 项可写；系统只往 `groups` 和 `count` 里写。
+            let code = unsafe { libc::getgrouplist(name.as_ptr(), gid.cast_signed(), groups.as_mut_ptr(), &raw mut count) };
+            (code, groups.into_iter().map(i32::cast_unsigned).collect::<Vec<_>>())
+        };
+        #[cfg(not(target_vendor = "apple"))]
+        let (code, groups) = {
+            let mut groups = vec![gid; size];
+            // SAFETY: 同上。
+            let code = unsafe { libc::getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &raw mut count) };
+            (code, groups)
+        };
+        let reported = usize::try_from(count).unwrap_or(0);
+        if code >= 0 {
+            let mut groups = groups;
+            groups.truncate(reported.min(size));
+            return Ok(groups);
+        }
+        if size >= MOST {
+            // 超过上限：用查到的这些（没写到的位置是主组）。
+            tracing::debug!(name = %name.to_string_lossy(), "账户所在的组超过 {MOST} 个，只看前 {MOST} 个");
+            return Ok(groups);
+        }
+        // glibc 把 `count` 改成要的个数；macOS 不改。
+        size = reported.clamp(size * 2, MOST);
     }
-    groups.truncate(usize::try_from(count).unwrap_or(0).min(MOST));
-    #[cfg(target_vendor = "apple")]
-    let groups = groups.into_iter().map(i32::cast_unsigned).collect();
-    Ok(groups)
 }
+
+/// 最多看一个账户所在的这么多个组。
+const MOST: usize = 1024;
 
 #[cfg(test)]
 mod tests {
@@ -273,6 +299,24 @@ mod tests {
         assert!(who.display.contains(&name));
         assert!(who.principals.contains(&format!("g:{gid}")));
         assert!(!identity(me, gid, false).display.contains(&name), "不查组时也不查名字");
+    }
+
+    #[test]
+    fn the_groups_of_an_account_are_the_ones_the_system_lists() {
+        let me = effective_uid();
+        let name = user_name(me).unwrap().expect("跑测试的账户有名字");
+        // SAFETY: getegid 不会失败，不碰内存。
+        let gid = unsafe { libc::getegid() };
+        let groups = groups_of(&name, gid).unwrap();
+        assert!(groups.contains(&gid), "主组在里面");
+        // 跑测试的账户是 root 时才在 0 号组里：多出来的 0 是没写到的位置。
+        if me != 0 && gid != 0 {
+            let listed = std::process::Command::new("id").arg("-G").arg(&name).output().unwrap();
+            let listed: Vec<u32> = String::from_utf8_lossy(&listed.stdout).split_whitespace().filter_map(|id| id.parse().ok()).collect();
+            assert_eq!(groups.contains(&0), listed.contains(&0), "{groups:?} 对 {listed:?}");
+        }
+        // 写不成 C 字符串的名字只有主组。
+        assert_eq!(groups_of("bad\0name", 7).unwrap(), vec![7]);
     }
 
     #[tokio::test]
