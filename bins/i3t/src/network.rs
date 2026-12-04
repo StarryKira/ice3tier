@@ -1,4 +1,5 @@
-//! 虚拟网卡在本机的几个命令：`i3t network status`、`i3t network cleanup`、`i3t set network|firewall off` 之后的清理、`i3t hosts`。
+//! 虚拟网卡在本机的几个命令：`i3t network status`、`i3t network cleanup`、`i3t hosts`。它们看的、改的是这台机器：
+//! 网卡、防火墙规则、hosts 文件。节点那一半（它报的网卡状态、网络里的名字）经本机 RPC 问来。
 //!
 //! 虚拟网卡的创建与移除由运行中的节点负责（`i3t_agent::vnet`）；本模块仅查询系统当前状态，并在节点未运行时清理残留防火墙规则。
 //! `i3t hosts --apply` 写入 hosts 文件的条目区块不会随虚拟网卡一并移除，需由管理员显式运行 `i3t hosts --remove` 移除。
@@ -7,18 +8,19 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
-use i3t_agent::state::StateDir;
-use i3t_agent::status::LiveStatus;
-use i3t_agent::vnet::{devices, names_of, present_devices};
+use i3t_agent::vnet::{devices, present_devices};
+use i3t_cli::texts::texts;
+use i3t_cli::{Target, commands, show};
 use i3t_lang::table::Fields;
 use i3t_model::control::{VnetCause, VnetState};
+use i3t_model::local::LiveStatus;
 use i3t_vnet::device::Platform;
 use i3t_vnet::machine::{Machine, Shell, missing_privilege};
-use i3t_vnet::names::{hosts_block, remove_hosts_block, replace_hosts_block};
+use i3t_vnet::names::{remove_hosts_block, replace_hosts_block};
 use i3t_vnet::{CommandError, Program, Survey, legacy, setup};
+use ipnet::Ipv4Net;
 
 use crate::HostsAction;
-use crate::texts::texts;
 
 /// 这台机器的 hosts 文件。
 fn hosts_file() -> PathBuf {
@@ -79,27 +81,15 @@ fn cleanup_with(machine: &mut impl Machine, platform: Platform, present: &[Strin
     }
 }
 
-/// 在 `i3t set network off` 或 `i3t set firewall off` 写入配置后执行：若节点未运行，立即清理残留规则。
-/// 若节点正在运行，则由其在停止时或下次启动检测到开关关闭时清理。
-pub(crate) fn after_switch_off(running: bool) {
-    if running || missing_privilege().is_some() {
-        return;
-    }
-    let t = &texts().network;
-    // 本节点没在运行，可这台机器上可能还跑着进别的网络的节点程序：它们的网卡在，规则不拆。
-    match setup::remove_leftovers(&mut Shell, Platform::CURRENT, &present_devices()) {
-        Ok(0) => {}
-        Ok(count) => println!("{}", (t.leftover_removed)(count)),
-        Err(_) => println!("{}", t.leftover_remove_failed),
-    }
-    if Platform::CURRENT == Platform::Linux
-        && let Ok(found) = legacy::Leftover::find(&mut Shell)
-        && !found.is_empty()
-        && found.remove(&mut Shell).is_err()
+/// 卸载时：`i3t hosts --apply` 写进 hosts 文件的区块还在就去掉它，去掉了说一声。没有、读写不了都不说。
+pub(crate) fn forget_names() {
+    let path = hosts_file();
+    let Ok(existing) = fs::read_to_string(&path) else { return };
+    if let Some(rest) = remove_hosts_block(&existing)
+        && fs::write(&path, rest).is_ok()
     {
-        println!("{}", t.leftover_remove_failed);
+        println!("{}", (texts().network.hosts_removed)(&path.display().to_string()));
     }
-    names_left_behind();
 }
 
 /// 检测到 `i3t hosts --apply` 写入的完整区块时，提示移除命令。读取 `hosts` 文件失败时跳过检查。
@@ -111,14 +101,14 @@ fn names_left_behind() {
 }
 
 /// `i3t network status` 显示运行中节点报告的虚拟网卡状态，以及在本机检测到的相关资源。
-pub(crate) fn status(state: &StateDir, live: Option<&LiveStatus>) {
+/// `cidr` 是加入的网络的地址段（没有加入时没有），`live` 是节点现在的样子（没有在运行时没有）。
+pub(crate) fn status(cidr: Option<Ipv4Net>, live: Option<&LiveStatus>) {
     let t = &texts().network;
     let lang = i3t_lang::current();
     if let Some(report) = live.and_then(|live| live.vnet.as_ref()) {
-        println!("{}", lang.labelled(texts().ui.vnet, &crate::show::vnet_line(report)));
+        println!("{}", lang.labelled(texts().ui.vnet, &show::vnet_line(report)));
     }
     let mut fields = Fields::new(2);
-    let cidr = state.netmap().ok().flatten().map(|netmap| netmap.network.cidr);
     let found_devices = devices(cidr);
     for (name, address) in &found_devices {
         fields.add(t.device, format!("{name} {address}"));
@@ -148,13 +138,13 @@ pub(crate) fn status(state: &StateDir, live: Option<&LiveStatus>) {
         fields.add(t.guard_rule, note);
     }
     match &survey.accept {
+        // 内核里没有 iptables 的 INPUT 链：没有 ufw 等经它填的规则需要抢在前面，节点不加这条规则，并非添加失败（与节点状态的判断一致）。
+        _ if survey.accept_not_needed() => fields.add(t.accept_rule, t.accept_not_needed),
         Ok(rules) => {
             for rule in rules {
                 fields.add(t.accept_rule, (t.accept_at)(&rule.device, rule.position));
             }
         }
-        // 未安装 iptables 时不存在 ufw 等经其注入的 INPUT 链规则需要前置放行，因此节点无需添加此规则，并非添加失败。
-        Err(CommandError::Missing(Program::Iptables)) => fields.add(t.accept_rule, t.accept_not_needed),
         Err(error) => fields.add(t.accept_rule, unreadable(error)),
     }
     let legacy = (platform == Platform::Linux).then(|| legacy::Leftover::find(&mut Shell).ok()).flatten().filter(|found| !found.is_empty());
@@ -178,7 +168,7 @@ pub(crate) fn status(state: &StateDir, live: Option<&LiveStatus>) {
 
 /// 防冒充检查项除已安装的 nftables 表与 raw 规则外的补充说明。
 ///
-/// 存在 nft 时防冒充规则位于对应的 nftables 表中，raw 表仅可能含迁移前残留项，因此 raw 表不可读时无需提示。
+/// 存在 nft 时防冒充规则通常位于对应的 nftables 表中（nft 装不上表时才在 raw 表，读得到的 raw 规则上面已逐条列出），因此 raw 表不可读时无需提示。
 /// 无 nft 时回退检查 raw 表规则：若 nft 与 iptables 均缺失则提示缺少 nft（与节点状态保持一致）；若 raw 表无对应规则或内核无 raw 表则说明均未安装。
 fn guard_note(survey: &Survey) -> Option<String> {
     let t = &texts().network;
@@ -191,12 +181,9 @@ fn guard_note(survey: &Survey) -> Option<String> {
     }
 }
 
-/// 格式化检查项读取失败时的提示文本。若系统未安装对应工具则直接说明工具缺失，不归因于权限不足。
+/// 格式化检查项读取失败时的提示文本。若系统未安装对应工具、或者它说要读的表不存在，则直接写它的原话，不归因于权限不足。
 fn unreadable(error: &CommandError) -> String {
-    match error {
-        CommandError::Missing(_) => said(error),
-        CommandError::Failed { .. } | CommandError::Io { .. } => (texts().network.unreadable)(&said(error)),
-    }
+    if error.means_absent() { said(error) } else { (texts().network.unreadable)(&said(error)) }
 }
 
 fn said(error: &CommandError) -> String {
@@ -208,8 +195,9 @@ fn said(error: &CommandError) -> String {
     }
 }
 
-/// 根据最近保存的 `netmap` 生成 hosts 条目区块。应用时替换完整的旧区块或追加新区块，移除时仅处理完整区块。
-pub(crate) fn hosts(state: &StateDir, action: HostsAction) -> anyhow::Result<()> {
+/// 网络里各个节点的 hosts 条目区块，问节点程序要。应用时替换完整的旧区块或追加新区块，移除时仅处理完整区块。
+/// 写 hosts 文件要 root 或管理员；问条目只要是节点程序认的账户（root 和管理员总是）。
+pub(crate) fn hosts(target: &Target, action: HostsAction) -> anyhow::Result<()> {
     let t = &texts().network;
     let path = hosts_file();
     let shown = path.display().to_string();
@@ -226,16 +214,16 @@ pub(crate) fn hosts(state: &StateDir, action: HostsAction) -> anyhow::Result<()>
         }
         return Ok(());
     }
-    let netmap = state.netmap()?.context(texts().ui.not_joined)?;
-    let names = names_of(&netmap);
-    let block = hosts_block(&names);
+    let block = crate::current_thread()?.block_on(commands::hosts_block(target))?;
     if action == HostsAction::Print {
         print!("{block}");
         return Ok(());
     }
     let existing = fs::read_to_string(&path).with_context(failed)?;
     fs::write(&path, replace_hosts_block(&existing, &block)).with_context(failed)?;
-    println!("{}", (t.hosts_written)(names.len(), &shown));
+    // 区块里除了起止标记，一行一个名字。
+    let names = block.lines().filter(|line| !line.trim_start().starts_with('#') && !line.trim().is_empty()).count();
+    println!("{}", (t.hosts_written)(names, &shown));
     Ok(())
 }
 
@@ -246,7 +234,7 @@ mod tests {
     use super::*;
 
     fn survey(tables: Result<Vec<String>, CommandError>, guard_rules: Result<Vec<GuardRule>, CommandError>) -> Survey {
-        Survey { tables, accept: Ok(Vec::new()), guard_rules }
+        Survey { tables, accept: Ok(Vec::new()), guard_rules, no_filter_table: false }
     }
 
     #[test]
@@ -274,6 +262,14 @@ mod tests {
         );
         let denied = refused("iptables v1.8.9 (legacy): can't initialize iptables table `raw': Permission denied (you must be root)");
         assert_eq!(guard_note(&survey(no_nft(), Err(denied.clone()))), Some(unreadable(&denied)));
+        assert_eq!(unreadable(&denied), (t.unreadable)(&said(&denied)));
+    }
+
+    #[test]
+    fn a_table_that_does_not_exist_is_not_blamed_on_missing_root() {
+        let detail = "iptables v1.8.9 (legacy): can't initialize iptables table `filter': Table does not exist (do you need to insmod?)";
+        let no_filter_table = CommandError::Failed { program: Program::Iptables, status: Some(3), detail: detail.into() };
+        assert_eq!(unreadable(&no_filter_table), detail);
     }
 
     #[test]

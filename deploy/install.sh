@@ -121,11 +121,18 @@ cleanup_work() {
 
 # 1 while this script has stopped a controller service that was up, and has not started it again yet.
 CONTROLLER_STOPPED=0
+# A root-owned copy of the node program that `i3t service install` runs from when the temporary directory is mounted
+# noexec; removed on the way out.
+SEED_STAGE=""
 
 on_exit() {
     if [ "$CONTROLLER_STOPPED" -eq 1 ]; then
         CONTROLLER_STOPPED=0
         ${SUDO:-} systemctl start i3t-controller 2>/dev/null || true
+    fi
+    if [ -n "$SEED_STAGE" ]; then
+        ${SUDO:-} rm -f "$SEED_STAGE" 2>/dev/null || true
+        SEED_STAGE=""
     fi
     cleanup_work
 }
@@ -707,21 +714,6 @@ sh_as_user() {
     fi
 }
 
-# Install the self-updating binary into the i3t-owned bin directory AS user i3t, so root never writes into an
-# unprivileged-owned directory (preventing symlink-following hazards during upgrades).
-install_binary_as_i3t() {
-    _ia_src="$1"
-    _ia_dest="$2"
-    _ia_dir=$(dirname "$_ia_dest")
-    _ia_base=$(basename "$_ia_dest")
-    if $SUDO test -L "$_ia_dir" || $SUDO test -L "$_ia_dest"; then
-        die "refusing to install through symbolic link: ${_ia_dest}"
-    fi
-    # shellcheck disable=SC2016
-    sh_as_user i3t 'dir=$1; base=$2; src=$3; dest=$4; stage=$(mktemp "$dir/.$base.install.XXXXXX") || exit 1; if cp "$src" "$stage" && chmod 0755 "$stage" && mv -f "$stage" "$dest"; then exit 0; else rm -f "$stage"; exit 1; fi' \
-        "$_ia_dir" "$_ia_base" "$_ia_src" "$_ia_dest"
-}
-
 nologin_shell() {
     for s in /usr/sbin/nologin /sbin/nologin /bin/false; do
         if [ -x "$s" ]; then
@@ -752,96 +744,6 @@ ensure_system_user() {
             die "cannot create system user ${user}: neither useradd nor adduser found"
         fi
     fi
-}
-
-is_mount_noexec() {
-    target="$1"
-    if command -v findmnt >/dev/null 2>&1; then
-        opts=$(findmnt -n -o OPTIONS --target "$target" 2>/dev/null || true)
-        case ",${opts}," in
-            *,noexec,*) return 0 ;;
-        esac
-    fi
-    return 1
-}
-
-relabel_selinux_bin() {
-    dir="$1"
-    if $SUDO test -L "$dir"; then
-        die "refusing to relabel symbolic link: ${dir}"
-    fi
-    if command -v getenforce >/dev/null 2>&1; then
-        state=$(getenforce 2>/dev/null || true)
-        if [ "$state" = "Enforcing" ] || [ "$state" = "Permissive" ]; then
-            if command -v semanage >/dev/null 2>&1 && command -v restorecon >/dev/null 2>&1; then
-                $SUDO semanage fcontext -a -t bin_t "${dir}(/.*)?" 2>/dev/null ||
-                    $SUDO semanage fcontext -m -t bin_t "${dir}(/.*)?" 2>/dev/null || true
-                $SUDO restorecon -RF "$dir" 2>/dev/null || true
-            elif command -v chcon >/dev/null 2>&1; then
-                $SUDO chcon -hR -t bin_t "$dir" 2>/dev/null || true
-            else
-                warn "SELinux is ${state} and semanage/chcon were not found; label ${dir} as bin_t if systemd fails with 203/EXEC"
-            fi
-        fi
-    fi
-}
-
-write_node_service() {
-    cat <<'EOF' > "$1"
-[Unit]
-Description=ice3tier node
-# 更新失败回退时会连续重启几次，不能被 systemd 默认的启动次数限制（10 秒内 5 次）拦住。
-StartLimitIntervalSec=0
-Documentation=https://github.com/fuqiuluo/ice3tier
-After=network-online.target systemd-resolved.service
-Wants=network-online.target
-
-[Service]
-# 程序放在状态目录里，服务账号对它可写，节点自己更新时不需要提权。
-# 一键部署（建用户、装程序与命令行包装脚本、polkit 规则、SELinux）见 deploy/install.sh。
-ExecStart=/var/lib/i3t/bin/i3t run
-# 进程被 SIGKILL 或 OOM 杀掉时，内核会收回 TUN 网卡，但防火墙规则还在；在这里立刻拆掉孤儿规则，不留到下次启动。
-# 加上 "-" 前缀：即使去掉了下面的能力或者程序是旧版本，也不影响服务正常停止和重启。
-ExecStopPost=-/var/lib/i3t/bin/i3t network cleanup
-Environment=I3T_STATE_DIR=/var/lib/i3t
-User=i3t
-Group=i3t
-StateDirectory=i3t
-StateDirectoryMode=0700
-Restart=always
-RestartSec=2
-# 节点自己更新：换好程序文件之后以 75 退出，意思是"请重启我"。它不是出错，所以不算失败；
-# 就算以后有人把上面的 Restart= 改成 on-failure，这个退出码也照样重启，更新才不会停在半路。
-SuccessExitStatus=75
-RestartForceExitStatus=75
-# 配置文件有错、还没有加入网络，或者被 controller 吊销、拒绝时以 78（EX_CONFIG）退出：重启也救不了，直接停下。
-RestartPreventExitStatus=78
-LimitNOFILE=1048576
-
-# 虚拟网卡（默认打开）要的能力，以 i3t 用户运行时由 systemd 给：CAP_NET_ADMIN 建网卡、配地址和路由、
-# 加两条防火墙规则（执行的 iptables、nft 带着它）；CAP_NET_RAW 是老的 xtables 后端的 iptables 要的；CAP_NET_BIND_SERVICE
-# 是名字服务的 53 端口（本节点虚拟 IP 上）。NoNewPrivileges=yes 不影响 ambient 的能力。
-# 让 systemd-resolved 接受非 root 进程的 DNS 设置，还要安装 deploy/polkit/50-i3t-resolved.rules。
-# 不要虚拟网卡的机器：i3t set network off，删掉 AmbientCapabilities=，并把 CapabilityBoundingSet= 留空。
-# 只有这几项能力：节点进程不是 root，碰不了别的。
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
-# 老的 xtables 后端的 iptables 要一个锁文件，默认在 /run 下，ProtectSystem=strict 时 /run 不能写：放到服务自己的运行目录里。
-RuntimeDirectory=i3t
-Environment=XTABLES_LOCKFILE=/run/i3t/xtables.lock
-
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-ProtectKernelTunables=yes
-ProtectControlGroups=yes
-RestrictSUIDSGID=yes
-LockPersonality=yes
-
-[Install]
-WantedBy=multi-user.target
-EOF
 }
 
 write_controller_service() {
@@ -891,282 +793,6 @@ WantedBy=multi-user.target
 EOF
 }
 
-write_polkit_rule() {
-    cat <<'EOF' > "$1"
-// 虚拟网卡的名字：让以 i3t 用户跑的节点（deploy/systemd/i3t.service）设置 systemd-resolved。
-// systemd-resolved 按 polkit 决定一个不是 root 的进程能不能改网卡的 DNS，不认 CAP_NET_ADMIN；没有这条规则时，
-// 名字服务的状态是 failed（resolvectl 说 Access denied 或 Interactive authentication required），按虚拟 IP 照常可用。
-// 装上（要有 polkit，立刻生效，不用重启）：
-//
-//   sudo install -D -m 0644 50-i3t-resolved.rules /etc/polkit-1/rules.d/50-i3t-resolved.rules
-//   sudo systemctl restart i3t
-//
-// 代价：这四个动作不分网卡，i3t 用户因此能改这台机器上任何一块网卡的 DNS 设置，不只是它自己的虚拟网卡 i3t0。
-// 不想给的话不装，名字用 sudo i3t hosts --apply 写进 /etc/hosts。
-polkit.addRule(function(action, subject) {
-    var allowed = [
-        "org.freedesktop.resolve1.set-dns-servers",
-        "org.freedesktop.resolve1.set-domains",
-        "org.freedesktop.resolve1.set-default-route",
-        "org.freedesktop.resolve1.revert"
-    ];
-    if (subject.user == "i3t" && allowed.indexOf(action.id) >= 0) {
-        return polkit.Result.YES;
-    }
-});
-EOF
-}
-
-# The node on macOS: a launchd daemon running as root (the adapter needs it). launchd cannot be told to leave one exit
-# status alone the way systemd's RestartPreventExitStatus=78 does, so a node that cannot start retries every 10 s.
-write_launchd_plist() {
-    cat <<EOF > "$1"
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>${LAUNCHD_LABEL}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>${NODE_BIN_DIR}/i3t</string>
-        <string>run</string>
-    </array>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>I3T_STATE_DIR</key>
-        <string>${STATE_DIR}</string>
-    </dict>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <dict>
-        <key>SuccessfulExit</key>
-        <false/>
-    </dict>
-    <key>ThrottleInterval</key>
-    <integer>10</integer>
-    <key>StandardOutPath</key>
-    <string>${LAUNCHD_LOG}</string>
-    <key>StandardErrorPath</key>
-    <string>${LAUNCHD_LOG}</string>
-</dict>
-</plist>
-EOF
-}
-
-# The `i3t` command for service installs (systemd or launchd): runs the self-updating program in the state directory
-# as the unprivileged service user, while privileged / custom-state-dir commands run the root-owned immutable binary.
-write_cli_wrapper() {
-    dest="$1"
-    service="$2"
-    bin_dir="$3"
-    root_bin="$4"
-    cat <<EOF > "$dest"
-#!/bin/sh
-# Installed by ice3tier's deploy/install.sh. Runs the self-updating program at ${bin_dir}/i3t as the service user.
-# On systemd installs, root NEVER executes the i3t-writable binary: privileged subcommands (hosts/tune/network) and
-# custom --state-dir invocations run the root-owned immutable binary at ${root_bin}.
-set -eu
-
-BIN="${bin_dir}/i3t"
-ROOT_BIN="${root_bin}"
-STATE="${STATE_DIR}"
-SERVICE="${service}"
-LABEL="${LAUNCHD_LABEL}"
-PLIST="${LAUNCHD_PLIST}"
-EOF
-    cat <<'EOF' >> "$dest"
-
-PATH="${PATH:+${PATH}:}/usr/sbin:/sbin"
-export PATH
-
-sub=""
-info=0
-# --state-dir wins over I3T_STATE_DIR, as it does in the program.
-dir="${I3T_STATE_DIR:-}"
-skip_next=0
-for arg in "$@"; do
-    if [ "$skip_next" -eq 1 ]; then
-        dir="$arg"
-        skip_next=0
-        continue
-    fi
-    case "$arg" in
-        --state-dir)
-            skip_next=1
-            ;;
-        --state-dir=*)
-            dir="${arg#*=}"
-            ;;
-        -h | --help | -V | --version)
-            info=1
-            ;;
-        -*)
-            ;;
-        *)
-            if [ -z "$sub" ]; then
-                sub="$arg"
-            fi
-            ;;
-    esac
-done
-
-# The directory a path names, with links and trailing slashes resolved; the path itself when it cannot be entered.
-real_dir() {
-    (CDPATH='' cd -- "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
-}
-
-custom_dir=0
-if [ -n "$dir" ] && [ "$(real_dir "$dir")" != "$(real_dir "$STATE")" ]; then
-    custom_dir=1
-fi
-
-exec_root_bin() {
-    if [ -L "$ROOT_BIN" ] || [ ! -f "$ROOT_BIN" ] || [ ! -x "$ROOT_BIN" ]; then
-        printf 'i3t: program not found at %s\n' "$ROOT_BIN" >&2
-        exit 1
-    fi
-    exec "$ROOT_BIN" "$@"
-}
-
-if [ "$SERVICE" = "systemd" ]; then
-    # Never execute the i3t-writable binary as root: privileged subcommands and custom --state-dir invocations
-    # always run the root-owned immutable binary.
-    case "$sub" in
-        hosts | tune | network)
-            exec_root_bin "$@"
-            ;;
-    esac
-    if [ "$custom_dir" -eq 1 ]; then
-        exec_root_bin "$@"
-    fi
-    if [ "$(id -u)" -ne 0 ] && [ ! -x "$BIN" ]; then
-        if [ -z "$sub" ]; then
-            exec_root_bin "$@"
-        fi
-        printf 'i3t: cannot run %s as this user (try: sudo i3t ...)\n' "$BIN" >&2
-        exit 1
-    fi
-    if [ ! -x "$BIN" ]; then
-        printf 'i3t: program not found at %s\n' "$BIN" >&2
-        exit 1
-    fi
-else
-    if [ ! -x "$BIN" ]; then
-        if [ "$(id -u)" -ne 0 ]; then
-            printf 'i3t: cannot run %s as this user (try: sudo i3t ...)\n' "$BIN" >&2
-            exit 1
-        fi
-        printf 'i3t: program not found at %s\n' "$BIN" >&2
-        exit 1
-    fi
-    case "$sub" in
-        hosts | tune | network | "")
-            exec "$BIN" "$@"
-            ;;
-    esac
-fi
-
-# Runs the program; the first argument is "exec" or "". On systemd installs root ALWAYS drops to user i3t.
-as_node() {
-    how="$1"
-    shift
-    if [ "$SERVICE" = "systemd" ] && [ "$(id -u)" -eq 0 ]; then
-        if ! id i3t >/dev/null 2>&1; then
-            printf 'i3t: system user i3t does not exist; refusing to execute %s as root\n' "$BIN" >&2
-            exit 1
-        fi
-        if command -v runuser >/dev/null 2>&1; then
-            $how runuser -u i3t -- env I3T_STATE_DIR="$STATE" ${I3T_LANG:+"I3T_LANG=$I3T_LANG"} ${I3T_LOG:+"I3T_LOG=$I3T_LOG"} ${I3T_SERVICE:+"I3T_SERVICE=$I3T_SERVICE"} "$BIN" "$@"
-        elif command -v sudo >/dev/null 2>&1; then
-            $how sudo -u i3t -- env I3T_STATE_DIR="$STATE" ${I3T_LANG:+"I3T_LANG=$I3T_LANG"} ${I3T_LOG:+"I3T_LOG=$I3T_LOG"} ${I3T_SERVICE:+"I3T_SERVICE=$I3T_SERVICE"} "$BIN" "$@"
-        else
-            $how su -s /bin/sh -c 'state=$1; service=$2; bin=$3; shift 3; exec env I3T_STATE_DIR="$state" I3T_SERVICE="$service" "$bin" "$@"' -- i3t sh "$STATE" "${I3T_SERVICE:-}" "$BIN" "$@"
-        fi
-    else
-        $how "$BIN" "$@"
-    fi
-}
-
-start_command() {
-    if [ "$SERVICE" = "systemd" ]; then
-        printf 'sudo systemctl restart i3t'
-    else
-        printf 'sudo launchctl kickstart -k system/%s' "$LABEL"
-    fi
-}
-
-restart_service() {
-    if [ "$SERVICE" = "systemd" ]; then
-        systemctl restart i3t
-        sleep 2
-        systemctl is-active -q i3t && return 0
-        printf 'i3t: the service is not running; see: journalctl -u i3t\n' >&2
-    else
-        if launchctl print "system/$LABEL" >/dev/null 2>&1; then
-            launchctl kickstart -k "system/$LABEL"
-        else
-            launchctl enable "system/$LABEL" 2>/dev/null || true
-            launchctl bootstrap system "$PLIST"
-        fi
-        sleep 2
-        launchctl print "system/$LABEL" 2>/dev/null | grep -q 'state = running' && return 0
-        printf 'i3t: the service is not running; see /var/log/i3t.log\n' >&2
-    fi
-    exit 1
-}
-
-# Asking for help or the version neither joins nor runs.
-if [ "$(id -u)" -eq 0 ] && [ "$custom_dir" -eq 0 ] && [ "$info" -eq 0 ]; then
-    case "$sub" in
-        run)
-            printf 'i3t: the node runs as a system service on this machine; start it with: %s\n' "$(start_command)" >&2
-            exit 1
-            ;;
-        join)
-            I3T_SERVICE=i3t
-            export I3T_SERVICE
-            as_node "" "$@"
-            restart_service
-            exit 0
-            ;;
-    esac
-fi
-
-as_node exec "$@"
-EOF
-}
-
-run_as_i3t() {
-    node_bin="$1"
-    shift
-    # shellcheck disable=SC2016
-    sh_as_user i3t 'exec env "$@"' I3T_STATE_DIR="$STATE_DIR" ${I3T_LANG:+"I3T_LANG=$I3T_LANG"} ${I3T_SERVICE:+"I3T_SERVICE=$I3T_SERVICE"} "$node_bin" "$@"
-}
-
-# Runs the node program as root (macOS and Linux without systemd: the adapter needs root there).
-run_as_root() {
-    node_bin="$1"
-    shift
-    $SUDO env I3T_STATE_DIR="$STATE_DIR" ${I3T_LANG:+"I3T_LANG=$I3T_LANG"} ${I3T_SERVICE:+"I3T_SERVICE=$I3T_SERVICE"} "$node_bin" "$@"
-}
-
-join_node() {
-    runner="$1"
-    node_bin="$2"
-    set -- join
-    [ "$CAN_RELAY" -eq 1 ] && set -- "$@" --can-relay
-    [ "$CAN_EXIT" -eq 1 ] && set -- "$@" --can-exit
-    printf '%s\n' "$TOKEN" | "$runner" "$node_bin" "$@"
-}
-
-# The name of the node's adapter for messages: the one present, else the first the node would take.
-adapter_name() {
-    name=$(ip -o link show 2>/dev/null | sed -n 's/^[0-9]*: \(i3t[0-9]*\)[:@].*/\1/p' | head -n 1)
-    printf '%s\n' "${name:-i3t0}"
-}
-
 # Linux without systemd: the program in /usr/local/bin, run by hand as root. The state directory is created here so
 # that `sudo i3t join` and `sudo i3t run` agree on it whatever HOME sudo passes on.
 install_node_plain() {
@@ -1174,14 +800,24 @@ install_node_plain() {
     $SUDO install -d -m 0755 /usr/local/bin
     install_binary_atomic "${WORK}/i3t" /usr/local/bin/i3t 0 0
     $SUDO install -d -m 0700 "$STATE_DIR"
-    [ "$NO_VNET" -eq 1 ] && run_as_root /usr/local/bin/i3t set network off
+    # Nothing runs the node program here, so there is nobody to ask: leave the first configuration and the token
+    # where the program finds them when it starts.
+    if [ "$NO_VNET" -eq 1 ]; then
+        if $SUDO test -e "${STATE_DIR}/config.toml"; then
+            warn "${STATE_DIR}/config.toml exists; once the node runs, switch the adapter off with: sudo i3t set network off"
+        else
+            printf '[network]\nenabled = false\n' | $SUDO tee "${STATE_DIR}/config.toml" >/dev/null
+        fi
+    fi
+    run_args="run"
     if [ -n "$TOKEN" ]; then
-        join_node run_as_root /usr/local/bin/i3t
+        printf '%s\n' "$TOKEN" | $SUDO sh -c 'umask 077 && cat > "$1"' sh "${STATE_DIR}/join-token"
+        run_args="run --join-token-file ${STATE_DIR}/join-token"
     fi
     log "Installed /usr/local/bin/i3t (state in ${STATE_DIR})"
     printf '\nNext steps:\n'
-    [ -z "$TOKEN" ] && printf '  echo <enrollment-token> | sudo i3t join\n'
-    printf '  sudo i3t run   # keep it running with your init system\n'
+    printf '  sudo i3t %s   # keep it running with your init system\n' "$run_args"
+    [ -z "$TOKEN" ] && printf '  echo <enrollment-token> | sudo i3t join   # once it runs\n'
 }
 
 launchd_wait_stopped() {
@@ -1200,191 +836,60 @@ launchd_wait_stopped() {
     done
 }
 
-launchd_start() {
-    reload="${1:-0}"
-    if $SUDO launchctl print "system/${LAUNCHD_LABEL}" >/dev/null 2>&1; then
-        if [ "$reload" -eq 1 ]; then
-            $SUDO launchctl bootout "system/${LAUNCHD_LABEL}" 2>/dev/null || true
-            launchd_wait_stopped
-            $SUDO launchctl enable "system/${LAUNCHD_LABEL}" 2>/dev/null || true
-            $SUDO launchctl bootstrap system "$LAUNCHD_PLIST"
-        else
-            $SUDO launchctl kickstart -k "system/${LAUNCHD_LABEL}"
-        fi
-    else
-        $SUDO launchctl enable "system/${LAUNCHD_LABEL}" 2>/dev/null || true
-        $SUDO launchctl bootstrap system "$LAUNCHD_PLIST"
+# The account that runs this installer: it may use the node without sudo (an operator of the local interface). Root
+# itself needs no listing; under sudo it is the account that called sudo.
+installing_user() {
+    if [ "$(id -u)" -ne 0 ]; then
+        id -un
+    elif [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        printf '%s\n' "$SUDO_USER"
+    elif [ -n "${DOAS_USER:-}" ] && [ "$DOAS_USER" != "root" ]; then
+        printf '%s\n' "$DOAS_USER"
     fi
 }
 
-install_node_launchd() {
-    log "Installing i3t to ${NODE_BIN_DIR}/i3t (root, self-updating)"
-    $SUDO install -d -o 0 -g 0 -m 0700 "$STATE_DIR" "$NODE_BIN_DIR"
-    install_binary_atomic "${WORK}/i3t" "${NODE_BIN_DIR}/i3t" 0 0
-
-    write_cli_wrapper "${WORK}/i3t-wrapper" launchd "$NODE_BIN_DIR" "${NODE_BIN_DIR}/i3t"
-    $SUDO install -d -m 0755 /usr/local/bin
-    install_binary_atomic "${WORK}/i3t-wrapper" /usr/local/bin/i3t 0 0
-
-    log "Installing ${LAUNCHD_PLIST}"
-    write_launchd_plist "${WORK}/i3t.plist"
-    plutil -lint "${WORK}/i3t.plist" >/dev/null || die "the generated launchd plist is invalid"
-    plist_changed=1
-    if $SUDO cmp -s "${WORK}/i3t.plist" "$LAUNCHD_PLIST" 2>/dev/null; then
-        plist_changed=0
-    fi
-    $SUDO install -o 0 -g 0 -m 0644 "${WORK}/i3t.plist" "$LAUNCHD_PLIST"
-    # Flag N: do not signal syslogd on rotation. Because launchd holds the log file open as stdout/stderr, a running
-    # node keeps writing to the old file descriptor until it restarts (or self-updates).
-    printf '%s\t644\t5\t10240\t*\tJN\n' "$LAUNCHD_LOG" > "${WORK}/newsyslog.conf"
-    $SUDO install -d -m 0755 "$(dirname "$NEWSYSLOG_CONF")"
-    $SUDO install -o 0 -g 0 -m 0644 "${WORK}/newsyslog.conf" "$NEWSYSLOG_CONF"
-
-    [ "$NO_VNET" -eq 1 ] && run_as_root "${NODE_BIN_DIR}/i3t" set network off
-
-    if [ -n "$TOKEN" ]; then
-        log "Joining network"
-        I3T_SERVICE=i3t
-        join_node run_as_root "${NODE_BIN_DIR}/i3t"
-        log "Starting ${LAUNCHD_LABEL}"
-        launchd_start "$plist_changed"
-        log "i3t is running (check with: sudo i3t status)"
-    elif $SUDO test -f "${STATE_DIR}/controller.json"; then
-        log "Existing enrollment found; restarting ${LAUNCHD_LABEL}"
-        launchd_start "$plist_changed"
-        log "i3t upgraded and running (check with: sudo i3t status)"
-    else
-        # Keep launchd from loading an unjoined daemon at boot (and retrying every 10 s); `i3t join` re-enables it.
-        $SUDO launchctl disable "system/${LAUNCHD_LABEL}" 2>/dev/null || true
-        log "Installation complete!"
-        printf '\nNext step (joins and starts the daemon):\n'
-        printf '  echo <enrollment-token> | sudo i3t join   # add --can-relay or --can-exit if needed\n'
-    fi
-}
-
-install_node_systemd() {
-    log "Setting up system user i3t and ${STATE_DIR}"
-    ensure_system_user "i3t" "$STATE_DIR"
-    if $SUDO test -L "$STATE_DIR"; then
-        die "refusing to use symbolic link as state directory: ${STATE_DIR}"
-    fi
-    if $SUDO test -e "$STATE_DIR" && ! $SUDO test -d "$STATE_DIR"; then
-        die "state path exists and is not a directory: ${STATE_DIR}"
-    fi
-    $SUDO install -d -o i3t -g i3t -m 0700 "$STATE_DIR"
-
-    # /var mounted noexec cannot execute /var/lib/i3t/bin/i3t; relocate to /opt/i3t/bin with a systemd drop-in.
-    node_bin_dir="$NODE_BIN_DIR"
-    custom_bin_dir=0
-    if is_mount_noexec "$STATE_DIR"; then
-        warn "/var is mounted noexec; installing i3t binary to /opt/i3t/bin instead"
-        node_bin_dir="/opt/i3t/bin"
-        custom_bin_dir=1
-    fi
-    if $SUDO test -L "$node_bin_dir"; then
-        die "refusing to use symbolic link as node binary directory: ${node_bin_dir}"
-    fi
-    if $SUDO test -e "$node_bin_dir" && ! $SUDO test -d "$node_bin_dir"; then
-        die "node binary path exists and is not a directory: ${node_bin_dir}"
-    fi
-    node_bin="${node_bin_dir}/i3t"
-    if [ "$custom_bin_dir" -eq 0 ]; then
-        # shellcheck disable=SC2016
-        sh_as_user i3t 'mkdir -p -m 0700 "$1"' "$node_bin_dir"
-    else
-        $SUDO install -d -o 0 -g 0 -m 0755 "$(dirname "$node_bin_dir")"
-        $SUDO install -d -o i3t -g i3t -m 0700 "$node_bin_dir"
-    fi
-
-    log "Installing root-owned admin binary to ${ROOT_BIN}"
-    $SUDO install -d -o 0 -g 0 -m 0755 "$ROOT_BIN_DIR"
-    install_binary_atomic "${WORK}/i3t" "$ROOT_BIN" 0 0
-
-    log "Installing i3t binary to ${node_bin} (writable by user i3t for self-updates)"
-    install_binary_as_i3t "$ROOT_BIN" "$node_bin"
-    relabel_selinux_bin "$node_bin_dir"
-
-    write_cli_wrapper "${WORK}/i3t-wrapper" systemd "$node_bin_dir" "$ROOT_BIN"
-    $SUDO install -d -m 0755 /usr/local/bin
-    install_binary_atomic "${WORK}/i3t-wrapper" /usr/local/bin/i3t 0 0
-
-    log "Installing /etc/systemd/system/i3t.service"
-    write_node_service "${WORK}/i3t.service"
-    $SUDO install -D -m 0644 "${WORK}/i3t.service" /etc/systemd/system/i3t.service
-
-    if [ "$custom_bin_dir" -eq 1 ]; then
-        cat <<EOF > "${WORK}/bin-dir.conf"
-[Service]
-ExecStart=
-ExecStart=${node_bin} run
-ExecStopPost=
-ExecStopPost=-${node_bin} network cleanup
-ReadWritePaths=${node_bin_dir}
-EOF
-        $SUDO install -D -m 0644 "${WORK}/bin-dir.conf" /etc/systemd/system/i3t.service.d/bin-dir.conf
-    fi
-
-    vnet_disabled="$NO_VNET"
-    if [ "$NO_VNET" -eq 1 ]; then
-        cat <<'EOF' > "${WORK}/no-vnet.conf"
-[Service]
-AmbientCapabilities=
-CapabilityBoundingSet=
-EOF
-        $SUDO install -D -m 0644 "${WORK}/no-vnet.conf" /etc/systemd/system/i3t.service.d/no-vnet.conf
-        run_as_i3t "$node_bin" set network off
-    elif $SUDO test -f /etc/systemd/system/i3t.service.d/no-vnet.conf; then
-        vnet_disabled=1
-    fi
-
-    if [ "$INSTALL_POLKIT" -eq 1 ] && [ "$vnet_disabled" -eq 0 ]; then
-        if [ -d /etc/polkit-1/rules.d ]; then
-            log "Installing /etc/polkit-1/rules.d/50-i3t-resolved.rules"
-            write_polkit_rule "${WORK}/50-i3t-resolved.rules"
-            $SUDO install -m 0644 "${WORK}/50-i3t-resolved.rules" /etc/polkit-1/rules.d/50-i3t-resolved.rules
-        elif systemctl is-active -q systemd-resolved 2>/dev/null; then
-            warn "systemd-resolved is active but /etc/polkit-1/rules.d was not found; install polkit or use 'sudo i3t hosts --apply' for DNS names"
-        fi
-    fi
-
-    $SUDO systemctl daemon-reload
-
-    if [ -n "$TOKEN" ]; then
-        log "Joining network as user i3t"
-        I3T_SERVICE=i3t
-        join_node run_as_i3t "$node_bin"
-        log "Enabling and starting i3t.service"
-        $SUDO systemctl enable i3t >/dev/null
-        $SUDO systemctl restart i3t
-        log "i3t is running (check with: sudo i3t status)"
-    elif $SUDO test -f "${STATE_DIR}/controller.json"; then
-        log "Existing enrollment found; restarting i3t.service"
-        $SUDO systemctl enable i3t >/dev/null
-        $SUDO systemctl restart i3t
-        log "i3t upgraded and running (check with: sudo i3t status)"
-    else
-        $SUDO systemctl enable i3t >/dev/null
-        log "Installation complete!"
-        printf '\nNext step (joins and starts the service):\n'
-        printf '  echo <enrollment-token> | sudo i3t join   # add --can-relay or --can-exit if needed\n'
-    fi
-
-    if [ "$vnet_disabled" -eq 0 ] && systemctl is-active -q firewalld 2>/dev/null; then
-        adapter=$(adapter_name)
-        warn "firewalld is active; if peers cannot reach services on this node over ${adapter}, run:"
-        printf '  sudo firewall-cmd --permanent --zone=trusted --add-interface=%s && sudo firewall-cmd --reload\n' "$adapter" >&2
-    fi
-}
-
+# The program installs itself: `i3t service install` creates the service account and the state directory, places the
+# self-updating copy and the root-owned one, writes the service definition, starts the service and waits for it, then
+# asks the running node to allow the installing account, switch the adapter off or join. A newer program that the node
+# updated to by itself is kept.
 install_node() {
     fetch_binary "i3t" "${WORK}/i3t"
-    if [ "$OS" = "macos" ]; then
-        install_node_launchd
-    elif has_systemd; then
-        install_node_systemd
-    else
+    if [ "$OS" = "linux" ] && ! has_systemd; then
         install_node_plain
+        return
     fi
+    # The program installs itself, so it has to run. The copy in the temporary directory cannot when that directory
+    # is mounted noexec (hardened hosts): then a root-owned copy next to where the command-line one goes is run.
+    seed="${WORK}/i3t"
+    if ! "$seed" --version >/dev/null 2>&1; then
+        if $SUDO test -L "$ROOT_BIN_DIR"; then
+            die "refusing to install through symbolic link: ${ROOT_BIN_DIR}"
+        fi
+        $SUDO install -d -m 0755 "$ROOT_BIN_DIR"
+        SEED_STAGE=$($SUDO mktemp "${ROOT_BIN_DIR}/.i3t.seed.XXXXXX") || die "failed to stage the program in ${ROOT_BIN_DIR}"
+        $SUDO install -o 0 -g 0 -m 0755 "$seed" "$SEED_STAGE" || die "failed to stage the program in ${ROOT_BIN_DIR}"
+        seed="$SEED_STAGE"
+    fi
+    set -- service install
+    operator=$(installing_user)
+    if [ -n "$operator" ]; then
+        set -- "$@" --operator "$operator"
+    fi
+    [ "$NO_VNET" -eq 1 ] && set -- "$@" --no-vnet
+    [ "$INSTALL_POLKIT" -eq 0 ] && set -- "$@" --no-polkit
+    if [ -n "$TOKEN" ]; then
+        (umask 077 && printf '%s\n' "$TOKEN" > "${WORK}/join-token")
+        set -- "$@" --join-token-file "${WORK}/join-token"
+        [ "$CAN_RELAY" -eq 1 ] && set -- "$@" --can-relay
+        [ "$CAN_EXIT" -eq 1 ] && set -- "$@" --can-exit
+    fi
+    _n_status=0
+    $SUDO "$seed" "$@" || _n_status=$?
+    if [ -n "$SEED_STAGE" ]; then
+        $SUDO rm -f "$SEED_STAGE"
+        SEED_STAGE=""
+    fi
+    return "$_n_status"
 }
 
 # The controller's log for one start of the service: by invocation ID when systemd gives one, falling back to a UTC
@@ -1416,12 +921,16 @@ controller_log_level_is_set() {
 }
 
 # Whether the service is still running the start with invocation ID `$1` (systemd starts it again when it exits).
+# Without an ID to compare with, a start that systemd made since cannot be told from this one: that is not taken to be
+# the same start.
 controller_still_in_start() {
-    [ "$($SUDO systemctl show -p ActiveState --value i3t-controller 2>/dev/null || true)" = active ] \
+    [ -n "$1" ] \
+        && [ "$($SUDO systemctl show -p ActiveState --value i3t-controller 2>/dev/null || true)" = active ] \
         && [ "$($SUDO systemctl show -p InvocationID --value i3t-controller 2>/dev/null || true)" = "$1" ]
 }
 
-# Restarts the controller service and watches this start in its log, for up to 30 seconds.
+# Restarts the controller service and watches this start in its log, for up to 30 seconds. A controller that does not
+# come up in that time ends the script with an error.
 #
 # Whether to show the one-time admin token is read off what the controller actually printed, not guessed from files:
 # it prints one whenever it starts on a database that has no controller yet. That is a new install, but also an
@@ -1474,8 +983,18 @@ restart_controller() {
         fi
         return
     fi
-    printf '%s\n' "$out"
-    warn "i3t-controller did not come up; check: sudo journalctl -u i3t-controller --no-pager"
+    # What this start printed. The admin token is printed before the controller binds its ports, so a start that fails
+    # after that (the port is taken, say) has shown it here.
+    if [ -n "$out" ]; then
+        printf '%s\n' "$out" >&2
+    fi
+    # The install did not do what it was asked to: the exit status says so too, for whoever runs this script from
+    # automation. The service is left as it is, enabled and started again by systemd: a run with the cause fixed (another
+    # --database-url, say) stops it before it changes anything.
+    if [ "$failed" -eq 1 ]; then
+        die "i3t-controller did not come up; check: sudo journalctl -u i3t-controller --no-pager"
+    fi
+    die "i3t-controller did not come up within ${patience} seconds; check: sudo journalctl -u i3t-controller --no-pager"
 }
 
 # Whether /etc/i3t/controller.env says which database to use (someone put it there by hand: this script never does).
@@ -1707,6 +1226,17 @@ EOF
 }
 
 uninstall_node() {
+    # The program removes what `i3t service install` put there: the service and its definition, the programs, what a
+    # killed node left behind (firewall rules, the hosts block), and with --purge the state directory. The steps below
+    # are for an install whose program is gone, or too old to know `i3t service`.
+    if $SUDO test -f "$ROOT_BIN" && ! $SUDO test -L "$ROOT_BIN" && ! $SUDO test -L "$ROOT_BIN_DIR"; then
+        set -- service uninstall
+        [ "$PURGE" -eq 1 ] && set -- "$@" --purge
+        if $SUDO "$ROOT_BIN" "$@"; then
+            return
+        fi
+        warn "i3t service uninstall did not finish; removing the rest by hand"
+    fi
     if [ "$OS" = "macos" ]; then
         log "Stopping and removing the launchd daemon"
         $SUDO launchctl bootout "system/${LAUNCHD_LABEL}" 2>/dev/null || true

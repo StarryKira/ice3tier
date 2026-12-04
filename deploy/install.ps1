@@ -18,10 +18,11 @@ Settings are environment variables, set before the command. They apply to one ru
   I3T_UNINSTALL=1    Remove the service and the program
   I3T_PURGE=1        With I3T_UNINSTALL, also delete the node's key and settings
 
-What it installs:
+What it installs, through `i3t service install` of the downloaded program (this script downloads, verifies and puts the
+install directory on the PATH; the program does the rest):
   %ProgramFiles%\ice3tier   i3t.exe and wintun.dll (the virtual adapter's driver), added to the machine PATH
   %ProgramData%\i3t         the node's key and settings, readable by SYSTEM and Administrators only; the log is i3t.log
-  service "i3t"             starts at boot, restarts when it fails; `i3t join` starts it
+  service "i3t"             starts at boot, restarts when it fails; runs before joining and waits for `i3t join`
 #>
 
 # Everything runs in a child scope: piped into iex, this script shares the caller's session and must not leave its
@@ -941,14 +942,23 @@ namespace Ice3tier.Installer
     }
 
     if ($removing) {
+        $removed = $false
         if (Test-Path -LiteralPath $exe) {
-            Say "Removing the $service service"
+            # Stops and removes the service, and what a node that was killed may have left behind (firewall rules, the
+            # hosts block). The program cannot delete itself: its directory goes below. The state directory too, with
+            # the checks of RemoveStateDirectorySafely.
             & $exe service uninstall
-            if ($LASTEXITCODE -ne 0) { throw 'i3t service uninstall failed' }
-            # Firewall rules a node that was killed may have left behind. Nothing to do is fine too.
+            if ($LASTEXITCODE -eq 0) {
+                $removed = $true
+            } else {
+                Write-Warning 'i3t service uninstall did not finish; removing the service by hand'
+            }
+            # Releases before `i3t service uninstall` cleaned up did not remove the firewall rules a killed node left
+            # behind. Nothing to do is fine too.
             & $exe network cleanup | Out-Null
-        } elseif (Get-Service -Name $service -ErrorAction SilentlyContinue) {
-            # The program is gone but its service is still registered.
+        }
+        if (-not $removed -and (Get-Service -Name $service -ErrorAction SilentlyContinue)) {
+            # The program is gone, too old, or failed, and its service is still registered.
             Stop-Service -Name $service -Force -ErrorAction SilentlyContinue
             & sc.exe delete $service | Out-Null
         }
@@ -1066,52 +1076,23 @@ namespace Ice3tier.Installer
             }
         }
 
-        # Stop an already-running service first so it is not renaming files inside $state during upgrade,
-        # then validate or atomically create %ProgramData%\i3t BEFORE touching Program Files or registering the service.
-        $registered = Get-Service -Name $service -ErrorAction SilentlyContinue
-        if ($registered -and ($registered.Status -ne 'Stopped')) {
-            Say "Stopping the $service service"
-            Stop-Service -Name $service -Force
+        # The downloaded program installs itself: it checks or creates %ProgramData%\i3t (SYSTEM and Administrators only),
+        # copies itself and wintun.dll into the install directory (not over a newer one the node updated to by itself),
+        # registers and starts the service, waits until it answers, and joins with the token.
+        $arguments = @('service', 'install')
+        if ($token) {
+            $tokenFile = Join-Path $work 'join-token'
+            [IO.File]::WriteAllText($tokenFile, $token)
+            $arguments += @('--join-token-file', $tokenFile)
+            if ($relay) { $arguments += '--can-relay' }
+            if ($canExit) { $arguments += '--can-exit' }
         }
-
-        [Ice3tier.Installer.Native]::EnsureSecureStateDirectory($state)
-
-        Say "Installing i3t to $dir"
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        foreach ($name in $allowedFiles) {
-            $src = Join-Path $work $name
-            if (Test-Path -LiteralPath $src) {
-                Invoke-Released { Copy-Item -LiteralPath $src -Destination (Join-Path $dir $name) -Force }
-            }
-        }
-
-        Say "Registering the $service service (starts at boot)"
-        & $exe service install
+        & (Join-Path $work 'i3t.exe') @arguments
         if ($LASTEXITCODE -ne 0) { throw 'i3t service install failed' }
 
         Set-MachinePath $true
         # This window too, so that `i3t` works in it right away.
         if (@($env:Path -split ';') -notcontains $dir) { $env:Path = $env:Path.TrimEnd(';') + ';' + $dir }
-
-        if ($token) {
-            Say 'Joining the network'
-            $arguments = @('join')
-            if ($relay) { $arguments += '--can-relay' }
-            if ($canExit) { $arguments += '--can-exit' }
-            # `i3t join` starts the service once the node has joined.
-            $token | & $exe @arguments
-            if ($LASTEXITCODE -ne 0) { throw 'i3t join failed' }
-            Say 'i3t is running (check with: i3t status)'
-        } elseif (Test-Path -LiteralPath (Join-Path $state 'controller.json')) {
-            Say "This node has already joined; starting the $service service"
-            Start-Service -Name $service
-            Say 'i3t upgraded and running (check with: i3t status)'
-        } else {
-            Say 'Installation complete!'
-            Write-Host ''
-            Write-Host 'Next step (joins and starts the service):'
-            Write-Host '  echo <enrollment-token> | i3t join   # add --can-relay or --can-exit if needed'
-        }
     } finally {
         [Net.ServicePointManager]::SecurityProtocol = $prevSecurityProtocol
         if (Test-Path -LiteralPath $work) {

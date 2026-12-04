@@ -49,7 +49,11 @@ Each machine joins with its own enrollment token. A token works once and expires
          sh -s -- --token <enrollment-token>
        ```
 
-       The script installs `/usr/local/bin/i3t` and joins the network, without a service. Keep `sudo i3t run` running with your init system.
+       The script installs `/usr/local/bin/i3t` only: no service, and it does not join for you. It leaves the token in `/var/lib/i3t/join-token`. Keep this command running with your init system; it joins with the token the first time it starts:
+
+       ```sh
+       sudo i3t run --join-token-file /var/lib/i3t/join-token
+       ```
      </TabItem>
    </Tabs>
 
@@ -81,12 +85,12 @@ Repeat with a new token for every machine.
 
 ## Installed without a token
 
-You can install without a token and join afterwards, which also starts the service:
+You can install without a token: the service runs and waits to be joined. Join afterwards; on Linux and macOS the account that ran the install script needs no `sudo`:
 
 <Tabs syncKey="os">
   <TabItem label="Linux / macOS">
     ```sh
-    echo <enrollment-token> | sudo i3t join
+    echo <enrollment-token> | i3t join
     ```
   </TabItem>
   <TabItem label="Windows">

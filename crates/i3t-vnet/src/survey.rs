@@ -18,8 +18,13 @@ pub struct Survey {
     pub tables: Result<Vec<String>, CommandError>,
     /// 自有入站放行规则列表，按链中顺序排列。
     pub accept: Result<Vec<AcceptRule>, CommandError>,
-    /// 自有 `raw` 表 `PREROUTING` 链防伪造规则列表（Linux 无 `nft` 时安装），按链中顺序排列。
+    /// 自有 `raw` 表 `PREROUTING` 链防伪造规则列表（Linux 没有 `nft` 或它装不上表时安装），按链中顺序排列。
+    /// 确知两种后端都没有 `raw` 表时不去列、直接为空，见 [`Survey::take`]。
     pub guard_rules: Result<Vec<GuardRule>, CommandError>,
+    /// 确知内核里没有 iptables 的 `filter` 表（`INPUT` 链在这张表里）：旧 xtables 后端（`/proc/net/ip_tables_names` 里没有，
+    /// 或者 iptables-legacy 自己说这张表不存在）和 iptables-nft（nftables 里没有 `ip filter` 表）都没有。哪一边不知道都为 `false`。
+    /// 用于判断放行规则是否需要，见 [`Survey::accept_not_needed`]。
+    pub no_filter_table: bool,
 }
 
 /// 单条自有入站放行规则。
@@ -48,14 +53,33 @@ pub struct GuardRule {
 
 impl Survey {
     /// 在目标平台 `platform` 上执行一次完整探测。`device` 用于 Windows 构造规则名（Linux 按自有注释全局扫描）。
+    ///
+    /// Linux 上确知内核里没有 iptables 的 `raw` 表时不去列 `raw` 表：iptables-legacy 列一张不存在的表会让内核加载
+    /// `iptable_raw`、在本命名空间里建出这张表，还要等 xtables 的锁（别的程序拿着时最多 5 秒，超时就是读取失败）。
+    /// 没有这张表，自然也没有自己的规则。
     pub fn take(machine: &mut impl Machine, platform: Platform, device: &str) -> Self {
         match platform {
             Platform::Linux => {
-                let tables = machine.run(Program::Nft, &linux::list_tables(), None).and_then(|json| parse_tables(&json));
+                let listed = machine.run(Program::Nft, &linux::list_tables(), None);
+                let tables = listed.clone().and_then(|json| parse_tables(&json));
+                let legacy = machine.legacy_tables();
+                // 确知某一后端没有名为 `name` 的 iptables 表：iptables-legacy 的表看 `/proc/net/ip_tables_names`，
+                // iptables-nft 的表是 nftables 里 `ip` 族的同名表。读不了就不算确知。
+                let legacy_absent = |name: &str| legacy.as_ref().is_some_and(|names| !names.iter().any(|legacy| legacy == name));
+                let nft_absent = |name: &str| listed.as_ref().is_ok_and(|json| has_table(json, name) == Ok(false));
                 let accept = machine.run(Program::Iptables, &linux::list_input(), None).map(|text| parse_input(&text));
-                let guard_rules =
-                    machine.run(Program::Iptables, &linux::list_raw_prerouting(), None).map(|text| parse_raw_prerouting(&text));
-                Self { tables, accept, guard_rules }
+                let guard_rules = if legacy_absent("raw") && nft_absent("raw") {
+                    Ok(Vec::new())
+                } else {
+                    machine.run(Program::Iptables, &linux::list_raw_prerouting(), None).map(|text| parse_raw_prerouting(&text))
+                };
+                // 放行规则只有 IPv4 的（`iptables`，虚拟网卡只有 IPv4 地址），所以只看 IPv4 的表，不看 ip6tables 的。
+                // nftables 里只认 iptables-nft 建的 `ip filter`：`inet` 族等别的表（例如 firewalld 的）不算，
+                // 插在 iptables `INPUT` 链里的放行规则本来就抢不到它们前面，那里的拦截照样生效。
+                // iptables 读 `INPUT` 时说 `filter` 表不存在：说这话的是 iptables-legacy（内核里没有、也加载不了这张表）。
+                let legacy_said_absent = matches!(&accept, Err(error @ CommandError::Failed { .. }) if error.means_absent());
+                let no_filter_table = (legacy_said_absent || legacy_absent("filter")) && nft_absent("filter");
+                Self { tables, accept, guard_rules, no_filter_table }
             }
             Platform::Windows => {
                 let accept =
@@ -66,10 +90,25 @@ impl Survey {
                         })?;
                         Ok((0..count).map(|_| AcceptRule { device: device.to_owned(), position: 1 }).collect())
                     });
-                Self { tables: Ok(Vec::new()), accept, guard_rules: Ok(Vec::new()) }
+                Self { tables: Ok(Vec::new()), accept, guard_rules: Ok(Vec::new()), no_filter_table: false }
             }
-            Platform::MacOs | Platform::Other => Self { tables: Ok(Vec::new()), accept: Ok(Vec::new()), guard_rules: Ok(Vec::new()) },
+            Platform::MacOs | Platform::Other => {
+                Self { tables: Ok(Vec::new()), accept: Ok(Vec::new()), guard_rules: Ok(Vec::new()), no_filter_table: false }
+            }
         }
+    }
+
+    /// Linux 上的放行规则是否不需要（[`RuleState::NotNeeded`](i3t_model::control::RuleState::NotNeeded)）：它只为插在
+    /// iptables `INPUT` 链的最前面、抢在 ufw 这类经 iptables 填的规则之前。读不到 `INPUT` 链（没有 `iptables` 程序，
+    /// 或者它说 `filter` 表不存在），并且确知两种后端都没有这张表（[`Survey::no_filter_table`]）时才算不需要；
+    /// 否则是装不上，照实报失败（没有 `iptables` 时是缺这个程序）。
+    ///
+    /// 没有 `iptables` 程序不等于内核里没有 `INPUT` 链：节点在精简的容器里、用 `--network host` 时，宿主机的 ufw 照样在这个
+    /// 命名空间里拦入站，容器里却没有 `iptables`。这时读的 `/proc/net/ip_tables_names` 和 nftables 的表都是宿主机命名空间的，
+    /// 看得到宿主机的 `filter` 表；容器里连 `nft` 也没有、看不了时同样不能说不需要。
+    #[must_use]
+    pub fn accept_not_needed(&self) -> bool {
+        self.no_filter_table && matches!(&self.accept, Err(error) if error.means_absent())
     }
 
     /// 判断是否探测到至少一项自有防火墙配置。读取失败的项不计入。
@@ -315,6 +354,56 @@ mod tests {
         let mut windows = Answers(vec![(Program::PowerShell, Ok("WARNING: something\r\n".into()))]);
         assert!(Survey::take(&mut windows, Platform::Windows, "i3t0").accept.is_err(), "看不懂的输出不当作没有");
         assert!(Survey::take(&mut Answers::default(), Platform::MacOs, "utun7").is_clean(), "macOS 上什么都不加，也什么都不读");
+    }
+
+    /// 读得到 `/proc/net/ip_tables_names` 的机器：`legacy` 是里面写的表名。
+    struct WithLegacy(Answers, Vec<&'static str>);
+
+    impl Machine for WithLegacy {
+        fn run(&mut self, program: Program, args: &[String], input: Option<&str>) -> Result<String, CommandError> {
+            self.0.run(program, args, input)
+        }
+
+        fn legacy_tables(&mut self) -> Option<Vec<String>> {
+            Some(self.1.iter().map(|name| (*name).to_owned()).collect())
+        }
+    }
+
+    #[test]
+    fn the_raw_table_is_not_listed_when_neither_backend_has_one() {
+        let iptables = Program::Iptables;
+        let raw_rule = "-P PREROUTING ACCEPT\n-A PREROUTING -s 10.66.0.0/16 ! -i i3t0 -m comment --comment ice3tier -j DROP\n";
+        let nft_raw = r#"{"nftables": [{"table": {"family": "ip", "name": "raw"}}]}"#;
+        let input = || Ok::<_, CommandError>("-P INPUT ACCEPT\n".to_owned());
+        // 两边都确知没有：不列（列了 iptables-legacy 就会建出这张表），也算干净。
+        let nft_filter = r#"{"nftables": [{"table": {"family": "ip", "name": "filter"}}]}"#;
+        let mut machine = WithLegacy(Answers(vec![(Program::Nft, Ok(nft_filter.into())), (iptables, input())]), vec!["filter"]);
+        let survey = Survey::take(&mut machine, Platform::Linux, "i3t0");
+        assert_eq!(survey.guard_rules, Ok(Vec::new()));
+        assert!(survey.is_clean());
+        // 只要有一边有这张表、或者有一边读不了，就照样列。
+        let answers =
+            |nft: Result<String, CommandError>| Answers(vec![(Program::Nft, nft), (iptables, input()), (iptables, Ok(raw_rule.into()))]);
+        let machines = [
+            WithLegacy(answers(Ok(TABLES.into())), vec!["filter", "raw"]),
+            WithLegacy(answers(Ok(nft_raw.into())), vec![]),
+            WithLegacy(answers(Err(CommandError::Missing(Program::Nft))), vec![]),
+            WithLegacy(
+                answers(Err(CommandError::Failed { program: Program::Nft, status: Some(1), detail: "Operation not permitted".into() })),
+                vec![],
+            ),
+        ];
+        for mut machine in machines {
+            let survey = Survey::take(&mut machine, Platform::Linux, "i3t0");
+            assert_eq!(survey.guard_rules.map(|rules| rules.len()), Ok(1));
+            assert!(machine.0.0.is_empty(), "raw 表列过了");
+        }
+        let mut unreadable = answers(Ok(TABLES.into()));
+        assert_eq!(
+            Survey::take(&mut unreadable, Platform::Linux, "i3t0").guard_rules.map(|rules| rules.len()),
+            Ok(1),
+            "读不了 /proc 时照样列"
+        );
     }
 
     #[test]

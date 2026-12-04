@@ -274,7 +274,7 @@ def switched_off_and_cancel(lab: Lab, work: Path, t: Checks) -> None:
     controller.ctl("network", "create", "lab")
     r = Node(lab.host("r"), work, declare=("relay",))
     a, b, c = Node(lab.host("a"), work), Node(lab.host("b"), work), Node(lab.host("c"), work)
-    switched = b.host.run(binary("i3t"), "--state-dir", str(b.state), "set", "throughput-tests", "off", check=False)
+    switched = b.i3t("set", "throughput-tests", "off")
     t.check("i3t set throughput-tests off", switched.returncode == 0 and "throughput-tests" in switched.stdout, switched.stdout + switched.stderr)
     for node in (r, a, b, c):
         node.join(controller)

@@ -32,6 +32,7 @@
 //!     follow_releases: true,
 //! };
 //! let server = Server::bind(Arc::new(opened.controller), options).await?;
+//! // 返回后关闭运行时应设定等待期限（`Runtime::shutdown_timeout`），原因见 `Server::run` 的文档。
 //! server.run(async { tokio::signal::ctrl_c().await.ok(); }).await
 //! # }
 //! ```
@@ -58,6 +59,6 @@ pub mod store;
 mod sync;
 pub mod webui;
 
-pub use controller::{ALPN, Admitted, Controller, McpGrant, McpRefusal, Opened, RouteAnswers, TickFailed, Timing};
+pub use controller::{ALPN, Admitted, Controller, McpGrant, McpRefusal, Opened, RouteAnswers, TickFailed, Timing, Waits};
 pub use error::{Capability, Entity, Error, Rejection};
 pub use server::{ServeOptions, Server};

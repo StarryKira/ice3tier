@@ -110,8 +110,6 @@ else
 fi
 nodeb() { docker exec -i "$b" env I3T_LANG=en /programs/i3t --state-dir /srv/node-b "$@"; }
 join() { enroll | "$1" join > "$out/join-$2.txt" 2>&1; }
-check "node a joins" 'cat "$out/join-a.txt"' join nodea a
-check "node b joins" 'cat "$out/join-b.txt"' join nodeb b
 network_switch() { nodea set network "$1" > "$out/set-network-$1.txt" 2>&1; }
 
 start_a() {
@@ -134,6 +132,12 @@ http.server.ThreadingHTTPServer((\"0.0.0.0\", 8080), H).serve_forever()
 ' > /dev/null 2>&1 < /dev/null &"
 inb sh -c "I3T_LANG=en setsid /programs/i3t --state-dir /srv/node-b run > /srv/node-b.log 2>&1 < /dev/null &"
 start_a
+# 节点程序先起来（这时还没有加入网络，只开着本机接口），加入是请它去做的。
+answers() { "$1" key > /dev/null 2>&1; }
+check "node a's program is up before joining" 'log_a | tail -5' wait_for 30 answers nodea
+check "node b's program is up before joining" 'inb cat /srv/node-b.log | tail -5' wait_for 30 answers nodeb
+check "node a joins" 'cat "$out/join-a.txt"' join nodea a
+check "node b joins" 'cat "$out/join-b.txt"' join nodeb b
 online() { [ "$(ctl --json node list 2>/dev/null | python3 -I -c 'import json,sys; print(sum(1 for n in json.load(sys.stdin) if n["online"]))')" = 2 ]; }
 check "both nodes online" 'ctl node list' wait_for 60 online
 vnet_installed() { log_a | grep -q '虚拟网卡装好了'; }
@@ -173,11 +177,8 @@ save resolvectl-query-unknown.txt "$a" resolvectl query nobody.lab.i3t
 check "an unknown name in the domain is NXDOMAIN from the node" 'cat "$out/resolvectl-query-unknown.txt"' \
     grep -qiE 'not found|NXDOMAIN|does not exist' "$out/resolvectl-query-unknown.txt"
 
-# 关掉：停下节点（拆掉 i3t0，systemd-resolved 跟着忘掉它上面的设置），关上开关，再启动
-stop_a
-check "i3t set network off (node stopped)" 'cat "$out/set-network-off.txt"' network_switch off
-save resolvectl-after-stop.txt "$a" resolvectl status
-start_a
+# 关掉：关上开关，节点自己重启（拆掉 i3t0，systemd-resolved 跟着忘掉它上面的设置），起来时不再装网卡
+check "i3t set network off (the node restarts itself)" 'cat "$out/set-network-off.txt"' network_switch off
 a_running() { nodea status 2>&1 | grep -q 'Running i3t'; }
 check "node a runs again with the virtual adapter off" 'log_a | tail -3' wait_for 30 a_running
 sleep 2

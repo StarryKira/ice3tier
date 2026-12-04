@@ -1,0 +1,960 @@
+//! Core：一直在的节点进程，`i3t run` 做的事。
+//!
+//! 进程一启动就开着本机 RPC，节点有没有加入网络、配置对不对都一样。对节点的操作都由它做：命令行和桌面程序是它的
+//! 客户端，经本机 RPC 请它加入网络、改设置、重启，自己不碰状态目录（`docs/design/core-service.md`）。
+//!
+//! ```text
+//! Core 的运行时（一个线程，进程活多久它活多久）
+//!   ├─ 本机 RPC：握手、授权、订阅；只读的方法当场答
+//!   └─ 看护节点的循环（本模块）：一次做一件要改东西的事
+//!        └─ 节点的线程和它的运行时：连 controller、虚拟网卡、转发。可以停下、丢掉，按新的配置重新建
+//! ```
+//!
+//! 看护的循环每一轮先看该做什么（[`Core::plan`]）：
+//!
+//! - 配置读不出来或者不合法：停在 `config_error`，等人修好。
+//! - 还没有加入网络：停在 `unjoined`，等 `join`（带了 `--join-token-file` 时自己去加入）。
+//! - 有人让它停下：停在 `down`，等 `up`。
+//! - controller 吊销或者不认识这个节点：停在 `revoked`、`rejected`，等重新加入或者离开。
+//! - 别的都没有：把节点运行起来（`starting`，然后 `running`）。起不来时停在 `backoff`，过一会儿再试。
+//!
+//! 进程只在三种情况下退出：被要求停止；更新换了程序文件（请服务管理器拉起新的）；崩溃。
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::Context;
+use i3t_local::Endpoint;
+use i3t_model::Netmap;
+use i3t_model::local::{
+    CoreState, ErrorCode, Hosts, Identity, JoinParams, LiveStatus, LocalAllowParams, LocalDenyParams, LocalDenyResult, LocalEntry,
+    NetmapSummary, PingReport, RestartReason, Role, SetParams, SetResult, Settings, Supervisor, method, timestamp,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::config::{Change, Config, InvalidConfig, LocalAccess, Setting};
+use crate::join::{self, JoinOptions, JoinRefusal};
+use crate::local::{self, Access, Account, Asked, Backend, LogHub, Refusal, Rpc};
+use crate::node::{self, Outcome, Source, Start, StopError, UpdateStartup};
+use crate::ping;
+use crate::program::Program;
+use crate::runtime::Runtime;
+use crate::state::StateDir;
+use crate::status::live_status;
+use crate::texts::Texts;
+
+/// 节点没能起来时，第一次隔多久再试；之后每次翻倍。
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+/// 最长隔这么久。
+const LONGEST_RETRY: Duration = Duration::from_secs(60);
+/// 节点运行了这么久才停下，下次没起来时从 [`FIRST_RETRY`] 重新算。
+const SETTLED: Duration = Duration::from_secs(30);
+/// 丢掉节点的运行时最多等这么久：还在跑的阻塞任务（比如正在执行的系统命令）超过它就不等了。
+const TEARDOWN: Duration = Duration::from_secs(5);
+
+/// Core 怎么开。
+pub struct Setup {
+    pub state: StateDir,
+    pub source: Source,
+    pub program: Program,
+    /// 谁在看护这个进程（退出之后谁把它拉起来），本机 RPC 告诉客户端；终端里运行时没有。
+    pub supervisor: Option<Supervisor>,
+    /// `--join-token-file` 给的注册令牌：只在从没加入过时用它加入。启动时已经加入过的话不用它，被吊销、离开之后也不用。
+    pub join_token: Option<String>,
+    /// 按工作线程数建节点的运行时。
+    pub runtime: fn(usize) -> std::io::Result<tokio::runtime::Runtime>,
+    /// 每读到一份合法的配置调用一次：日志的级别跟着配置走。
+    pub on_config: Box<dyn Fn(&Config) + Send + Sync>,
+    /// 日志的集散处，订阅 `log` 用；没有时不支持订阅日志。
+    pub logs: Option<Arc<LogHub>>,
+}
+
+/// 运行 Core，直到 `shutdown` 完成，或者更新换了程序文件、要换一个进程。
+///
+/// 要在一个单线程的运行时上调用：本机 RPC 和看护节点的循环都跑在它上面，节点另有自己的线程和运行时。
+///
+/// # Errors
+///
+/// 同一个状态目录已经有另一个 Core 在运行。别的问题（没加入、配置有误、端口被占）都不算错：Core 停在对应的阶段。
+pub async fn run(setup: Setup, shutdown: impl Future<Output = ()>) -> anyhow::Result<Outcome> {
+    let Setup { state, source, program, supervisor, join_token, runtime, on_config, logs } = setup;
+    // 密钥在 Core 第一次启动时生成：没加入时也有公钥可看，加入时用的就是它。
+    if let Err(error) = state.key_or_generate() {
+        tracing::error!("无法读取或生成节点密钥：{error:#}");
+    }
+    let (core, states) = watch::channel(CoreState::Starting);
+    let (commands, asked) = mpsc::channel(16);
+    let version = program.version.to_string();
+    let shared = Arc::new(Shared { state, source, program, core, live: Mutex::default(), commands, updates: Arc::default() });
+    let rpc = match Rpc::start(&Endpoint::of(shared.state.path()), Front(Arc::clone(&shared)), version, supervisor, states, logs) {
+        Ok(rpc) => Some(rpc),
+        Err(error) if error.is::<local::AlreadyServed>() => return Err(error),
+        Err(error) => {
+            tracing::error!("本机接口启动失败，i3t 的各个命令和桌面程序将无法与节点交互：{error:#}");
+            None
+        }
+    };
+    let mut keeper = Core {
+        shared: Arc::clone(&shared),
+        rpc,
+        asked,
+        runtime,
+        on_config,
+        join_token,
+        next_join: None,
+        verdict: None,
+        local: None,
+        failure: None,
+        delay: FIRST_RETRY,
+    };
+    tokio::pin!(shutdown);
+    let outcome = keeper.keep(shutdown).await;
+    tracing::info!("节点程序停止");
+    // 订阅了 `state` 的先看到这个阶段，然后每条连接收到 `bye`。
+    keeper.set_state(match outcome {
+        Outcome::Restart => CoreState::Restarting { reason: RestartReason::Update },
+        Outcome::Stopped => CoreState::Stopping,
+    });
+    if let Some(rpc) = keeper.rpc.take() {
+        rpc.stop().await;
+    }
+    Ok(outcome)
+}
+
+/// 本机 RPC 和看护的循环共用的东西。
+struct Shared {
+    state: StateDir,
+    source: Source,
+    program: Program,
+    core: watch::Sender<CoreState>,
+    /// 运行着的节点；没有在运行时是空的。
+    live: Mutex<Option<Live>>,
+    /// 要改东西的调用交给看护的循环。
+    commands: mpsc::Sender<Command>,
+    /// 更新的启动检查：一个进程做一次，节点在进程内重启时沿用。
+    updates: Arc<UpdateStartup>,
+}
+
+/// 运行着的节点：它自己，和它的运行时。问它的事在它的运行时上做，运行时没了就算没问到。
+#[derive(Clone)]
+struct Live {
+    runtime: Arc<Runtime>,
+    handle: tokio::runtime::Handle,
+}
+
+/// 一次要改东西的调用，和把结果送回去的地方。
+struct Command {
+    asked: Asked,
+    reply: oneshot::Sender<Result<Value, Refusal>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 结果写成应答里的 `value`。
+fn value<T: Serialize>(result: &T, t: &Texts) -> Result<Value, Refusal> {
+    serde_json::to_value(result).map_err(|error| internal(t, &error))
+}
+
+fn internal(t: &Texts, error: &dyn std::fmt::Display) -> Refusal {
+    (ErrorCode::Internal, (t.rpc.internal)(&error.to_string()))
+}
+
+fn bad_request(t: &Texts, detail: &dyn std::fmt::Display) -> Refusal {
+    (ErrorCode::BadRequest, (t.rpc.bad_request)(&detail.to_string()))
+}
+
+fn wrong_state(t: &Texts, method: &str, state: &CoreState) -> Refusal {
+    (ErrorCode::WrongState, (t.rpc.wrong_state)(method, state.spelling()))
+}
+
+/// 一个方法在 Core 现在的阶段能不能做：`docs/design/core-service.md` 第 4.3 节的那张表。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// 做。
+    Go,
+    /// 已经是那样了：什么也不做，照样回成功。
+    Nothing,
+    /// 这个阶段做不了。
+    WrongState,
+    /// 已经加入了网络。
+    AlreadyJoined,
+}
+
+/// `fixed` 是静态模式：netmap 来自文件，没有 controller，谈不上加入和离开。
+fn gate(method: &str, state: &CoreState, fixed: bool) -> Gate {
+    use CoreState::{Backoff, ConfigError, Down, Joining, Rejected, Restarting, Revoked, Running, Starting, Stopping, Unjoined, Unknown};
+    let moving = matches!(state, Starting | Restarting { .. } | Joining | Stopping | Unknown);
+    let broken = matches!(state, ConfigError { .. });
+    match method {
+        method::SETTINGS | method::LOCAL_LIST | method::LOCAL_ALLOW | method::LOCAL_DENY if broken => Gate::WrongState,
+        method::SET | method::RESTART | method::DOWN | method::UP | method::JOIN | method::LEAVE if moving => Gate::WrongState,
+        method::DOWN if matches!(state, Down) => Gate::Nothing,
+        method::UP if !matches!(state, Down) => Gate::Nothing,
+        method::JOIN | method::LEAVE if fixed || broken => Gate::WrongState,
+        method::JOIN => match state {
+            Unjoined | Revoked | Rejected => Gate::Go,
+            Running | Down | Backoff { .. } => Gate::AlreadyJoined,
+            _ => Gate::WrongState,
+        },
+        method::LEAVE if matches!(state, Unjoined) => Gate::Nothing,
+        _ => Gate::Go,
+    }
+}
+
+/// 本机 RPC 问 Core 的地方。只读的当场答；要改东西的交给看护的循环，一次做一件。
+struct Front(Arc<Shared>);
+
+impl Backend for Front {
+    fn status(&self) -> Option<LiveStatus> {
+        lock(&self.0.live).as_ref().map(|live| live_status(&live.runtime))
+    }
+
+    fn ping(&self, peer: String, count: u32) -> impl Future<Output = Option<PingReport>> + Send + 'static {
+        let live = lock(&self.0.live).clone();
+        async move {
+            let Live { runtime, handle } = live?;
+            // 在节点的运行时上量：节点重启、运行时没了的时候这个任务随之取消。
+            handle.spawn(async move { ping::ping(&runtime, &peer, count).await }).await.ok()
+        }
+    }
+
+    fn ask(&self, asked: Asked) -> impl Future<Output = Result<Value, Refusal>> + Send + 'static {
+        let shared = Arc::clone(&self.0);
+        async move {
+            let t = asked.t;
+            let state = shared.core.borrow().clone();
+            let reading = matches!(asked.method.as_str(), method::IDENTITY | method::SETTINGS | method::HOSTS | method::LOCAL_LIST);
+            if reading && gate(&asked.method, &state, shared.fixed()) == Gate::WrongState {
+                return Err(wrong_state(t, &asked.method, &state));
+            }
+            match asked.method.as_str() {
+                method::IDENTITY => value(&shared.identity().map_err(|error| internal(t, &format!("{error:#}")))?, t),
+                method::SETTINGS => value(&shared.settings().map_err(|error| internal(t, &format!("{error:#}")))?, t),
+                method::HOSTS => value(&shared.hosts().map_err(|error| internal(t, &format!("{error:#}")))?, t),
+                method::LOCAL_LIST => {
+                    // 按名字找账户可能要问目录服务（LDAP 之类），慢：放到阻塞线程上，不卡住别的连接。
+                    let listed = tokio::task::spawn_blocking(move || shared.listed()).await.map_err(|error| internal(t, &error))?;
+                    value(&listed.map_err(|error| internal(t, &format!("{error:#}")))?, t)
+                }
+                _ => {
+                    // 看护的循环不在了：Core 正在停止。
+                    let gone = |method: &str| wrong_state(t, method, &CoreState::Stopping);
+                    let name = asked.method.clone();
+                    let (reply, answer) = oneshot::channel();
+                    shared.commands.send(Command { asked, reply }).await.map_err(|_| gone(&name))?;
+                    answer.await.map_err(|_| gone(&name))?
+                }
+            }
+        }
+    }
+}
+
+impl Shared {
+    fn fixed(&self) -> bool {
+        matches!(self.source, Source::Static(_))
+    }
+
+    /// 手上那份 netmap：加入网络之后 controller 给的，或者静态模式下文件里的。没有加入时没有。
+    fn netmap(&self) -> anyhow::Result<Option<Netmap>> {
+        match &self.source {
+            Source::Controller if self.state.controller()?.is_none() => Ok(None),
+            Source::Controller => self.state.netmap(),
+            Source::Static(path) => node::read_static(path).map(Some),
+        }
+    }
+
+    /// 节点是谁、在哪个网络。读不出的部分（文件坏了：Core 这时停在 `backoff`，`status` 要说得出原因）记一条警告、
+    /// 当作没有，能读的照样给。
+    fn identity(&self) -> anyhow::Result<Identity> {
+        fn readable<T>(what: &str, read: anyhow::Result<Option<T>>) -> Option<T> {
+            read.unwrap_or_else(|error| {
+                tracing::warn!("读不出{what}：{error:#}");
+                None
+            })
+        }
+        let public_key = readable("节点密钥", self.state.key()).map(|key| key.public().to_string()).unwrap_or_default();
+        let controller = match self.source {
+            Source::Controller => readable("controller 的记录", self.state.controller()).map(|controller| controller.address),
+            Source::Static(_) => None,
+        };
+        let Some(netmap) = readable("netmap", self.netmap()) else { return Ok(Identity { public_key, controller, ..Identity::default() }) };
+        Ok(Identity {
+            public_key,
+            controller,
+            network: Some(netmap.network.name.clone()),
+            network_cidr: Some(netmap.network.cidr),
+            node: Some(netmap.me.name.clone()),
+            fqdn: Some(format!("{}.{}", netmap.me.name, netmap.network.domain)),
+            virtual_ip: Some(netmap.me.virtual_ip),
+            netmap: Some(NetmapSummary { version: netmap.version, peers: netmap.peers.len(), relays: netmap.relays.len() }),
+        })
+    }
+
+    fn settings(&self) -> anyhow::Result<Settings> {
+        let path = self.state.config_path();
+        let config = Config::load(&path)?;
+        Ok(Settings {
+            port: config.port,
+            can_exit: config.declare.exit,
+            can_relay: config.declare.relay,
+            relay_address: config.declare.relay_address,
+            throughput_tests: config.tests.throughput,
+            profile: config.performance.profile.spelling().to_owned(),
+            network: config.network.enabled,
+            firewall: config.network.firewall,
+            mtu: config.network.mtu,
+            offload: config.network.offload,
+            down: self.state.is_down()?,
+            config_path: path.display().to_string(),
+        })
+    }
+
+    fn hosts(&self) -> anyhow::Result<Hosts> {
+        let block = self.netmap()?.map(|netmap| i3t_vnet::names::hosts_block(&crate::vnet::names_of(&netmap))).unwrap_or_default();
+        Ok(Hosts { block })
+    }
+
+    /// `[local]` 的每一项，和它现在解析成的账户。
+    fn listed(&self) -> anyhow::Result<Vec<LocalEntry>> {
+        let config = Config::load(&self.state.config_path())?;
+        let entries = [(Role::Operator, &config.local.operators), (Role::Reader, &config.local.readers)];
+        Ok(entries
+            .into_iter()
+            .flat_map(|(role, list)| list.iter().map(move |entry| (role, entry)))
+            .map(|(role, entry)| LocalEntry {
+                account: entry.clone(),
+                role,
+                resolved: entry.parse::<Account>().ok().and_then(|account| local::resolve(&account).ok().flatten()),
+            })
+            .collect())
+    }
+}
+
+/// 看护节点的循环。
+struct Core {
+    shared: Arc<Shared>,
+    rpc: Option<Rpc<Front>>,
+    asked: mpsc::Receiver<Command>,
+    runtime: fn(usize) -> std::io::Result<tokio::runtime::Runtime>,
+    on_config: Box<dyn Fn(&Config) + Send + Sync>,
+    join_token: Option<String>,
+    /// 用 `--join-token-file` 的令牌上次没加入成，下次什么时候再试。记在这里而不是 [`Core::hold`] 里：改设置、重启这些
+    /// 调用让它重新进入时照样等到点，不会马上再去连 controller。
+    next_join: Option<tokio::time::Instant>,
+    /// controller 对这个节点的裁决（`revoked`、`rejected`）：重新加入、离开或者有人要它重试之前一直算数。
+    verdict: Option<CoreState>,
+    /// 这一轮读到的 `[local]`，还没按名字找成账户（[`Core::resolve_access`]）。
+    local: Option<LocalAccess>,
+    /// 节点上次为什么没起来；下一轮据此停在 `backoff`。
+    failure: Option<String>,
+    /// 下一次没起来时隔多久再试。
+    delay: Duration,
+}
+
+/// 这一轮做什么。
+enum Plan {
+    /// 节点不运行，Core 停在这个阶段等。
+    Hold(CoreState),
+    /// 把节点运行起来，用这么多工作线程。
+    Run(usize),
+}
+
+/// 一轮之后。
+enum Step {
+    /// 再看一遍该做什么。
+    Again,
+    /// 进程该退出了。
+    Exit(Outcome),
+}
+
+/// 处理完一次调用之后。
+enum Flow {
+    /// 接着等。
+    Keep,
+    /// 情况变了，再看一遍该做什么。节点原来在运行的话，这时已经停下了。
+    Again,
+    /// 进程该退出了。
+    Exit(Outcome),
+}
+
+/// `set` 写了什么。
+enum Applied {
+    /// 什么也没改（只有不再起作用的 `can-forward`）。
+    Nothing,
+    /// 写进了配置文件。`switched_off`：其中关掉了虚拟网卡或者防火墙。
+    Changed { switched_off: bool },
+}
+
+/// 一个正在运行（或者正在起来）的节点。
+struct Node {
+    stop: Option<oneshot::Sender<()>>,
+    done: oneshot::Receiver<anyhow::Result<Outcome>>,
+    /// 它已经停下了，结果也取走了。
+    ended: bool,
+}
+
+type Shutdown<'a, S> = Pin<&'a mut S>;
+
+impl Core {
+    fn set_state(&self, next: CoreState) {
+        self.shared.core.send_if_modified(|state| {
+            if *state == next {
+                return false;
+            }
+            tracing::info!(from = state.spelling(), to = next.spelling(), "节点程序进入新的阶段");
+            *state = next;
+            true
+        });
+    }
+
+    fn set_access(&self, access: Access) {
+        if let Some(rpc) = &self.rpc {
+            rpc.set_access(access);
+        }
+    }
+
+    async fn keep<S: Future<Output = ()>>(&mut self, mut shutdown: Shutdown<'_, S>) -> Outcome {
+        loop {
+            let plan = self.plan();
+            self.resolve_access().await;
+            let step = match plan {
+                Plan::Hold(held) => {
+                    self.set_state(held.clone());
+                    self.hold(&held, shutdown.as_mut()).await
+                }
+                Plan::Run(threads) => self.run_node(threads, shutdown.as_mut()).await,
+            };
+            if let Step::Exit(outcome) = step {
+                return outcome;
+            }
+        }
+    }
+
+    /// 看状态目录里现在的样子，定这一轮做什么。
+    fn plan(&mut self) -> Plan {
+        if let Some(message) = self.failure.take() {
+            return Plan::Hold(self.backoff(message));
+        }
+        let state = &self.shared.state;
+        let config = match Config::load(&state.config_path()) {
+            Ok(config) => config,
+            Err(error) => return Plan::Hold(self.unusable(&error)),
+        };
+        (self.on_config)(&config);
+        self.local = Some(config.local.clone());
+        // 节点要的三样：controller 的记录、它给的 netmap、节点密钥。缺一样就是没加入（密钥丢了的要重新加入）。
+        let joined = match self.shared.source {
+            Source::Controller => {
+                state.controller().and_then(|controller| Ok(controller.is_some() && state.netmap()?.is_some() && state.key()?.is_some()))
+            }
+            Source::Static(_) => Ok(true),
+        };
+        match joined {
+            Ok(true) => {
+                // 加入过的节点不用 `--join-token-file` 的令牌：以后被吊销、离开了，也不拿它自己加入回来。
+                if self.join_token.take().is_some() {
+                    tracing::info!("这个节点已经加入过网络，不用 --join-token-file 的令牌");
+                }
+            }
+            Ok(false) => return Plan::Hold(CoreState::Unjoined),
+            Err(error) => return Plan::Hold(self.backoff(format!("{error:#}"))),
+        }
+        match state.is_down() {
+            Ok(false) => {}
+            Ok(true) => return Plan::Hold(CoreState::Down),
+            Err(error) => return Plan::Hold(self.backoff(format!("{error:#}"))),
+        }
+        if let Some(verdict) = &self.verdict {
+            return Plan::Hold(verdict.clone());
+        }
+        match node::starting_performance(state, &self.shared.source) {
+            Ok(performance) => Plan::Run(performance.threads),
+            Err(error) => Plan::Hold(self.unusable(&error)),
+        }
+    }
+
+    /// 按这一轮读到的 `[local]` 换上新的访问规则。按名字找账户可能要问目录服务（LDAP 之类），慢：放到阻塞线程上，
+    /// 本机 RPC 这期间照常答。
+    async fn resolve_access(&mut self) {
+        if let Some(local) = self.local.take() {
+            let access = tokio::task::spawn_blocking(move || Access::resolve(&local)).await.unwrap_or_default();
+            self.set_access(access);
+        }
+    }
+
+    /// 节点起不来时停在哪个阶段：配置有误就等人修，别的过一会儿再试。
+    fn unusable(&mut self, error: &anyhow::Error) -> CoreState {
+        if error.chain().any(|cause| cause.is::<InvalidConfig>()) {
+            // `[local]` 读不出来：只放 root、Core 自己的账户（Windows 上还有提权的管理员）进来。
+            self.local = None;
+            self.set_access(Access::default());
+            tracing::error!("配置文件有误，节点不启动；修正之后执行 i3t restart：{error:#}");
+            return CoreState::ConfigError { message: format!("{error:#}"), path: self.shared.state.config_path().display().to_string() };
+        }
+        self.backoff(format!("{error:#}"))
+    }
+
+    /// 停在 `backoff`：这次隔 [`Core::delay`]，下次翻倍。
+    fn backoff(&mut self, message: String) -> CoreState {
+        let wait = self.delay;
+        tracing::error!(retry_in = ?wait, "节点没能起来，稍后再试：{message}");
+        CoreState::Backoff { message, retry_at: timestamp(SystemTime::now() + wait, false) }
+    }
+
+    /// 节点不运行的阶段：等人来改变它，或者到点再试。
+    async fn hold<S: Future<Output = ()>>(&mut self, held: &CoreState, mut shutdown: Shutdown<'_, S>) -> Step {
+        let unjoined = matches!(held, CoreState::Unjoined);
+        // 到点要做的事：退避到点再试，或者拿着 `--join-token-file` 的令牌去加入。
+        let mut due = match held {
+            CoreState::Backoff { .. } => {
+                let wait = self.delay;
+                self.delay = (self.delay * 2).min(LONGEST_RETRY);
+                Some(Box::pin(tokio::time::sleep(wait)))
+            }
+            CoreState::Unjoined if self.join_token.is_some() => {
+                Some(Box::pin(tokio::time::sleep_until(self.next_join.unwrap_or_else(tokio::time::Instant::now))))
+            }
+            _ => None,
+        };
+        loop {
+            tokio::select! {
+                () = shutdown.as_mut() => return Step::Exit(Outcome::Stopped),
+                Some(command) = self.asked.recv() => match self.command(command, None, shutdown.as_mut()).await {
+                    Flow::Keep => {}
+                    Flow::Again => return Step::Again,
+                    Flow::Exit(outcome) => return Step::Exit(outcome),
+                },
+                () = async { match due.as_mut() { Some(due) => due.await, None => std::future::pending().await } } => {
+                    if !unjoined {
+                        self.set_state(CoreState::Restarting { reason: RestartReason::Retry });
+                        return Step::Again;
+                    }
+                    match self.join_with_the_token(shutdown.as_mut()).await {
+                        Ok(Flow::Keep) => due = None,
+                        Ok(Flow::Again) => return Step::Again,
+                        Ok(Flow::Exit(outcome)) => return Step::Exit(outcome),
+                        Err(wait) => {
+                            let at = tokio::time::Instant::now() + wait;
+                            self.next_join = Some(at);
+                            due = Some(Box::pin(tokio::time::sleep_until(at)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 用 `--join-token-file` 的令牌加入。连不上 controller 时返回 `Err`：隔这么久再试。
+    async fn join_with_the_token<S: Future<Output = ()>>(&mut self, shutdown: Shutdown<'_, S>) -> Result<Flow, Duration> {
+        let Some(token) = self.join_token.clone() else { return Ok(Flow::Keep) };
+        self.set_state(CoreState::Joining);
+        let joining = join::join(&self.shared.state, &token, JoinOptions::default(), &self.shared.program);
+        let joined = tokio::select! {
+            joined = joining => joined,
+            () = shutdown => return Ok(Flow::Exit(Outcome::Stopped)),
+        };
+        match joined {
+            Ok(netmap) => {
+                tracing::info!(network = %netmap.network.name, node = %netmap.me.name, "已用 --join-token-file 的令牌加入网络");
+                self.join_token = None;
+                self.delay = FIRST_RETRY;
+                self.set_state(CoreState::Restarting { reason: RestartReason::Joined });
+                Ok(Flow::Again)
+            }
+            Err(error) if error.is::<JoinRefusal>() => {
+                tracing::error!("--join-token-file 的令牌用不了，不再重试；请换一个令牌执行 i3t join：{error:#}");
+                self.join_token = None;
+                self.set_state(CoreState::Unjoined);
+                Ok(Flow::Keep)
+            }
+            Err(error) => {
+                let wait = self.delay;
+                self.delay = (self.delay * 2).min(LONGEST_RETRY);
+                tracing::warn!(retry_in = ?wait, "用 --join-token-file 的令牌加入网络没有成，稍后再试：{error:#}");
+                self.set_state(CoreState::Unjoined);
+                Err(wait)
+            }
+        }
+    }
+
+    /// 把节点运行起来，直到它停下：有人要它停、要它重启，它自己出了错，或者更新换了程序。
+    async fn run_node<S: Future<Output = ()>>(&mut self, threads: usize, mut shutdown: Shutdown<'_, S>) -> Step {
+        self.set_state(CoreState::Starting);
+        let (stop, stopped) = oneshot::channel::<()>();
+        let (finished, done) = oneshot::channel();
+        let (up, ready) = oneshot::channel::<Live>();
+        // 等到过一次（起来了，或者没起来就结束了）之后不再等它。
+        let mut ready = Some(ready);
+        let build = self.runtime;
+        let ending = Arc::clone(&self.shared);
+        // 节点开始收拾了。它和"起来了"这两件事由节点的线程先后报，看护的循环却可能后看到"起来了"：拿着同一把锁做，
+        // 收拾之后到的"起来了"不再算数，不会把要没了的运行时放回去、把 `restarting` 改回 `running`。
+        let finishing = Arc::new(Mutex::new(false));
+        let finished_flag = Arc::clone(&finishing);
+        let start = Start {
+            state: self.shared.state.clone(),
+            source: self.shared.source.clone(),
+            program: self.shared.program.clone(),
+            threads,
+            ready: Box::new(move |runtime| {
+                let _ = up.send(Live { runtime, handle: tokio::runtime::Handle::current() });
+            }),
+            ending: Box::new(move |outcome| {
+                // 节点要收拾了：不再问它；换了程序的话让客户端先知道进程要重新起来。
+                let mut finishing = lock(&finished_flag);
+                *finishing = true;
+                lock(&ending.live).take();
+                if matches!(outcome, Ok(Outcome::Restart)) {
+                    ending.core.send_replace(CoreState::Restarting { reason: RestartReason::Update });
+                }
+                drop(finishing);
+            }),
+            updates: Arc::clone(&self.shared.updates),
+        };
+        let spawned = std::thread::Builder::new().name("i3t-node".to_owned()).spawn(move || {
+            let result = match build(threads) {
+                Ok(runtime) => {
+                    let result = runtime.block_on(node::run(start, async {
+                        // 发的一端没了也算要它停。
+                        let _ = stopped.await;
+                    }));
+                    runtime.shutdown_timeout(TEARDOWN);
+                    result
+                }
+                Err(error) => Err(anyhow::Error::new(error).context("建立节点的运行时")),
+            };
+            let _ = finished.send(result);
+        });
+        if let Err(error) = spawned {
+            self.failure = Some(format!("无法启动节点的线程：{error}"));
+            return Step::Again;
+        }
+        let mut node = Node { stop: Some(stop), done, ended: false };
+        let mut since = None;
+        loop {
+            tokio::select! {
+                () = shutdown.as_mut() => {
+                    // 先告诉本机的客户端，再拆虚拟网卡。
+                    self.set_state(CoreState::Stopping);
+                    return Step::Exit(self.stop(&mut node).await.unwrap_or(Outcome::Stopped));
+                }
+                live = async { match ready.as_mut() { Some(ready) => ready.await.ok(), None => std::future::pending().await } } => {
+                    ready = None;
+                    let finishing = lock(&finishing);
+                    if let Some(live) = live
+                        && !*finishing
+                    {
+                        *lock(&self.shared.live) = Some(live);
+                        since = Some(Instant::now());
+                        self.set_state(CoreState::Running);
+                    }
+                    drop(finishing);
+                }
+                result = &mut node.done => {
+                    node.ended = true;
+                    lock(&self.shared.live).take();
+                    if since.is_some_and(|since| since.elapsed() >= SETTLED) {
+                        self.delay = FIRST_RETRY;
+                    }
+                    return self.ended(result.unwrap_or_else(|_| Err(anyhow::anyhow!("节点的线程没有交代结果就结束了"))));
+                }
+                Some(command) = self.asked.recv() => match self.command(command, Some(&mut node), shutdown.as_mut()).await {
+                    Flow::Keep => {}
+                    Flow::Again => {
+                        return match self.stop(&mut node).await {
+                            Some(outcome) => Step::Exit(outcome),
+                            None => Step::Again,
+                        };
+                    }
+                    Flow::Exit(outcome) => {
+                        self.stop(&mut node).await;
+                        return Step::Exit(outcome);
+                    }
+                },
+            }
+        }
+    }
+
+    /// 节点自己停下了：看是为什么。
+    fn ended(&mut self, result: anyhow::Result<Outcome>) -> Step {
+        let error = match result {
+            Ok(Outcome::Restart) => return Step::Exit(Outcome::Restart),
+            // 没有人要它停：照常再起来。
+            Ok(Outcome::Stopped) => return Step::Again,
+            Err(error) => error,
+        };
+        match error.downcast_ref::<StopError>() {
+            Some(StopError::Revoked) => {
+                tracing::error!("controller 吊销了这个节点。重新加入：echo <令牌> | i3t join");
+                self.verdict = Some(CoreState::Revoked);
+            }
+            Some(StopError::Rejected) => {
+                tracing::error!("{}", StopError::Rejected);
+                self.verdict = Some(CoreState::Rejected);
+            }
+            // 看护的循环刚看过节点要的东西都在，节点却说缺：中间被删掉了。下一轮看得出来缺什么，可万一看的和节点读的
+            // 不一致，马上再起只会空转：按没起来处理，过一会儿再看。
+            Some(StopError::NotJoined) => self.failure = Some(format!("{error:#}")),
+            // 配置有误的话下一轮读配置时会停在 `config_error`；别的过一会儿再试。
+            None if error.chain().any(|cause| cause.is::<InvalidConfig>()) => {}
+            None => self.failure = Some(format!("{error:#}")),
+        }
+        Step::Again
+    }
+
+    /// 让节点停下，等它收拾完。它正好换了程序（更新完成）时返回要换进程。
+    async fn stop(&mut self, node: &mut Node) -> Option<Outcome> {
+        if node.ended {
+            return None;
+        }
+        node.ended = true;
+        lock(&self.shared.live).take();
+        if let Some(stop) = node.stop.take() {
+            let _ = stop.send(());
+        }
+        match (&mut node.done).await {
+            Ok(Ok(Outcome::Restart)) => Some(Outcome::Restart),
+            Ok(Ok(Outcome::Stopped)) | Err(_) => None,
+            Ok(Err(error)) => {
+                tracing::debug!("节点停下时报了错：{error:#}");
+                None
+            }
+        }
+    }
+
+    /// 做一次要改东西的调用。`node` 是正在运行的节点（有的话）。
+    async fn command<S: Future<Output = ()>>(&mut self, command: Command, node: Option<&mut Node>, shutdown: Shutdown<'_, S>) -> Flow {
+        let Command { asked, reply } = command;
+        let t = asked.t;
+        let state = self.shared.core.borrow().clone();
+        let answer = |reply: oneshot::Sender<_>, result: Result<Value, Refusal>| {
+            // 客户端等不及走了：做了的照样算数。
+            let _ = reply.send(result);
+        };
+        match gate(&asked.method, &state, self.shared.fixed()) {
+            Gate::Go => {}
+            Gate::Nothing => {
+                // 没加入时让它停着的开关也收回来。
+                if asked.method == method::UP
+                    && let Err(error) = self.shared.state.set_down(false)
+                {
+                    answer(reply, Err(internal(t, &format!("{error:#}"))));
+                    return Flow::Keep;
+                }
+                answer(reply, Ok(json!({})));
+                return Flow::Keep;
+            }
+            // 静态模式下不是阶段的问题：说清楚为什么谈不上加入和离开。
+            Gate::WrongState if self.shared.fixed() && matches!(asked.method.as_str(), method::JOIN | method::LEAVE) => {
+                answer(reply, Err((ErrorCode::WrongState, t.rpc.fixed_netmap.to_owned())));
+                return Flow::Keep;
+            }
+            Gate::WrongState => {
+                answer(reply, Err(wrong_state(t, &asked.method, &state)));
+                return Flow::Keep;
+            }
+            Gate::AlreadyJoined => {
+                answer(reply, Err((ErrorCode::AlreadyJoined, t.rpc.already_joined.to_owned())));
+                return Flow::Keep;
+            }
+        }
+        tracing::info!(who = %asked.who, method = %asked.method, "本机接口：收到操作");
+        match asked.method.as_str() {
+            method::SET => match self.set(&asked) {
+                Err(refusal) => {
+                    answer(reply, Err(refusal));
+                    Flow::Keep
+                }
+                Ok(Applied::Nothing) => {
+                    answer(reply, value(&SetResult { restarted: false }, t));
+                    Flow::Keep
+                }
+                Ok(Applied::Changed { switched_off }) => {
+                    // 节点在运行的要重启；配置有误、退避着的这就按新的配置起来。别的阶段（没加入、停着……）下次起来时生效。
+                    let restarted = node.is_some() || matches!(state, CoreState::ConfigError { .. } | CoreState::Backoff { .. });
+                    answer(reply, value(&SetResult { restarted }, t));
+                    let flow = self.restart(node, RestartReason::Settings).await;
+                    // 关了虚拟网卡或者防火墙：节点（有的话）已经停下、拆了自己的规则，被杀掉的进程留下的这时拆掉。
+                    // 节点没在运行（停着、没加入、退避着）时也拆，不用等它下次起来。
+                    if switched_off {
+                        crate::vnet::clean_leftovers("关闭了虚拟网卡或防火墙").await;
+                    }
+                    flow
+                }
+            },
+            method::RESTART => {
+                answer(reply, Ok(json!({})));
+                // 有人要它重试：controller 的裁决和退避都从头来。
+                self.verdict = None;
+                self.delay = FIRST_RETRY;
+                self.next_join = None;
+                self.restart(node, RestartReason::Requested).await
+            }
+            method::DOWN | method::LEAVE => {
+                let leaving = asked.method == method::LEAVE;
+                let flow = self.restart(node, RestartReason::Requested).await;
+                let done = if leaving { self.shared.state.forget_network() } else { self.shared.state.set_down(true) };
+                if leaving && done.is_ok() {
+                    self.verdict = None;
+                }
+                answer(reply, done.map(|()| json!({})).map_err(|error| internal(t, &format!("{error:#}"))));
+                flow
+            }
+            method::UP => match self.shared.state.set_down(false) {
+                Ok(()) => {
+                    answer(reply, Ok(json!({})));
+                    self.set_state(CoreState::Restarting { reason: RestartReason::Requested });
+                    Flow::Again
+                }
+                Err(error) => {
+                    answer(reply, Err(internal(t, &format!("{error:#}"))));
+                    Flow::Keep
+                }
+            },
+            method::JOIN => self.join(asked, reply, &state, shutdown).await,
+            method::LOCAL_ALLOW | method::LOCAL_DENY => {
+                answer(reply, self.change_access(&asked).await);
+                Flow::Keep
+            }
+            other => {
+                answer(reply, Err((ErrorCode::UnknownMethod, (t.rpc.unknown_method)(other))));
+                Flow::Keep
+            }
+        }
+    }
+
+    /// 节点在运行的话让它停下，下一轮按新的情况重新来。客户端从这时起看到 `restarting`，直到下一轮定下阶段：节点没在
+    /// 运行时也是，否则下一轮按名字找账户让出的那一会儿，客户端会读到旧的阶段（比如修好之前的 `config_error`）。
+    async fn restart(&mut self, node: Option<&mut Node>, reason: RestartReason) -> Flow {
+        self.set_state(CoreState::Restarting { reason });
+        let Some(node) = node else { return Flow::Again };
+        match self.stop(node).await {
+            Some(outcome) => Flow::Exit(outcome),
+            None => Flow::Again,
+        }
+    }
+
+    /// `set`：全部校验过才写，写一次。返回有没有真的改了什么。
+    fn set(&self, asked: &Asked) -> Result<Applied, Refusal> {
+        let t = asked.t;
+        let params: SetParams = serde_json::from_value(asked.params.clone()).map_err(|error| bad_request(t, &error))?;
+        // 名字、值写得不对：说明本身就是给人看的，不再套一层"请求有误"。
+        let changes = params
+            .changes
+            .iter()
+            .map(|change| Setting::parse_in(&change.setting, t)?.change_in(&change.value, t))
+            .collect::<anyhow::Result<Vec<Change>>>()
+            .map_err(|error| (ErrorCode::BadRequest, error.to_string()))?;
+        if changes.is_empty() {
+            return Err((ErrorCode::BadRequest, t.rpc.no_changes.to_owned()));
+        }
+        // 不再起作用的 `can-forward` 照收，什么也不改。
+        if changes.iter().all(|change| matches!(change, Change::CanForward(_))) {
+            return Ok(Applied::Nothing);
+        }
+        let switched_off = changes.iter().any(|change| matches!(change, Change::Network(false) | Change::Firewall(false)));
+        Config::apply(&self.shared.state.config_path(), &changes).map_err(|error| {
+            if error.chain().any(|cause| cause.is::<InvalidConfig>()) {
+                (ErrorCode::BadRequest, format!("{error:#}"))
+            } else {
+                internal(t, &format!("{error:#}"))
+            }
+        })?;
+        Ok(Applied::Changed { switched_off })
+    }
+
+    /// `join`：注册，记下 controller 和它给的 netmap，然后把节点运行起来。
+    async fn join<S: Future<Output = ()>>(
+        &mut self,
+        asked: Asked,
+        reply: oneshot::Sender<Result<Value, Refusal>>,
+        before: &CoreState,
+        shutdown: Shutdown<'_, S>,
+    ) -> Flow {
+        let t = asked.t;
+        let params: JoinParams = match serde_json::from_value(asked.params) {
+            Ok(params) => params,
+            Err(error) => {
+                let _ = reply.send(Err(bad_request(t, &error)));
+                return Flow::Keep;
+            }
+        };
+        self.set_state(CoreState::Joining);
+        let options = JoinOptions { can_exit: params.can_exit, can_relay: params.can_relay };
+        let joining = join::join(&self.shared.state, &params.token, options, &self.shared.program);
+        let joined = tokio::select! {
+            joined = joining => joined,
+            () = shutdown => return Flow::Exit(Outcome::Stopped),
+        };
+        match joined {
+            Ok(netmap) => {
+                tracing::info!(who = %asked.who, network = %netmap.network.name, node = %netmap.me.name, "已加入网络");
+                // 上一个网络留下的记录（分配的端口、出口的用量）对这个网络没有意义。
+                if let Err(error) = self.shared.state.forget_records() {
+                    tracing::warn!("清理上一个网络留下的记录失败：{error:#}");
+                }
+                self.verdict = None;
+                self.join_token = None;
+                self.delay = FIRST_RETRY;
+                let identity = self.shared.identity().map_err(|error| internal(t, &format!("{error:#}")));
+                let _ = reply.send(identity.and_then(|identity| value(&identity, t)));
+                self.set_state(CoreState::Restarting { reason: RestartReason::Joined });
+                Flow::Again
+            }
+            Err(error) => {
+                // 说明里没有令牌：`join` 只说它不是令牌，或者 controller 说了什么。
+                tracing::warn!(who = %asked.who, "加入网络没有成：{error:#}");
+                let code = match error.downcast_ref::<JoinRefusal>() {
+                    Some(JoinRefusal::NotAToken(_)) => ErrorCode::InvalidToken,
+                    Some(JoinRefusal::Rejected(_)) | None => ErrorCode::EnrollFailed,
+                };
+                let _ = reply.send(Err((code, format!("{error:#}"))));
+                self.set_state(before.clone());
+                Flow::Keep
+            }
+        }
+    }
+
+    /// `local.allow`、`local.deny`：改 `[local]`，改完立刻按新的来。已经连着的连接保持握手时定下的角色。
+    /// 按名字找账户放到阻塞线程上（见 [`Core::resolve_access`]）。
+    async fn change_access(&self, asked: &Asked) -> Result<Value, Refusal> {
+        let t = asked.t;
+        let path = self.shared.state.config_path();
+        let account = |text: &str| text.parse::<Account>().map_err(|error| (ErrorCode::BadRequest, error.to_string()));
+        let failed = |error: anyhow::Error| internal(t, &format!("{error:#}"));
+        let result = if asked.method == method::LOCAL_ALLOW {
+            let params: LocalAllowParams = serde_json::from_value(asked.params.clone()).map_err(|error| bad_request(t, &error))?;
+            let account = account(&params.account)?;
+            if !matches!(params.role, Role::Reader | Role::Operator) {
+                return Err((ErrorCode::BadRequest, t.rpc.listed_role.to_owned()));
+            }
+            // 写错的名字不写进去：写进去了也不起作用，还不容易看出来。
+            let looked_up = account.clone();
+            match tokio::task::spawn_blocking(move || local::resolve(&looked_up)).await.map_err(|error| internal(t, &error))? {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err((ErrorCode::BadRequest, (t.rpc.unresolved)(&account.to_string()))),
+                Err(error) => return Err(internal(t, &error)),
+            }
+            Config::allow_local(&path, &account, params.role).map_err(failed)?;
+            json!({})
+        } else {
+            let params: LocalDenyParams = serde_json::from_value(asked.params.clone()).map_err(|error| bad_request(t, &error))?;
+            let removed = Config::deny_local(&path, &account(&params.account)?).map_err(failed)?;
+            value(&LocalDenyResult { removed }, t)?
+        };
+        let config = Config::load(&path).with_context(|| "重读配置文件").map_err(failed)?;
+        let access = tokio::task::spawn_blocking(move || Access::resolve(&config.local)).await.map_err(|error| internal(t, &error))?;
+        self.set_access(access);
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+#[path = "daemon_tests.rs"]
+mod tests;

@@ -975,12 +975,14 @@ dependencies = [
  "anyhow",
  "clap",
  "i3t-agent",
+ "i3t-cli",
  "i3t-lang",
  "i3t-model",
  "i3t-proto",
  "i3t-underlay",
  "i3t-update",
  "i3t-vnet",
+ "ipnet",
  "libc",
  "rlimit",
  "tempfile",
@@ -1023,6 +1025,7 @@ dependencies = [
  "i3t-flow",
  "i3t-lane",
  "i3t-lang",
+ "i3t-local",
  "i3t-metrics",
  "i3t-model",
  "i3t-proto",
@@ -1033,6 +1036,7 @@ dependencies = [
  "ipnet",
  "libc",
  "rand 0.10.4",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -1044,6 +1048,22 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "i3t-cli"
+version = "0.1.34"
+dependencies = [
+ "anyhow",
+ "i3t-lang",
+ "i3t-local",
+ "i3t-model",
+ "i3t-proto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1226,6 +1246,21 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "i3t-local"
+version = "0.1.34"
+dependencies = [
+ "i3t-model",
+ "libc",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

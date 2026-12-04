@@ -17,7 +17,8 @@ use i3t_model::control::Declared;
 use i3t_model::netmap::Profile;
 use serde::Deserialize;
 
-use crate::texts::texts;
+use crate::local::{Account, Role};
+use crate::texts::{Texts, texts};
 
 /// 配置文件内容有误（语法错误、存在未识别的配置项或取值无效）。与读取文件失败区分处理：内容有误时重复重启也无法恢复。
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +47,9 @@ pub struct Config {
     retired_intercept: Option<Retired>,
     #[serde(default)]
     pub log: Log,
+    /// 本机 RPC 给哪些账户什么角色（`[local]`）。经 RPC 只有 admin 改得了它（`local.allow`、`local.deny`），`set` 改不了。
+    #[serde(default)]
+    pub local: LocalAccess,
 }
 
 impl Config {
@@ -81,7 +85,7 @@ impl Config {
     /// 写文件失败。
     pub fn write_template_if_missing(path: &Path) -> anyhow::Result<()> {
         crate::state::ensure_not_reparse_or_symlink(path).with_context(|| (texts().create_config)(path))?;
-        match fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        match crate::state::create_config_file(path) {
             Ok(mut file) => io::Write::write_all(&mut file, texts().template.as_bytes()).with_context(|| (texts().write_config)(path)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             Err(err) => Err(err).with_context(|| (texts().create_config)(path)),
@@ -103,37 +107,123 @@ impl Config {
     ///
     /// 文件读写失败，或现有内容无法解析。
     pub fn set(path: &Path, change: Change) -> anyhow::Result<()> {
-        if let Change::CanForward(_) = change {
+        Self::apply(path, &[change])
+    }
+
+    /// 一次修改配置文件中的几项，保留原有注释和排版，只写一次文件。文件不存在时先写出模板。
+    ///
+    /// 改完之后整份配置要是合法的，否则不写。只有一种例外：文件本来就不合法（里面别的地方有错）时照样写进去。
+    /// 这样才能一项一项地把它修好，修不好也不比原来更坏。
+    ///
+    /// # Errors
+    ///
+    /// 文件读写失败，文件不是合法的 TOML，或者改完之后原来合法的配置变得不合法。
+    pub fn apply(path: &Path, changes: &[Change]) -> anyhow::Result<()> {
+        if changes.iter().all(|change| matches!(change, Change::CanForward(_))) {
             return Ok(());
         }
         crate::state::ensure_not_reparse_or_symlink(path).with_context(|| (texts().read_config)(path))?;
         Self::write_template_if_missing(path)?;
         let text = fs::read_to_string(path).with_context(|| (texts().read_config)(path))?;
         let mut document: toml_edit::DocumentMut =
-            text.parse().map_err(|err| anyhow::anyhow!("{err}")).with_context(|| (texts().config_error)(path))?;
-        let (section, key) = change.setting().key();
-        // 文件里还没有这一节（更早的版本写的、手写的）：加成一节。直接按下标写会写成一行 `节 = { 键 = 值 }`。
-        if document.get(section).is_none() && change != Change::RelayAddress(None) {
-            document[section] = toml_edit::table();
-        }
-        match change {
-            Change::Declare(_, on) | Change::ThroughputTests(on) | Change::Network(on) | Change::Firewall(on) | Change::Offload(on) => {
-                document[section][key] = toml_edit::value(on);
+            text.parse().map_err(|err| InvalidConfig(format!("{err}"))).with_context(|| (texts().config_error)(path))?;
+        for &change in changes {
+            let (section, key) = change.setting().key();
+            // 文件里还没有这一节（更早的版本写的、手写的）：加成一节。直接按下标写会写成一行 `节 = { 键 = 值 }`。
+            if document.get(section).is_none() && !matches!(change, Change::RelayAddress(None) | Change::CanForward(_)) {
+                document[section] = toml_edit::table();
             }
-            Change::CanForward(_) => {}
-            Change::Profile(profile) => document[section][key] = toml_edit::value(profile.spelling()),
-            Change::Mtu(mtu) => document[section][key] = toml_edit::value(i64::from(mtu)),
-            Change::RelayAddress(Some(address)) => document[section][key] = toml_edit::value(address.to_string()),
-            Change::RelayAddress(None) => {
-                if let Some(table) = document.get_mut(section).and_then(toml_edit::Item::as_table_like_mut) {
-                    table.remove(key);
+            match change {
+                Change::Declare(_, on) | Change::ThroughputTests(on) | Change::Network(on) | Change::Firewall(on) | Change::Offload(on) => {
+                    document[section][key] = toml_edit::value(on);
+                }
+                Change::CanForward(_) => {}
+                Change::Profile(profile) => document[section][key] = toml_edit::value(profile.spelling()),
+                Change::Mtu(mtu) => document[section][key] = toml_edit::value(i64::from(mtu)),
+                Change::RelayAddress(Some(address)) => document[section][key] = toml_edit::value(address.to_string()),
+                Change::RelayAddress(None) => {
+                    if let Some(table) = document.get_mut(section).and_then(toml_edit::Item::as_table_like_mut) {
+                        table.remove(key);
+                    }
                 }
             }
         }
         let updated = document.to_string();
-        // 修改后整体校验一遍，避免写入无法解析的配置。
+        // 修改后整体校验一遍，避免把原来能用的配置写成不能用的。
+        if let Err(error) = Self::parse(&updated)
+            && Self::parse(&text).is_ok()
+        {
+            return Err(error).with_context(|| (texts().config_error)(path));
+        }
+        crate::state::replace_config_file(path, updated.as_bytes()).with_context(|| (texts().write_config)(path))
+    }
+
+    /// 让 `account` 以 `role`（[`Role::Reader`] 或 [`Role::Operator`]）使用本机 RPC：写进 `[local]` 对应的那一列，
+    /// 从另一列里去掉。保留原有注释和排版，文件不存在时先写出模板。Core 改完马上按新的来。
+    ///
+    /// # Errors
+    ///
+    /// `role` 不是这两种，文件读写失败，或现有内容无法解析。
+    pub fn allow_local(path: &Path, account: &Account, role: Role) -> anyhow::Result<()> {
+        let list = match role {
+            Role::Reader => LocalAccess::READERS,
+            Role::Operator => LocalAccess::OPERATORS,
+            Role::Admin | Role::Unknown => bail!("[local] 只能列出 reader 和 operator"),
+        };
+        Self::edit_local(path, |local| {
+            Self::remove_from(local, account);
+            let entries = local.entry(list).or_insert_with(|| toml_edit::value(toml_edit::Array::new()));
+            if let Some(array) = entries.as_array_mut() {
+                array.push(account.to_string());
+            }
+            true
+        })
+        .map(|_| ())
+    }
+
+    /// 不再让 `account` 使用本机 RPC：从 `[local]` 的两列里去掉。返回它原来在不在里面。Core 改完马上按新的来。
+    ///
+    /// # Errors
+    ///
+    /// 文件读写失败，或现有内容无法解析。
+    pub fn deny_local(path: &Path, account: &Account) -> anyhow::Result<bool> {
+        Self::edit_local(path, |local| Self::remove_from(local, account))
+    }
+
+    /// 从 `[local]` 的两列里去掉 `account`，返回去掉了没有。比较的是写法，不是解析出的账户；Windows 上账户名不分
+    /// 大小写，写法也不分。
+    fn remove_from(local: &mut dyn toml_edit::TableLike, account: &Account) -> bool {
+        let spelling = account.to_string();
+        let same = |entry: &str| if cfg!(windows) { entry.to_lowercase() == spelling.to_lowercase() } else { entry == spelling };
+        let mut removed = false;
+        for list in [LocalAccess::READERS, LocalAccess::OPERATORS] {
+            if let Some(array) = local.get_mut(list).and_then(toml_edit::Item::as_array_mut) {
+                let before = array.len();
+                array.retain(|entry| !entry.as_str().is_some_and(&same));
+                removed |= array.len() != before;
+            }
+        }
+        removed
+    }
+
+    /// 改 `[local]` 这一节（没有就加上），`change` 返回它改了没有；没改时不写文件。
+    fn edit_local(path: &Path, change: impl FnOnce(&mut dyn toml_edit::TableLike) -> bool) -> anyhow::Result<bool> {
+        crate::state::ensure_not_reparse_or_symlink(path).with_context(|| (texts().read_config)(path))?;
+        Self::write_template_if_missing(path)?;
+        let text = fs::read_to_string(path).with_context(|| (texts().read_config)(path))?;
+        let mut document: toml_edit::DocumentMut =
+            text.parse().map_err(|err| anyhow::anyhow!("{err}")).with_context(|| (texts().config_error)(path))?;
+        if document.get(LocalAccess::SECTION).is_none() {
+            document[LocalAccess::SECTION] = toml_edit::table();
+        }
+        let local = document[LocalAccess::SECTION].as_table_like_mut().with_context(|| (texts().config_error)(path))?;
+        if !change(local) {
+            return Ok(false);
+        }
+        let updated = document.to_string();
         Self::parse(&updated).with_context(|| (texts().config_error)(path))?;
-        fs::write(path, updated).with_context(|| (texts().write_config)(path))
+        crate::state::replace_config_file(path, updated.as_bytes()).with_context(|| (texts().write_config)(path))?;
+        Ok(true)
     }
 
     fn validate(&self) -> anyhow::Result<()> {
@@ -165,6 +255,9 @@ impl Config {
         if !i3t_vnet::MTU_RANGE.contains(&self.network.mtu) {
             bail!((texts().bad_mtu)(&self.network.mtu.to_string()));
         }
+        for entry in self.local.readers.iter().chain(&self.local.operators) {
+            entry.parse::<Account>()?;
+        }
         self.performance.validate()
     }
 
@@ -187,6 +280,7 @@ impl Default for Config {
             network: Network::default(),
             retired_intercept: None,
             log: Log::default(),
+            local: LocalAccess::default(),
         }
     }
 }
@@ -300,10 +394,15 @@ impl Setting {
     ///
     /// 值的写法不对。
     pub fn change(self, value: &str) -> anyhow::Result<Change> {
+        self.change_in(value, texts())
+    }
+
+    /// 同 [`change`](Self::change)，出错的说明用 `t` 的语言：本机 RPC 的客户端要的语言不一定是这个进程的。
+    pub(crate) fn change_in(self, value: &str, t: &Texts) -> anyhow::Result<Change> {
         let switch = || match value {
             "on" => Ok(true),
             "off" => Ok(false),
-            other => Err(anyhow::anyhow!((texts().not_a_switch)(other))),
+            other => Err(anyhow::anyhow!((t.not_a_switch)(other))),
         };
         Ok(match self {
             Self::Declare(capability) => Change::Declare(capability, switch()?),
@@ -314,15 +413,15 @@ impl Setting {
             Self::Offload => Change::Offload(switch()?),
             Self::Mtu => match value.parse::<u16>() {
                 Ok(mtu) if i3t_vnet::MTU_RANGE.contains(&mtu) => Change::Mtu(mtu),
-                Ok(_) | Err(_) => bail!((texts().bad_mtu)(value)),
+                Ok(_) | Err(_) => bail!((t.bad_mtu)(value)),
             },
-            Self::Profile => Change::Profile(value.parse().map_err(|_| anyhow::anyhow!((texts().unknown_profile)(value)))?),
+            Self::Profile => Change::Profile(value.parse().map_err(|_| anyhow::anyhow!((t.unknown_profile)(value)))?),
             Self::RelayAddress => match value {
                 "off" => Change::RelayAddress(None),
                 text => {
-                    let address: SocketAddr = text.parse().map_err(|_| anyhow::anyhow!((texts().bad_relay_address)(text)))?;
+                    let address: SocketAddr = text.parse().map_err(|_| anyhow::anyhow!((t.bad_relay_address)(text)))?;
                     if !is_relay_address(address) {
-                        bail!((texts().bad_relay_address)(text));
+                        bail!((t.bad_relay_address)(text));
                     }
                     Change::RelayAddress(Some(address))
                 }
@@ -337,7 +436,16 @@ impl FromStr for Setting {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
+        Self::parse_in(s, texts())
+    }
+}
+
+impl Setting {
+    /// 读命令行上的写法，出错的说明用 `t` 的语言。
+    pub(crate) fn parse_in(text: &str, t: &Texts) -> anyhow::Result<Self> {
+        match text {
+            "can-exit" => Ok(Self::Declare(Capability::Exit)),
+            "can-relay" => Ok(Self::Declare(Capability::Relay)),
             "can-forward" => Ok(Self::CanForward),
             "relay-address" => Ok(Self::RelayAddress),
             "throughput-tests" => Ok(Self::ThroughputTests),
@@ -346,7 +454,7 @@ impl FromStr for Setting {
             "firewall" => Ok(Self::Firewall),
             "mtu" => Ok(Self::Mtu),
             "offload" => Ok(Self::Offload),
-            other => other.parse().map(Self::Declare).map_err(|_| anyhow::anyhow!((texts().unknown_setting)(other))),
+            other => Err(anyhow::anyhow!((t.unknown_setting)(other))),
         }
     }
 }
@@ -435,6 +543,25 @@ impl fmt::Display for Capability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "can-{}", self.key())
     }
+}
+
+/// 本机 RPC 给哪些账户什么角色（`[local]`）。root、节点自己的账户（Windows 上还有 SYSTEM 和提权的管理员）不用列，
+/// 总是 admin。每一项是账户名，或者 `group:组名`；Windows 上也可以直接写 SID。写法见 [`Account`]。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalAccess {
+    /// 能看状态、`ping`、订阅状态。
+    #[serde(default)]
+    pub readers: Vec<String>,
+    /// reader 能做的，加上以后的设置、重启、加入网络、日志。
+    #[serde(default)]
+    pub operators: Vec<String>,
+}
+
+impl LocalAccess {
+    const SECTION: &'static str = "local";
+    const READERS: &'static str = "readers";
+    const OPERATORS: &'static str = "operators";
 }
 
 /// 本机组网入口（`[proxy]`）：仅通往组网内节点，不经出口、不鉴权，仅允许绑定回环地址。默认全部关闭：
@@ -753,6 +880,48 @@ mod tests {
         fs::write(&path, "port = = 1\n").unwrap();
         assert!(Config::set_declared(&path, Capability::Exit, true).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "port = = 1\n");
+    }
+
+    #[test]
+    fn several_changes_are_written_together_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Config::apply(&path, &[Change::Mtu(1300), Change::Declare(Capability::Exit, true), Change::CanForward(true)]).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!((config.network.mtu, config.declare.exit), (1300, true));
+        // 改完之后不合法的（relay 地址和代理的地址没有关系，这里拿端口 0 的声明地址举例）整个不写。
+        let before = fs::read_to_string(&path).unwrap();
+        let bad = Change::RelayAddress(Some("0.0.0.0:0".parse().unwrap()));
+        assert!(Config::apply(&path, &[Change::Mtu(1400), bad]).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before, "一项也没有写");
+        Config::apply(&path, &[Change::CanForward(false)]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), before, "不再起作用的那一项什么也不写");
+    }
+
+    #[test]
+    fn a_file_that_was_already_invalid_can_be_repaired_one_item_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "port = 0\n\n[network]\nmtu = 99999\n").unwrap();
+        assert!(Config::load(&path).is_err());
+        Config::apply(&path, &[Change::Mtu(1400)]).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("mtu = 1400"), "写进去了，虽然 port 还是错的");
+        assert!(Config::load(&path).is_err());
+        // 不是 TOML 的文件改不了。
+        fs::write(&path, "port = = 1\n").unwrap();
+        let error = Config::apply(&path, &[Change::Mtu(1400)]).unwrap_err();
+        assert!(error.chain().any(|cause| cause.is::<InvalidConfig>()), "{error:#}");
+    }
+
+    #[test]
+    fn settings_are_read_in_the_language_of_whoever_asks() {
+        let (zh, en) = (crate::texts::texts_in(i3t_lang::Lang::ZhCn), crate::texts::texts_in(i3t_lang::Lang::English));
+        assert_eq!(Setting::parse_in("can-relay", en).unwrap(), Setting::Declare(Capability::Relay));
+        assert_eq!(Setting::parse_in("mtu", zh).unwrap().change_in("1400", zh).unwrap(), Change::Mtu(1400));
+        let said = |t| Setting::parse_in("warp", t).unwrap_err().to_string();
+        assert!(i3t_lang::cli::has_chinese(&said(zh)) && !i3t_lang::cli::has_chinese(&said(en)));
+        let said = |t| Setting::Network.change_in("maybe", t).unwrap_err().to_string();
+        assert!(i3t_lang::cli::has_chinese(&said(zh)) && !i3t_lang::cli::has_chinese(&said(en)));
     }
 
     #[test]

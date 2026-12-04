@@ -13,12 +13,14 @@ description: 常见的现象和处理办法。
 
 ## 节点一直不在线
 
-看它的日志：
+先看服务在不在运行，再看它的日志：
 
 ```sh
-sudo journalctl -u i3t -n 50   # Linux
-cat /var/log/i3t.log           # macOS
+i3t service status
+sudo i3t service logs -n 50    # Windows：在以管理员身份运行的终端里执行 i3t service logs -n 50
 ```
+
+Linux 上日志在 journald 里（`journalctl -u i3t`），macOS 上是 `/var/log/i3t.log`，Windows 上是 `%ProgramData%\i3t\i3t.log`。
 
 ## 两个节点都在线，互相却不通
 
@@ -29,6 +31,21 @@ cat /var/log/i3t.log           # macOS
 ```sh
 sudo firewall-cmd --permanent --zone=trusted --add-interface=i3t0
 sudo firewall-cmd --reload
+```
+
+## `sudo i3t status` 里写着"未找到 iptables"或"未找到 nft"
+
+Linux 上，节点会加两条防火墙规则：
+
+- **放行**：在 iptables 的 INPUT 链最前面放行从 `i3t0` 进来的连接。这样 ufw 这类默认拒绝入站的防火墙就挡不住别的节点。这条规则要用 `iptables`。
+- **防冒充**：从别的网卡进来、却发往本机虚拟 IP 或冒用组网网段地址的包，一律丢掉。不然同一局域网里的机器可以绕过组网的访问控制，连上只监听在虚拟 IP 上的服务。这条规则优先用 `nft`，没有 nft 时用 `iptables`。
+
+这两个程序都找不到，多半是因为节点跑在精简的容器镜像里。装上 `iptables` 包（容器的话装进镜像），然后重启节点。两条规则都能用它。
+
+没有 iptables 时，节点只在确认这台机器没有 iptables 的 filter 表时才写"放行不需要"，确认不了就写"添加失败"。这是因为容器用宿主的网络（`--network host`）时，宿主的 ufw 可能正在挡别的节点。不想装 iptables 的话，也可以在宿主上自己放行 `i3t0`：
+
+```sh
+sudo ufw allow in on i3t0
 ```
 
 ## 名字解析不了

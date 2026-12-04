@@ -142,10 +142,10 @@ sudo i3t status
 
 别的情况：
 
-- **安装时没有带令牌。** 之后再加入，加入后服务会自动启动：
+- **安装时没有带令牌。** 服务已经在运行，等着加入。之后再加入；执行安装脚本的账户不用 `sudo`：
 
   ```sh
-  echo <注册令牌> | sudo i3t join
+  echo <注册令牌> | i3t join
   ```
 
 - **Windows。** 以管理员身份打开 PowerShell，执行：
@@ -154,9 +154,9 @@ sudo i3t status
   $env:I3T_TOKEN = '<注册令牌>'; irm https://raw.githubusercontent.com/fuqiuluo/ice3tier/main/deploy/install.ps1 | iex
   ```
 
-  节点装成系统服务 `i3t`：在后台运行，开机自动启动。不带令牌也可以装，之后用 `echo <注册令牌> | i3t join` 加入，加入后服务会自动启动。`i3t status` 查看状态；卸载是 `$env:I3T_UNINSTALL = '1'; irm … | iex`。
+  节点装成系统服务 `i3t`：在后台运行，开机自动启动。不带令牌也可以装：服务照样运行、等着，之后用 `echo <注册令牌> | i3t join` 加入。`i3t status` 查看状态；卸载是 `$env:I3T_UNINSTALL = '1'; irm … | iex`。
 
-- **没有 systemd 的 Linux。** 脚本只装 `/usr/local/bin/i3t`。用 `echo <注册令牌> | sudo i3t join` 加入，再用你的 init 系统让 `sudo i3t run` 一直运行。
+- **没有 systemd 的 Linux。** 脚本只装 `/usr/local/bin/i3t`，不替你加入：用你的 init 系统让 `sudo i3t run` 一直运行。带了 `--token` 时脚本把令牌留在 `/var/lib/i3t/join-token`，要一直运行的命令是 `sudo i3t run --join-token-file /var/lib/i3t/join-token`；没带的话，等它运行起来再加入：`echo <注册令牌> | sudo i3t join`。
 
 ## 第 4 步：配置中继
 
@@ -171,8 +171,7 @@ sudo i3t status
    已经加入的节点：
 
    ```sh
-   sudo i3t set can-relay on
-   sudo systemctl restart i3t   # macOS：sudo launchctl kickstart -k system/com.github.fuqiuluo.ice3tier
+   sudo i3t set can-relay on   # 节点自己重启，使它生效
    ```
 
 2. 在服务器上放行 UDP 20330 和 TCP 20330。
@@ -185,7 +184,7 @@ sudo i3t status
 
    它会列出这个节点的各个地址，以及 controller 连不连得上。
 
-声明和启用缺一不可：机器自己声明可以作为中继，管理员再把它打开。中继的地址是自动找出来的。只有机房或路由器把另一个 IP 上的端口映射到这台机器时才需要写明，写完重启节点：
+声明和启用缺一不可：机器自己声明可以作为中继，管理员再把它打开。中继的地址是自动找出来的。只有机房或路由器把另一个 IP 上的端口映射到这台机器时才需要写明，节点自己重启使它生效：
 
 ```sh
 sudo i3t set relay-address <IP>:<端口>
@@ -410,6 +409,7 @@ sh install.sh --from . --token <注册令牌>
 | 节点一直不在线                                         | 看它的日志：Linux 上 `sudo journalctl -u i3t -n 50`，macOS 上 `/var/log/i3t.log`                    |
 | 两个节点都在线，互相却不通                             | 它们之间没有直连的路，也没有两边都连得上的中继，见 [第 4 步](#第-4-步配置中继)。`sudo i3t status` 里有到每个节点的路由 |
 | 开着 firewalld，别的节点连不到这台机器                 | `sudo firewall-cmd --permanent --zone=trusted --add-interface=i3t0 && sudo firewall-cmd --reload`   |
+| `sudo i3t status` 里写着"未找到 iptables"或"未找到 nft" | 多半是节点跑在精简的容器镜像里。装上 `iptables` 包（容器的话装进镜像）后执行 `i3t restart`；或者在宿主上 `sudo ufw allow in on i3t0` |
 | 名字解析不了                                           | `sudo i3t hosts --apply`，或者直接用虚拟 IP                                                         |
 | 安装时没有看到管理令牌                                 | `sudo journalctl -u i3t-controller --no-pager`；用 Docker 装的是 `docker compose logs controller`   |
 | 安装脚本要求给 `--database-url`                        | controller 要一个 PostgreSQL 数据库，见 [第 1 步](#第-1-步安装-controller)                          |
@@ -425,7 +425,7 @@ sh install.sh --from . --token <注册令牌>
 | controller 的设置       | `/etc/i3t/controller.env`（`I3T_PUBLIC_ADDR`、`I3T_CONTROLLER_ARGS`）                |
 | controller 和命令行程序 | `/usr/local/bin/i3t-controller`、`/usr/local/bin/i3tctl`                             |
 | 节点的状态和设置        | `/var/lib/i3t`（设置在 `config.toml` 里）                                            |
-| 节点程序                | `/var/lib/i3t/bin/i3t`，经 `/usr/local/bin` 里的 `i3t` 命令执行                      |
+| 节点程序                | `/var/lib/i3t/bin/i3t`，由服务运行；`i3t` 命令是 `/usr/local/libexec/i3t/i3t`，`/usr/local/bin` 里的是指向它的链接 |
 | 服务                    | `i3t-controller.service` 和 `i3t.service`；macOS 上是 launchd 守护进程 `com.github.fuqiuluo.ice3tier` |
 
 安装脚本的选项：

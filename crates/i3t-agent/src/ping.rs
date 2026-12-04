@@ -8,7 +8,7 @@
 //! 随后继续常规测量，未返回的探测记为丢包。
 //! 结果包含测量开始与结束时该对节点连接所使用的路径，以及路径上各 relay 的名称。
 //!
-//! 只能由本机问（本机状态接口要令牌），一次只做一个，最多 [`MAX_COUNT`] 个往返、[`DEADLINE`] 之内做完；
+//! 只能由本机问（本机接口按账户授权），一次只做一个，最多 [`MAX_COUNT`] 个往返、[`DEADLINE`] 之内做完；
 //! 只能问本节点配置里的节点，所以它不能拿来扫描别的地址。
 
 use std::net::Ipv4Addr;
@@ -20,19 +20,18 @@ use i3t_access::RouteAtStart;
 use i3t_conn::{Connector, OpenError, StreamAborted, StreamCode};
 use i3t_flow::FlowError;
 use i3t_model::Netmap;
-use i3t_model::control::Route;
+pub use i3t_model::local::{PingOutcome, PingPeer, PingReport, RelayName};
 use i3t_proto::NodeId;
 use i3t_proto::flow::Reason;
-use serde::{Deserialize, Serialize};
 use tokio::time::{self, Instant};
 
 use crate::route_detail::EndpointRoutes;
 use crate::runtime::Runtime;
 
 /// 不说要几个时量几个往返。
-pub const DEFAULT_COUNT: u32 = 5;
+pub const DEFAULT_COUNT: u32 = i3t_model::local::PING_DEFAULT_COUNT;
 /// 最多量几个。
-pub const MAX_COUNT: u32 = 10;
+pub const MAX_COUNT: u32 = i3t_model::local::PING_MAX_COUNT;
 /// 两个往返之间隔多久。
 const INTERVAL: Duration = Duration::from_millis(200);
 /// 单次往返的最长等待时间，超时计为丢包。
@@ -41,76 +40,13 @@ const EACH: Duration = Duration::from_secs(1);
 const FIRST: Duration = i3t_conn::DIAL_TIMEOUT.saturating_add(EACH);
 /// 等第一个往返的时候多久看一次连接建起来了没有。
 const CONNECTED_CHECK: Duration = Duration::from_millis(50);
-/// 整个过程最多多久：本机状态接口的一次问答不超过 10 秒。
+/// 整个过程最多多久：客户端等一次 `ping` 的结果不超过 [`DEADLINE`] 加上几秒。
 pub const DEADLINE: Duration = Duration::from_secs(8);
 
 const _: () = assert!(FIRST.as_millis() < DEADLINE.as_millis(), "第一个往返等满之后，整个过程还得在时限之内");
 
 /// 同一时间只做一个。
 static RUNNING: AtomicBool = AtomicBool::new(false);
-
-/// 本机状态接口对 `/ping` 的回答，也就是 `i3t ping` 显示的东西。字段都有默认值：问的和答的可能不是同一个版本。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PingReport {
-    /// 探测目标节点；无法识别时为 `None`。
-    pub peer: Option<PingPeer>,
-    pub outcome: PingOutcome,
-    /// 已发送与已返回的往返次数，未返回计为丢包。
-    pub sent: u32,
-    pub received: u32,
-    /// 已返回探测的往返耗时（微秒），按发送顺序排列。
-    pub rtts_us: Vec<u64>,
-    /// 测量开始和结束时该对节点连接所使用的路径；未知时为 `None`。仅首尾不同视为切换路径：中途切换后又恢复的不计入，
-    /// 那种来回只在流日志里记（`route_changed`）。
-    pub route_start: Option<Route>,
-    pub route_end: Option<Route>,
-    /// 上面两条路经过的 relay 的名字，按出现的先后，不重复。旧版本的节点不给，那时只写编号。
-    pub relays: Vec<RelayName>,
-}
-
-/// 一个 relay 的编号和名字。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayName {
-    pub id: u32,
-    pub name: String,
-}
-
-/// 被问的节点。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PingPeer {
-    pub id: u32,
-    pub name: String,
-    pub virtual_ip: Ipv4Addr,
-}
-
-/// 量成了没有；没有的话为什么。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PingOutcome {
-    /// 量了（丢没丢看 `sent` 和 `received`）。
-    #[default]
-    Done,
-    /// 本节点的配置里没有这个节点：没有这个节点，或者访问规则没有把它和本节点连起来。
-    UnknownNode,
-    /// 是本节点自己。
-    Myself,
-    /// 本节点的访问规则不允许本节点访问它（只允许它访问本节点）。
-    NotAllowed,
-    /// 对端拒绝了：它那边的访问规则不允许本节点访问它。
-    Refused,
-    /// 无法向对端建立流：对端可能离线或无可用路径。
-    Unreachable,
-    /// 未能在时限（[`FIRST`]）内建立连接：对端未必离线，慢速链路建连可能需要数秒。
-    ConnectTimeout,
-    /// 对端版本过旧，不支持往返测量。
-    Unsupported,
-    /// 本节点上已有另一个 ping 正在执行。
-    Busy,
-    /// 来自较新版本节点、当前版本无法识别的结果状态。
-    #[serde(other)]
-    Unknown,
-}
 
 /// 在 [`RUNNING`] 上占着的名额，丢弃时还回去。
 struct Running;
@@ -285,6 +221,8 @@ mod tests {
     use i3t_model::netmap::{LaneMode, LocalNode, Network, Peer, Relay};
     use i3t_proto::PublicKey;
     use i3t_proto::flow::{Reply, Status};
+
+    use i3t_model::control::Route;
 
     use super::*;
 

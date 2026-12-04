@@ -32,6 +32,22 @@ Windows uses `install.ps1`. Options are environment variables and apply to one r
 | `I3T_FROM` | Install `i3t.exe` and `wintun.dll` from a local directory instead of downloading |
 | `I3T_UNINSTALL=1`, `I3T_PURGE=1` | Remove the service and the program; with `I3T_PURGE` also the key and settings |
 
+The node part is installed by the downloaded program itself: once the signature checks out, the script runs its `i3t service install` (except on Linux without systemd). When `install.sh` installs it, the account that ran the script uses the `i3t` commands without `sudo` (it is an operator in `i3t local list`).
+
+## `i3t service`
+
+Once installed, manage the service with it instead of each system's own commands:
+
+| Command | What it does |
+| --- | --- |
+| `i3t service status` | Whether the service runs, its process, how it last ended; no `sudo` needed |
+| `sudo i3t service logs [-f] [-n <lines>]` | The service's log |
+| `sudo i3t service stop`, `start` | Stop and start the service |
+| `sudo i3t service install [options]` | Install or upgrade the service; the node's identity and settings stay, and a newer version the node updated to by itself is not replaced by an older one |
+| `sudo i3t service uninstall [--purge]` | Uninstall; with `--purge` also the state and settings |
+
+On Windows, run them without `sudo` in a terminal run as administrator. Options of `install`: `--operator <account>`, `--reader <account>` (let other accounts in without admin rights; repeatable), `--no-vnet`, `--no-polkit`, `--join-token-file <file>` (join once installed; `--can-relay` and `--can-exit` go with it).
+
 ## Files
 
 Files `install.sh` creates:
@@ -42,5 +58,6 @@ Files `install.sh` creates:
 | Controller settings | `/etc/i3t/controller.env` (`I3T_PUBLIC_ADDR`, `I3T_CONTROLLER_ARGS`) |
 | Controller and command line programs | `/usr/local/bin/i3t-controller`, `/usr/local/bin/i3tctl` |
 | Node state and settings | `/var/lib/i3t` (settings in `config.toml`) |
-| Node program | `/var/lib/i3t/bin/i3t`, run through the `i3t` command in `/usr/local/bin` |
+| Node program | `/var/lib/i3t/bin/i3t`: the service runs it, and it updates itself |
+| Command line | `/usr/local/libexec/i3t/i3t`, owned by root and never updated by the node; `/usr/local/bin/i3t` points to it |
 | Services | `i3t-controller.service` and `i3t.service`; on macOS the launchd daemon `com.github.fuqiuluo.ice3tier` |

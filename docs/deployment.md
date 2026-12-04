@@ -142,10 +142,10 @@ The `controller` line should say `connected`, and the node shows as online in th
 
 Other cases:
 
-- **Installed without a token.** Join afterwards, which also starts the service:
+- **Installed without a token.** The service is running and waits to be joined. Join afterwards; the account that ran the install script needs no `sudo`:
 
   ```sh
-  echo <enrollment-token> | sudo i3t join
+  echo <enrollment-token> | i3t join
   ```
 
 - **Windows.** In a PowerShell window opened as administrator:
@@ -154,9 +154,9 @@ Other cases:
   $env:I3T_TOKEN = '<enrollment-token>'; irm https://raw.githubusercontent.com/fuqiuluo/ice3tier/main/deploy/install.ps1 | iex
   ```
 
-  The node is installed as the system service `i3t`: it runs in the background and starts at boot. You can also install without a token and join later with `echo <enrollment-token> | i3t join`, which starts the service. `i3t status` shows its state; to uninstall, `$env:I3T_UNINSTALL = '1'; irm … | iex`.
+  The node is installed as the system service `i3t`: it runs in the background and starts at boot. You can also install without a token: the service runs and waits, and `echo <enrollment-token> | i3t join` joins it later. `i3t status` shows its state; to uninstall, `$env:I3T_UNINSTALL = '1'; irm … | iex`.
 
-- **Linux without systemd.** The script installs `/usr/local/bin/i3t` only. Join with `echo <enrollment-token> | sudo i3t join` and keep `sudo i3t run` running with your init system.
+- **Linux without systemd.** The script installs `/usr/local/bin/i3t` only and does not join: keep `sudo i3t run` running with your init system. With `--token`, the script leaves the token in `/var/lib/i3t/join-token` and the command to keep running is `sudo i3t run --join-token-file /var/lib/i3t/join-token`. Without one, join once it runs: `echo <enrollment-token> | sudo i3t join`.
 
 ## Step 4. Set up a relay
 
@@ -171,8 +171,7 @@ Two nodes connect directly when they can: on the same LAN, through an open port,
    For a node that has already joined:
 
    ```sh
-   sudo i3t set can-relay on
-   sudo systemctl restart i3t   # macOS: sudo launchctl kickstart -k system/com.github.fuqiuluo.ice3tier
+   sudo i3t set can-relay on   # the node restarts itself to apply it
    ```
 
 2. Open UDP 20330 and TCP 20330 on the server.
@@ -185,7 +184,7 @@ Two nodes connect directly when they can: on the same LAN, through an open port,
 
    The command lists the node's addresses and whether the controller can reach each of them.
 
-Declaring and enabling are both needed: the machine says it may relay, and the admin turns it on. Relay addresses are found automatically. Only when a provider or router maps a port on another IP address to the machine do you have to name it, then restart the node:
+Declaring and enabling are both needed: the machine says it may relay, and the admin turns it on. Relay addresses are found automatically. Only when a provider or router maps a port on another IP address to the machine do you have to name it; the node restarts itself to apply it:
 
 ```sh
 sudo i3t set relay-address <ip>:<port>
@@ -410,6 +409,7 @@ If you have a mirror laid out like GitHub Releases, pass `--release-base <url>` 
 | The node stays offline                                | Read its log: `sudo journalctl -u i3t -n 50` on Linux, `/var/log/i3t.log` on macOS                                                                  |
 | Two nodes are online but cannot reach each other      | They have no direct path and no relay both can reach: see [step 4](#step-4-set-up-a-relay). `sudo i3t status` shows the route to each node          |
 | With firewalld, other nodes cannot reach this machine | `sudo firewall-cmd --permanent --zone=trusted --add-interface=i3t0 && sudo firewall-cmd --reload`                                                   |
+| `sudo i3t status` says "iptables not found" or "nft not found" | The node most likely runs in a slim container image. Install the `iptables` package (in the image, for a container) and run `i3t restart`, or run `sudo ufw allow in on i3t0` on the host |
 | Names do not resolve                                  | `sudo i3t hosts --apply`, or use the virtual IP                                                                                                     |
 | The admin token did not show up during install        | `sudo journalctl -u i3t-controller --no-pager`; with Docker, `docker compose logs controller`                                                       |
 | The install script asks for `--database-url`          | The controller needs a PostgreSQL database: see [step 1](#step-1-install-the-controller)                                                            |
@@ -425,7 +425,7 @@ Files the install script creates:
 | Controller settings                  | `/etc/i3t/controller.env` (`I3T_PUBLIC_ADDR`, `I3T_CONTROLLER_ARGS`)         |
 | Controller and command line programs | `/usr/local/bin/i3t-controller`, `/usr/local/bin/i3tctl`                     |
 | Node state and settings              | `/var/lib/i3t` (settings in `config.toml`)                                   |
-| Node program                         | `/var/lib/i3t/bin/i3t`, run through the `i3t` command in `/usr/local/bin`    |
+| Node program                         | `/var/lib/i3t/bin/i3t`, run by the service; the `i3t` command is `/usr/local/libexec/i3t/i3t`, linked from `/usr/local/bin` |
 | Services                             | `i3t-controller.service` and `i3t.service`; on macOS the launchd daemon `com.github.fuqiuluo.ice3tier` |
 
 Install script options:

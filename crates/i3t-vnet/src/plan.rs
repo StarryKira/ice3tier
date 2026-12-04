@@ -2,7 +2,7 @@
 //!
 //! | 平台 | 入站放行规则（`accept`） | 防虚拟 IP 伪造规则（`guard`） |
 //! |---|---|---|
-//! | Linux | `iptables -I INPUT 1 -i <网卡> -m comment --comment ice3tier -j ACCEPT`：插入 `INPUT` 链首条，确保 ufw 等默认拒绝入站的防火墙不会拦截其他节点流量。系统无 `iptables` 时跳过（无对应 `INPUT` 链规则需要前置） | 存在 `nft` 时创建 nftables 表 `ip <网卡名>`：对非本虚拟网卡且非回环接口进入的数据包，丢弃源地址位于虚拟网段或目的地址为本节点虚拟 IP 的流量。无 `nft` 但有 `iptables` 时，在 `raw` 表 `PREROUTING` 链前两条插入 `! -i <网卡> -s <地址段> -m addrtype ! --src-type LOCAL -m comment --comment ice3tier -j DROP` 与 `! -i <网卡> -d <虚拟 IP>/32 -m addrtype ! --src-type LOCAL -m comment --comment ice3tier -j DROP`，语义等效 |
+//! | Linux | `iptables -I INPUT 1 -i <网卡> -m comment --comment ice3tier -j ACCEPT`：插入 `INPUT` 链首条，确保 ufw 等默认拒绝入站的防火墙不会拦截其他节点流量。内核里没有 iptables 的 `INPUT` 链时跳过（无对应规则需要前置） | 存在 `nft` 时创建 nftables 表 `ip <网卡名>`：对非本虚拟网卡且非回环接口进入的数据包，丢弃源地址位于虚拟网段或目的地址为本节点虚拟 IP 的流量。无 `nft`（或 `nft` 装不上这张表）但有 `iptables` 时，在 `raw` 表 `PREROUTING` 链前两条插入 `! -i <网卡> -s <地址段> -m addrtype ! --src-type LOCAL -m comment --comment ice3tier -j DROP` 与 `! -i <网卡> -d <虚拟 IP>/32 -m addrtype ! --src-type LOCAL -m comment --comment ice3tier -j DROP`，语义等效 |
 //! | Windows | Windows 防火墙入站规则 `ice3tier-<网卡>`：限定仅作用于该虚拟网卡，放行目的为本节点虚拟 IP、来源位于虚拟网段的入站流量（新建网卡默认归入“公用”网络，默认拦截全部入站） | 不添加：Windows（Vista 起）默认采用强主机模型，发往虚拟 IP 的流量仅在绑定该地址的网卡上接收，从物理网卡进入的会被内核丢弃；且上方入站规则已限定接口。若管理员手动开启物理网卡 `weakhostreceive` 或转发，仅前项防护减弱，后项仍生效 |
 //! | macOS | 不添加：本程序不修改包过滤配置（pf），macOS 默认不启用 pf 且不拦截入站流量 | 不添加：macOS 默认（`net.inet.ip.check_interface = 1`，混合模型）对 utun 等隧道接口按强主机模型收包，从物理网卡进入且目的为虚拟 IP 的流量会被丢弃；仅在开启转发（如“互联网共享”）退回弱主机模型时失去该防护 |
 //!
@@ -88,7 +88,7 @@ pub mod linux {
         args(&["-j", "list", "tables", "ip"])
     }
 
-    /// 无 `nft` 时的防伪造规则：两条 `iptables` 规则均作用于非 `device` 接口入站流量，
+    /// 无法使用 nftables 表时的防伪造规则：两条 `iptables` 规则均作用于非 `device` 接口入站流量，
     /// 分别丢弃源地址位于 `cidr` 与目的地址为 `own` 的数据包。规则位于 `raw` 表 `PREROUTING` 链（连接跟踪之前），同时覆盖转发流量。
     ///
     /// 单条 `iptables` 规则仅支持匹配单个网卡，无法像 nftables 那样单独放行 `lo`；但本机应用访问本节点虚拟 IP 时流量走回环接口，

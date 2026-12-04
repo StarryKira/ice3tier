@@ -124,9 +124,10 @@ Run them without the install script, in the same order:
 
 ```sh
 i3t-controller --data-dir /var/lib/i3t-controller --database-url postgres://<user>:<password>@<host>/<database> --public-addr <public-address>:20331
-echo <enrollment-token> | i3t join
-i3t run
+echo <enrollment-token> | i3t run --join-token-file -
 ```
+
+`i3t run` keeps running and joins with the token the first time. To install the node as a system service by hand instead, run `sudo ./i3t service install --join-token-file <file>` (Windows: `i3t.exe service install …` as administrator).
 
 The connection string contains the database password. To keep it off the command line, set the environment variable `I3T_DATABASE_URL`, or write it into a file named `database.url` in the data directory.
 

@@ -29,7 +29,12 @@
 - lan：Linux 的弱主机模型。局域网里的机器用它自己的地址、把虚拟 IP 指到 a（`rp_filter` 开着）：连不上 a 虚拟 IP 上的服务和端口转发，
   UDP 也进不来；像 Docker 那样接在 a 后面、经 a 伪装出去的"容器"访问别的节点照常，连不了 a 自己的虚拟 IP。防火墙开关关着时，
   虚拟 IP 上的服务由这台机器自己管（进得来），端口转发自己不收从别的网卡来的连接。lan_iptables：同 lan，a 找不到 nft，
-  防冒充是 raw 表里的两条 iptables 规则（读回来的写法和程序认的一样，停下之后拆干净）。
+  防冒充是 raw 表里的两条 iptables 规则（读回来的写法和程序认的一样，停下之后拆干净）。lan_old_nft：同 lan_iptables，
+  a 的 nft 在，却装不上防冒充的表（像 nftables 0.9.0 那样不认 `priority raw`）：照样改用 raw 表里的两条。
+- accept_rule：a 找不到 iptables（像精简的容器）。内核里确实没有 iptables 的 filter 表时放行规则不需要；用的宿主机网络里
+  ufw 那样的规则经 iptables-nft 或 iptables-legacy 填了 INPUT 链时，别的节点进不来，状态照实说放行添加失败（未找到 iptables）；
+  连 nft 也没有、看不了时也这么说。
+- legacy_raw：a 的 iptables 是旧的 xtables 后端，nft 在：装上、读状态、拆掉都不去列 raw 表，内核里不会因此多出一张 raw 表。
 - hostile：b 不能访问 a，它在自己的机器上用原始套接字经虚拟网卡往 a 发拼不齐的 IP 分片（还有切开的 TCP、凑得齐但后一片带着
   内核会先扔掉的坏选项的）和伪造的 ICMP"需要分片"
   （说的是 a 发往别处的包）：a 的内核拼片缓存不被占用，a 到别处的路径 MTU 不被改成 552；b 的内核回给 a 的真的"端口不可达"照常。
@@ -69,7 +74,7 @@ MB = 1_000_000
 
 
 def i3t(node: Node, *args: str) -> subprocess.CompletedProcess:
-    return node.host.run(binary("i3t"), "--state-dir", str(node.state), *args, check=False)
+    return node.i3t(*args)
 
 
 def ping(node: Node, address: str, *args: str, count: int = 3) -> subprocess.CompletedProcess:
@@ -684,13 +689,12 @@ def leftover(lab: Lab, work: Path, t: Checks) -> None:
     a.host.stop(a.proc, signal.SIGKILL)
     a.proc = None
     switched = i3t(a, "set", "network", "off")
-    t.check("节点没运行时 i3t set network off 拆掉留下的", "已清理上次遗留的" in switched.stdout, switched.stdout + switched.stderr)
-    after = system_snapshot(a.host)
-    t.check("拆掉之后和装之前一样", comparable(after) == comparable(before), snapshot_difference(before, after))
+    t.check("i3t set network off：写下了", switched.returncode == 0 and "network" in switched.stdout, switched.stdout + switched.stderr)
     a.log.write_text("")
     a.start_static(netmap)
     time.sleep(1.5)
-    t.check("关着启动：什么都不装", comparable(system_snapshot(a.host)) == comparable(before), snapshot_difference(before, system_snapshot(a.host)))
+    after = system_snapshot(a.host)
+    t.check("关着启动：拆掉上次留下的，什么都不装，和装之前一样", comparable(after) == comparable(before), snapshot_difference(before, after))
     t.check("关着：状态说关着", "已关闭" in i3t(a, "status").stdout)
     if t.failures:
         print(tail(a.read_log(), 30))
@@ -722,13 +726,17 @@ def restart(lab: Lab, work: Path, t: Checks) -> None:
 def mtu(lab: Lab, work: Path, t: Checks) -> None:
     """a 把网卡的 MTU 设成允许的最大值 1500（`i3t set mtu`），b 用默认的 1280：两头设得不一样也通，满长的包也送得到。"""
     a, b = pair(lab, work)
+    start_pair(a, b)
     for bad in ("575", "1501", "big"):
         refused = i3t(a, "set", "mtu", bad)
         t.check(f"i3t set mtu {bad}：不收，说得出范围", refused.returncode != 0 and "576" in refused.stderr and "1500" in refused.stderr,
                 refused.stdout + refused.stderr)
+    # 节点在运行：它自己重启使新的 MTU 生效，命令等它回来才返回。日志先清掉：下面等的是重启之后的"装好了"，
+    # 不是第一次启动时的那一行。
+    a.log.write_text("")
     done = i3t(a, "set", "mtu", "1500")
-    t.check("i3t set mtu 1500：写下了", done.returncode == 0 and "1500" in done.stdout, done.stdout + done.stderr)
-    start_pair(a, b)
+    t.check("i3t set mtu 1500：写下了，节点自己重启", done.returncode == 0 and "1500" in done.stdout and "已重启" in done.stdout,
+            done.stdout + done.stderr)
     if not installed(t, a, b):
         return
 
@@ -793,23 +801,61 @@ def fetch(host, url: str, *extra: str) -> subprocess.CompletedProcess:
     return host.run("curl", "-sS", "--max-time", "3", *extra, url, check=False)
 
 
-@contextlib.contextmanager
-def nft_hidden(work: Path) -> Iterator[None]:
-    """这一段时间里谁都找不到 nft：每个找得到的 nft 上盖一个不能执行的空文件。盖在实验环境自己的挂载命名空间里，不碰真的系统。"""
-    blank = work / "not-nft"
-    blank.write_text("")
+def found_programs(program: str) -> list[str]:
+    """节点找得到的每个 `program` 的真实路径（它在 PATH 和几个系统目录里找）。"""
     places = os.environ["PATH"].split(":") + ["/usr/sbin", "/sbin", "/usr/bin", "/bin"]
-    covered = sorted({os.path.realpath(Path(place) / "nft") for place in places if (Path(place) / "nft").exists()})
-    for path in covered:
-        lablib.sh("mount", "--bind", str(blank), path)
+    return sorted({os.path.realpath(Path(place) / program) for place in places if (Path(place) / program).exists()})
+
+
+@contextlib.contextmanager
+def covered(work: Path, program: str, by: Path | None = None) -> Iterator[None]:
+    """这一段时间里每个找得到的 `program` 上盖一个文件：`by`，没给时是不能执行的空文件（谁都找不到这个程序）。
+    盖在实验环境自己的挂载命名空间里，不碰真的系统。盖的是真实路径：`iptables` 盖住的是 xtables-nft-multi。"""
+    if by is None:
+        by = work / f"not-{program}"
+        by.write_text("")
+    paths = found_programs(program)
+    for path in paths:
+        lablib.sh("mount", "--bind", str(by), path)
     try:
         yield
     finally:
-        for path in covered:
+        for path in paths:
             lablib.sh("umount", path, check=False)
 
 
-def lan(lab: Lab, work: Path, t: Checks, *, nft: bool = True) -> None:
+def nft_hidden(work: Path) -> contextlib.AbstractContextManager[None]:
+    """这一段时间里谁都找不到 nft。"""
+    return covered(work, "nft")
+
+
+# 像 nftables 0.9.0（Debian 10）那样的 nft：只认数字的优先级，装防冒充的表时报语法错误；读表、删表照常。
+OLD_NFT = """#!/bin/sh
+if [ "$1" = "-f" ]; then
+    script=$(cat)
+    case "$script" in
+        *"priority raw"*) echo "Error: syntax error, unexpected string, expecting number or -" >&2; exit 1 ;;
+    esac
+    printf '%s\n' "$script" | exec {real} "$@"
+fi
+exec {real} "$@"
+"""
+
+
+@contextlib.contextmanager
+def nft_too_old(work: Path) -> Iterator[None]:
+    """这一段时间里找得到的 nft 是 [`OLD_NFT`]。"""
+    real = work / "real-nft"
+    real.write_bytes(Path(found_programs("nft")[0]).read_bytes())
+    real.chmod(0o755)
+    old = work / "old-nft"
+    old.write_text(OLD_NFT.format(real=real))
+    old.chmod(0o755)
+    with covered(work, "nft", old):
+        yield
+
+
+def lan(lab: Lab, work: Path, t: Checks, *, nft: bool = True, old_nft: bool = False) -> None:
     """局域网里的机器和接在 a 后面的"容器"都把虚拟 IP 指到 a：连不上 a 的虚拟 IP；容器经 a 访问别的节点照常。"""
     a, b = pair(lab, work)
     lan = private_link(lab, a.host, "lan", "192.168.77.0/24")
@@ -828,8 +874,12 @@ def lan(lab: Lab, work: Path, t: Checks, *, nft: bool = True) -> None:
     start_whoami(a.host, 18080, bind="127.0.0.1")
     start_whoami(b.host, 8080)
     to_self = {"id": 7, "protocol": "tcp", "bind": f"{a.virtual_ip}:8080", "target": a.id}
-    with contextlib.nullcontext() if nft else nft_hidden(work):
+    hiding = nft_too_old(work) if old_nft else contextlib.nullcontext() if nft else nft_hidden(work)
+    with hiding:
         lan_checks(a, b, lan, box, sink, to_self, t, nft=nft)
+    if old_nft:
+        tables = a.host.run("nft", "list", "tables").stdout
+        t.check("  ……nft 装不上的那张表一点也没留下", "table ip i3t0" not in tables, tables)
 
 
 def lan_checks(a: Node, b: Node, lan, box, sink: Path, to_self: dict, t: Checks, *, nft: bool) -> None:
@@ -873,6 +923,7 @@ def lan_checks(a: Node, b: Node, lan, box, sink: Path, to_self: dict, t: Checks,
             ], raw)
             status = i3t(a, "network", "status").stdout
             t.check("  ……i3t network status 列出这两条", "-s 10.66.0.0/16" in status and "-d 10.66.0.1/32" in status, status)
+            t.check("  ……节点报防冒充开着", "guard: On" in a.read_log(), tail(a.read_log()))
     a.stop()
     b.stop()
     if not nft:
@@ -895,6 +946,79 @@ def lan_checks(a: Node, b: Node, lan, box, sink: Path, to_self: dict, t: Checks,
 def lan_iptables(lab: Lab, work: Path, t: Checks) -> None:
     """同 lan，节点 a 找不到 nft：防冒充是 raw 表里的两条 iptables 规则。"""
     lan(lab, work, t, nft=False)
+
+
+def lan_old_nft(lab: Lab, work: Path, t: Checks) -> None:
+    """同 lan，节点 a 的 nft 在，却装不上防冒充的表：照样改用 raw 表里的两条 iptables 规则。"""
+    lan(lab, work, t, nft=False, old_nft=True)
+
+
+# 像 ufw 的默认拒绝：只放行回环、回包和节点自己的 UDP 端口。
+UFW_LIKE = (["-P", "INPUT", "DROP"], ["-A", "INPUT", "-i", "lo", "-j", "ACCEPT"],
+            ["-A", "INPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
+            ["-A", "INPUT", "-p", "udp", "--dport", "20330", "-j", "ACCEPT"])
+
+
+def accept_rule(lab: Lab, work: Path, t: Checks) -> None:
+    """a 找不到 iptables：放行规则只在内核里确实没有 iptables 的 filter 表时才不需要，否则照实说缺 iptables。"""
+    a, b = pair(lab, work)
+    start_whoami(a.host, 8080)
+    missing = "accept: Failed { cause: ProgramMissing { program: \"iptables\" } }"
+
+    def case(what: str, accept: str, *, reachable: bool, nft: bool = True) -> None:
+        with covered(work, "iptables"), contextlib.nullcontext() if nft else nft_hidden(work):
+            start_pair(a, b)
+            if installed(t, a, b):
+                log = a.read_log()
+                t.check(f"{what}：节点的状态是 {accept}", accept in log, tail(log))
+                status = i3t(a, "network", "status").stdout
+                wanted = "无需安装" if accept == "accept: NotNeeded" else "未找到 iptables"
+                t.check(f"  ……i3t network status 的放行那一行说“{wanted}”", re.search(rf"放行的规则\s+{wanted}", status) is not None, status)
+                seen = b.host.run("curl", "-sS", "--max-time", "5", f"http://{a.virtual_ip}:8080/", check=False)
+                t.check(f"  ……别的节点经虚拟网卡{'进得来' if reachable else '进不来（INPUT 的默认拒绝挡住了）'}",
+                        (seen.stdout == b.virtual_ip) == reachable, f"{seen.stdout!r} {seen.stderr.strip()}")
+            a.stop()
+            b.stop()
+
+    case("没有 iptables，内核里也没有 filter 表", "accept: NotNeeded", reachable=True)
+    # 节点在没有 iptables 的容器里、用宿主机的网络，宿主机的 ufw 经 iptables-nft 填了 INPUT 链。
+    for rule in UFW_LIKE:
+        a.host.run("iptables", *rule)
+    case("宿主机经 iptables-nft 填了 INPUT 链", missing, reachable=False)
+    a.host.run("nft", "delete", "table", "ip", "filter")
+    # 同上，宿主机用的是 iptables-legacy：nft 看不到，/proc/net/ip_tables_names 里有 filter。
+    for rule in UFW_LIKE:
+        a.host.run("iptables-legacy", *rule)
+    case("宿主机经 iptables-legacy 填了 INPUT 链", missing, reachable=False)
+    case("精简的容器里两个程序都没有、看不了", missing, reachable=False, nft=False)
+    if t.failures:
+        print(tail(a.read_log(), 30))
+
+
+def legacy_raw(lab: Lab, work: Path, t: Checks) -> None:
+    """a 的 iptables 是旧的 xtables 后端，nft 在：装上、读状态、拆掉、清理都不去列 raw 表，内核里不会因此多出一张 raw 表。"""
+    a, b = pair(lab, work)
+    legacy = Path(found_programs("iptables-legacy")[0])
+
+    def tables() -> list[str]:
+        return a.host.run("cat", "/proc/net/ip_tables_names").stdout.split()
+
+    t.check("开始时旧后端一张表都没有", tables() == [], str(tables()))
+    with covered(work, "iptables", legacy):
+        t.check("节点用的 iptables 是旧后端", "legacy" in a.host.run("iptables", "-V").stdout)
+        start_pair(a, b)
+        if installed(t, a, b):
+            t.check("放行规则在旧后端的 INPUT 链里", "ice3tier" in a.host.run("iptables", "-S", "INPUT").stdout)
+            t.check("防冒充用的是 nftables 的表", "table ip i3t0" in a.host.run("nft", "list", "tables").stdout)
+            status = i3t(a, "network", "status")
+            t.check("i3t network status 照常", "INPUT 的第 1 条" in status.stdout, status.stdout + status.stderr)
+        a.stop()
+        b.stop()
+        i3t(a, "network", "cleanup")
+        t.check("拆干净了", "ice3tier" not in a.host.run("iptables", "-S", "INPUT").stdout)
+    t.check("旧后端里只有放行规则用的 filter 表，没有 raw 表", tables() == ["filter"], str(tables()))
+    if t.failures:
+        print(tail(a.read_log(), 30))
 
 
 # 从标准输入读一行一个十六进制的 IPv4 包（头自己写好），用原始套接字原样发出去。打印发了几个。
@@ -1123,7 +1247,8 @@ SCENARIOS = {
     "basics": basics, "rules": rules, "relay": relay, "tcp_relay": tcp_relay, "tcp_relay_flood": tcp_relay_flood, "nat": nat, "bundling": bundling, "firewall": firewall, "privilege": privilege,
     "overlap": overlap, "appears": appears, "leftover": leftover, "restart": restart, "mtu": mtu, "forward": forward,
     "offload": offload,
-    "lan": lan, "lan_iptables": lan_iptables, "hostile": hostile, "managed": managed, "legacy": legacy,
+    "lan": lan, "lan_iptables": lan_iptables, "lan_old_nft": lan_old_nft, "accept_rule": accept_rule, "legacy_raw": legacy_raw,
+    "hostile": hostile, "managed": managed, "legacy": legacy,
 }
 
 

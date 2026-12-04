@@ -15,6 +15,13 @@
 //!   建连本身受总超时限制（包括已连通端口但对端无响应）；刚重连失败后会在冷却期内跳过重连，期间读写立即失败
 //!   （[`StoreError::Disconnected`]）。
 //! - 一条语句等回答有期限，过了就当这条连接坏了。启动时执行的表结构迁移期限更长（[`MIGRATION_TIMEOUT`]）。
+//!   语句未收到响应后暂停一段时间再重连，期间读写立即失败（[`StoreError::Disconnected`]）：数据库可能接受新连接却不响应语句
+//!   （同步备库掉线时写入持续等待复制确认、存储 I/O 停顿），立即重连会使下一个调用方再次等满期限。连续无响应时暂停时长逐次增加
+//!   （见 [`Store::went_unanswered`]）。
+//! - 数据库执行一条语句另有服务端期限（`statement_timeout`，[`STATEMENT_TIMEOUT`]），长于等待响应的期限：本端放弃等待后，数据库最晚
+//!   在此时取消该语句，避免其长期占用锁。提交阶段（推迟执行的约束检查与触发器、等待同步复制确认）不受此期限约束。
+//!   连接串、角色或数据库已设置的值保持不变。
+//! - 数据库响应慢、但每条语句均在期限内返回时，一次持锁内的多条语句分别等待，总时长没有上限。
 //! - 其他连接持有锁时（例如外部事务正在修改同一行或锁表），单条语句最多等待 [`LOCK_TIMEOUT`]。刚触发锁超时后，在随后的同等
 //!   时长内不再等待：涉及被锁资源的语句立即失败，未受影响的资源仍正常写入。长期不释放的锁因此最多占用 controller 一半的等待时间，
 //!   且不会阻塞其他行的操作。
@@ -25,7 +32,7 @@
 //! 调用方（持有 controller 锁）只在建连开始后的一小段时间内等待结果（[`RECONNECT_WAIT`]，上一次重连失败后为 [`RETRY_WAIT`]），
 //! 数据库可达时通常在此期间完成，读写照常进行；
 //! 超出这段时间仍未连上则返回 [`StoreError::Reconnecting`]，建连继续在后台进行，此后的读写立即失败，直到建连有了结果。
-//! 若在持锁期间同步等待建连（多主机时可达数十秒），会冻结整个 controller，使所有节点连接因长时间无法处理而被判定离线。
+//! 若在持锁期间同步等待建连（每个主机、每个解析出的地址各有一份期限，可达数十秒），会冻结整个 controller，使所有节点连接因长时间无法处理而被判定离线。
 //! 断的那一刻正在做的读写报错。
 //! 若断开发生在事务中，事务不会生效且数据库侧会自动回滚，仅有一种情况结果不确定：连接断在发出提交指令之后、收到响应之前。
 //! 此时数据库可能已提交也可能未提交，此处返回 [`StoreError::CommitUnknown`]，调用方不可按未执行处理。
@@ -56,12 +63,13 @@ mod token;
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
-use tokio_postgres::config::SslMode;
+use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Config, Row};
 
@@ -82,8 +90,11 @@ pub use switch::NewSwitch;
 pub use test::KEEP_PER_PAIR;
 pub use token::{NewToken, RETENTION_SECS, TokenRecord, is_pending, token_at};
 
+use crate::error::error_chain;
+use crate::relay_reach::is_public;
 use codec::{Int, Read};
-use session::{CONNECT_TIMEOUT, Connecting, Params, Session, lock_timeout_sql};
+pub use session::STATEMENT_TIMEOUT;
+use session::{CONNECT_TIMEOUT, Connecting, Params, Session, lock_timeout_sql, statement_timeout_sql};
 
 /// SHA-256 的长度。令牌和 netmap 的摘要都是它。
 pub const DIGEST_LEN: usize = 32;
@@ -95,8 +106,11 @@ pub const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const NO_LOCK_WAIT: Duration = Duration::from_millis(1);
 
 /// 重连失败后的最小、最大退避间隔。具体时长取决于本次建连耗时：立即被拒绝的可较快重试，耗时触达超时的则退避更久，
-/// 避免在数据库不可达期间反复建连。
-const RECONNECT_PAUSE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+/// 避免在数据库不可达期间反复建连。语句无响应后的暂停（[`Store::went_unanswered`]）也在此范围内。
+pub(crate) const RECONNECT_PAUSE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+
+/// 上一次语句无响应引起的暂停结束后，在此时长之内再次出现语句无响应，即视为连续（见 [`Store::went_unanswered`]）。
+const UNANSWERED_MEMORY: Duration = Duration::from_secs(60);
 
 /// 原本可用的连接断开后，一次后台重连开始后调用方合计最多等待多久。数据库可达时重连通常在毫秒级完成，此期间内完成则
 /// 调用方无感知；超出后调用方立即返回，不再等待。调用方持有 controller 锁等待，因此需远短于节点的存活期限。
@@ -118,11 +132,15 @@ const KEEPALIVE_RETRIES: u32 = 3;
 /// `tokio-postgres` 自己的保活间隔。连接串里没有改它的话，这里换成 [`DEAD_PEER_TIMEOUT`]。
 const LIBRARY_KEEPALIVE_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
 
+/// 连接串里没有写端口时连接的端口，与 `tokio-postgres` 相同。
+const DEFAULT_PORT: u16 = 5432;
+
 /// 连到哪个 PostgreSQL 数据库。从连接串来，两种写法都认：
 /// `postgres://用户:密码@主机:端口/库名`，或者 `host=… user=… dbname=…`（主机可以是放 Unix 套接字的目录）。
 ///
 /// 不支持 TLS：数据库要和 controller 在同一台机器或者一个可信的内网里。连接串要求 TLS（`sslmode=require`）时
 /// 不收，而不是悄悄不加密地连。
+/// 连接串指向公网地址时，controller 启动时告警（见 [`Database::public_addrs`]）。
 #[derive(Clone)]
 pub struct Database(Config);
 
@@ -161,6 +179,27 @@ impl FromStr for Database {
     }
 }
 
+impl Database {
+    /// 连接串中经 TCP 连接、位于公网上的地址。到数据库的连接既不加密也不验证对端，这些地址与 controller 之间的网络
+    /// 通常不受部署者控制。与 `tokio-postgres` 建连时相同：写了地址（`hostaddr`）时只看地址，否则解析主机名。
+    /// 解析会阻塞；解析失败的主机略过，建连时自会报错。
+    pub fn public_addrs(&self) -> Vec<SocketAddr> {
+        let (hosts, hostaddrs, ports) = (self.0.get_hosts(), self.0.get_hostaddrs(), self.0.get_ports());
+        (0..hosts.len().max(hostaddrs.len()))
+            .flat_map(|index| {
+                let port = ports.get(index).or(ports.first()).copied().unwrap_or(DEFAULT_PORT);
+                match (hostaddrs.get(index), hosts.get(index)) {
+                    (Some(&ip), _) => vec![SocketAddr::new(ip, port)],
+                    (None, Some(Host::Tcp(name))) => (name.as_str(), port).to_socket_addrs().map(Vec::from_iter).unwrap_or_default(),
+                    // Unix 套接字只通往本机。下标小于两者中较长的长度，不会两样都没有。
+                    _ => Vec::new(),
+                }
+            })
+            .filter(|addr| is_public(addr.ip()))
+            .collect()
+    }
+}
+
 /// 不带密码。
 impl fmt::Debug for Database {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -192,6 +231,26 @@ enum Transaction {
     Failed,
 }
 
+/// 连续无响应的语句：第几次，以及因此暂停到何时。
+#[derive(Debug, Clone, Copy)]
+struct Unanswered {
+    count: u32,
+    until: Instant,
+}
+
+impl Unanswered {
+    /// 在 `now` 又有一条语句等待 `waited` 后仍未收到响应。距上一次（`last`）暂停结束不到 [`UNANSWERED_MEMORY`] 时继续计数，
+    /// 否则重新计数。第 n 次暂停 `waited × (n − 1)`，限制在 [`RECONNECT_PAUSE`] 范围内。
+    fn after(last: Option<Self>, now: Instant, waited: Duration) -> Self {
+        let count = match last {
+            Some(last) if now.saturating_duration_since(last.until) < UNANSWERED_MEMORY => last.count.saturating_add(1),
+            Some(_) | None => 1,
+        };
+        let pause = waited.saturating_mul(count - 1).clamp(RECONNECT_PAUSE.0, RECONNECT_PAUSE.1);
+        Self { count, until: now + pause }
+    }
+}
+
 pub struct Store {
     database: Database,
     /// 当前活跃的连接。一旦检测到失效便立即丢弃并置空，而非等到下次建连才替换：丢弃会关闭套接字，促使数据库侧尽快回滚
@@ -208,6 +267,8 @@ pub struct Store {
     impatient: Cell<bool>,
     /// 刚试过没连上：到这个时刻之前不再去连。
     reconnect_after: Cell<Option<Instant>>,
+    /// 最近连续无响应的语句，以及因此暂停到何时（见 [`Store::went_unanswered`]）。
+    unanswered: Cell<Option<Unanswered>>,
     /// 提交发出去了、回答没有回来的事务的编号（[`StoreError::CommitUnknown`]）：还不知道它们后来算没算数。
     unsettled: RefCell<Vec<String>>,
     /// 出了上面这样的事务时叫醒谁，见 [`Store::wake_on_unsettled_commit`]。
@@ -215,6 +276,9 @@ pub struct Store {
     /// 测试用：有几条语句是把等锁的期限等满了才失败的。
     #[cfg(test)]
     lock_waits: Cell<usize>,
+    /// 测试用：重连之后的连接上，一条语句等回答只等这么久（见 [`Store::set_reconnected_response_timeout`]）。
+    #[cfg(test)]
+    response_timeout: Cell<Option<Duration>>,
     /// 测试用的数据库：和这个 `Store` 一起丢掉。写在 `session` 后面，先关连接再删。
     #[cfg(any(test, feature = "testing"))]
     scratch: Option<Scratch>,
@@ -257,6 +321,8 @@ impl Store {
         let session = Session::connect(&database.0)?;
         session.set_lock_timeout(LOCK_TIMEOUT)?;
         migrate(&session, migrations, missing)?;
+        // 迁移可能要很久（见 [`MIGRATION_TIMEOUT`]），做完了再设语句的服务端期限。
+        session.batch(&statement_timeout_sql())?;
         Ok(Self {
             database: database.clone(),
             session: RefCell::new(Some(session)),
@@ -266,10 +332,13 @@ impl Store {
             impatient_until: Cell::new(None),
             impatient: Cell::new(false),
             reconnect_after: Cell::new(None),
+            unanswered: Cell::new(None),
             unsettled: RefCell::default(),
             unsettled_wake: None,
             #[cfg(test)]
             lock_waits: Cell::new(0),
+            #[cfg(test)]
+            response_timeout: Cell::new(None),
             #[cfg(any(test, feature = "testing"))]
             scratch: None,
         })
@@ -296,12 +365,29 @@ impl Store {
     /// `f` 返回的错误，或开启、提交事务时的数据库错误。若提交请求已发出但未收到响应，则返回
     /// [`StoreError::CommitUnknown`]：此时无法立即确认该事务是否已提交。
     pub fn atomically<T, E: From<StoreError>>(&mut self, f: impl FnOnce(&Self) -> Result<T, E>) -> Result<T, E> {
+        self.in_transaction(Unsettled::Track, f)
+    }
+
+    /// 和 [`Store::atomically`] 一样，只是提交没有收到回答时不记下这个事务、不事后去问它算没算数（[`Store::settle_commits`]），
+    /// 照样返回 [`StoreError::CommitUnknown`]。
+    ///
+    /// 给内存里没有任何状态跟着它的写入用，例如只记进界面上的历史的换路：查明它算了数，也没有什么要按数据库补齐的；
+    /// 记下的话，查明之后会照数据库重算一遍各网络，查明之前要等结果的诊断测试也得跟着等。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Store::atomically`]。
+    pub(crate) fn atomically_untracked<T, E: From<StoreError>>(&mut self, f: impl FnOnce(&Self) -> Result<T, E>) -> Result<T, E> {
+        self.in_transaction(Unsettled::Forget, f)
+    }
+
+    fn in_transaction<T, E: From<StoreError>>(&mut self, unsettled: Unsettled, f: impl FnOnce(&Self) -> Result<T, E>) -> Result<T, E> {
         self.run(|session| session.batch("BEGIN"))?;
         self.transaction.set(Transaction::Open);
         let open = OpenTransaction(self);
         // `f` 出错或者恐慌时 `open` 在这里被丢弃，丢弃即撤销。
         let value = f(self)?;
-        open.commit()?;
+        open.commit(unsettled)?;
         Ok(value)
     }
 
@@ -342,10 +428,16 @@ impl Store {
         Ok(settled)
     }
 
-    /// 测试用：有没有提交的结果还不知道。
-    #[cfg(test)]
+    /// 是否仍有提交结果未知且尚未查明的事务（[`StoreError::CommitUnknown`]）。返回 `false` 时，此前提交结果未知的事务在数据库侧均已完成，
+    /// 已生效的变更对其他连接均可见。
     pub(crate) fn has_unsettled_commits(&self) -> bool {
         !self.unsettled.borrow().is_empty()
+    }
+
+    /// 测试用：提交结果未知且尚未查明的事务数量。
+    #[cfg(test)]
+    pub(crate) fn unsettled_commits(&self) -> usize {
+        self.unsettled.borrow().len()
     }
 
     /// 测试用：让数据库只能读，或者恢复成能写，模拟数据库暂时写不进去。
@@ -377,6 +469,12 @@ impl Store {
         self.session.borrow().as_ref().expect("连接还在").set_response_timeout(timeout);
     }
 
+    /// 测试用：之后重连的每一条连接上，一条语句等回答只等这么久。
+    #[cfg(test)]
+    pub(crate) fn set_reconnected_response_timeout(&self, timeout: Duration) {
+        self.response_timeout.set(Some(timeout));
+    }
+
     /// 测试用：数据库那边照看现在这条连接的进程。
     #[cfg(test)]
     pub(crate) fn backend(&self) -> i32 {
@@ -387,6 +485,12 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn execute_batch(&self, sql: &str) {
         self.run(|session| session.batch(sql)).unwrap();
+    }
+
+    /// 测试用：执行一条仅返回单个 `bigint` 值的查询。
+    #[cfg(test)]
+    pub(crate) fn query_i64(&self, sql: &str) -> i64 {
+        self.query_one(sql, &[], |row| row.try_get(0)).unwrap()
     }
 
     /// 测试用：从现在起 `on`（比如 `INSERT ON tests`）报错，模拟一串写里只有前面的写进去了。
@@ -470,12 +574,29 @@ impl Store {
         if session.is_closed() {
             *current = None;
         }
+        if let Err(StoreError::Unresponsive(waited)) = &result {
+            self.went_unanswered(*waited);
+        }
         result
+    }
+
+    /// 一条语句等待 `waited` 后仍未收到响应，连接已丢弃：暂停一段时间再重连，期间读写立即失败。
+    ///
+    /// 仅该连接失效（网络中途断开而未被察觉、对端地址变更）时，数据库仍可正常使用，暂停 [`RECONNECT_PAUSE`] 的下限即可。
+    /// 这次暂停同时使同一次持锁中后续的读写立即失败，不会在重连后再次等满期限。上一次暂停结束后 [`UNANSWERED_MEMORY`] 之内
+    /// 再次出现语句无响应时，通常是数据库接受新连接但不响应语句：第 n 次暂停 `waited × (n − 1)`，限制在 [`RECONNECT_PAUSE`]
+    /// 范围内，持锁的调用方因此不会逐个等满期限。
+    fn went_unanswered(&self, waited: Duration) {
+        let now = Instant::now();
+        let unanswered = Unanswered::after(self.unanswered.get(), now, waited);
+        self.unanswered.set(Some(unanswered));
+        let pause = unanswered.until.saturating_duration_since(now);
+        tracing::warn!(?waited, count = unanswered.count, ?pause, "数据库语句无响应，已丢弃该连接，暂停后再重连");
     }
 
     /// 若当前无可用连接则建立新连接。建连在驱动线程上进行，调用方只在建连开始后的一小段时间内等待（[`RECONNECT_WAIT`]，
     /// 上一次重连失败后为 [`RETRY_WAIT`]）：期间连上则照常返回；仍未连上则返回 [`StoreError::Reconnecting`]，建连继续进行，
-    /// 由之后的调用接收结果。近期重连失败后的退避窗口内不发起建连，直接返回 [`StoreError::Disconnected`]。
+    /// 由之后的调用接收结果。近期重连失败或语句无响应后的暂停期内不发起建连，直接返回 [`StoreError::Disconnected`]。
     fn reconnect_if_closed(&self) -> Result<(), StoreError> {
         // 收到的结果已经过时时重新开始一次：失败发生在较早之前、退避期已过，或者连上之后无人来取、连接在等待期间已断开。
         for _ in 0..2 {
@@ -491,12 +612,17 @@ impl Store {
             let (attempt, patience) = match connecting.as_mut() {
                 Some(reconnect) => reconnect,
                 None => {
+                    // 语句无响应后的暂停尚未结束。暂停结束后的首次重连不视为重试：此前连接可用，按原本可用的连接断开时的时限等待。
+                    if self.unanswered.get().is_some_and(|unanswered| Instant::now() < unanswered.until) {
+                        return Err(StoreError::Disconnected);
+                    }
                     let retry = match self.reconnect_after.get() {
                         Some(after) if Instant::now() < after => return Err(StoreError::Disconnected),
                         Some(_) => true,
                         None => false,
                     };
-                    match Session::start(&self.database.0, Some(lock_timeout_sql(self.lock_patience.get()))) {
+                    let setup = format!("{}; {}", lock_timeout_sql(self.lock_patience.get()), statement_timeout_sql());
+                    match Session::start(&self.database.0, Some(setup)) {
                         Ok(attempt) => connecting.insert((attempt, if retry { RETRY_WAIT } else { RECONNECT_WAIT })),
                         Err(error) => {
                             self.reconnect_after.set(Some(Instant::now() + RECONNECT_PAUSE.0));
@@ -512,6 +638,10 @@ impl Store {
             *connecting = None;
             match outcome {
                 Ok(session) if !session.is_closed() => {
+                    #[cfg(test)]
+                    if let Some(timeout) = self.response_timeout.get() {
+                        session.set_response_timeout(timeout);
+                    }
                     *self.session.borrow_mut() = Some(session);
                     self.reconnect_after.set(None);
                     self.impatient.set(false);
@@ -578,28 +708,40 @@ impl Store {
     }
 }
 
+/// 提交没有收到回答的事务要不要记下、事后去问它算没算数（[`Store::settle_commits`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unsettled {
+    Track,
+    Forget,
+}
+
 /// 开着的事务。提交之前丢掉就是撤销。
 struct OpenTransaction<'a>(&'a Store);
 
 impl OpenTransaction<'_> {
-    fn commit(self) -> Result<(), StoreError> {
+    fn commit(self, unsettled: Unsettled) -> Result<(), StoreError> {
         if self.0.transaction.get() == Transaction::Failed {
             return Err(StoreError::Aborted);
         }
-        // 先记下这个事务的编号：提交的回答要是回不来，过后凭它问得出事务算了数没有。什么都没改过的事务没有编号。
-        let transaction: Option<String> =
-            self.0.run(|session| Ok(session.query_one("SELECT pg_current_xact_id_if_assigned()::text", &[])?.try_get(0)?))?;
+        // 先记录事务编号：提交的响应未能返回时，可凭它事后查询事务是否已生效。未做任何修改的事务没有编号。
+        // 不打算事后去问的事务不用记，省一次往返。
+        let transaction: Option<String> = match unsettled {
+            Unsettled::Track => {
+                self.0.run(|session| Ok(session.query_one("SELECT pg_current_xact_id_if_assigned()::text", &[])?.try_get(0)?))?
+            }
+            Unsettled::Forget => None,
+        };
         match self.0.on_session(|session| session.batch("COMMIT")) {
             Ok(()) => {
                 self.0.transaction.set(Transaction::None);
                 Ok(())
             }
-            // 数据库答了话、说提交不了：事务没有算数。连接早就不能用、提交根本没发出去的也是。
+            // 数据库已响应并拒绝提交：事务未生效。连接早已不可用、提交请求根本未发出时同样未生效。
             Err(error @ (StoreError::Disconnected | StoreError::Postgres(_))) if !error.left_unanswered() => Err(error),
-            // 发出去了，回答没有回来：数据库那边可能已经提交了。
+            // 提交请求已发出、未收到响应：数据库侧可能已经提交。
             Err(error) => {
                 self.0.transaction.set(Transaction::None);
-                // 什么都没改过的事务算不算数都一样，没有要过后去问的。
+                // 未做任何修改的事务无论是否生效结果均相同，无需事后查询。
                 if let Some(transaction) = transaction {
                     self.0.unsettled.borrow_mut().push(transaction);
                     if let Some(wake) = &self.0.unsettled_wake {
@@ -614,9 +756,16 @@ impl OpenTransaction<'_> {
 
 impl Drop for OpenTransaction<'_> {
     fn drop(&mut self) {
-        if self.0.transaction.replace(Transaction::None) != Transaction::None {
-            // 撤销不了只会是连接断了或者已经被丢掉了，那样数据库自己会撤销这个事务。
-            let _ = self.0.on_session(|session| session.batch("ROLLBACK"));
+        if self.0.transaction.replace(Transaction::None) == Transaction::None {
+            return;
+        }
+        // 撤销失败时事务未必已结束：ROLLBACK 执行前被取消（57014）等错误不会使连接失效，事务却仍留在连接上且处于失败状态，
+        // 此后该连接上除撤销外的每条语句均被拒绝（25P02），而本 `Store` 已不再跟踪该事务，不会再次撤销。
+        // 因此无论失败原因如何均丢弃该连接：数据库随之撤销事务并释放其持有的锁，下一次读写建立新连接。
+        if let Err(error) = self.0.on_session(|session| session.batch("ROLLBACK"))
+            && self.0.session.borrow_mut().take().is_some()
+        {
+            tracing::warn!("撤销事务失败，已丢弃该数据库连接：{}", error_chain(&error));
         }
     }
 }
@@ -649,7 +798,7 @@ fn migrate(session: &Session, migrations: &[&str], missing: Missing) -> Result<(
             Ok(Some(version)) => tracing::info!(version, "数据库表结构已升级"),
             Ok(None) => return Ok(()),
             Err(error) => {
-                // 回滚失败只可能是连接已断开，此时数据库侧已自动回滚该事务。
+                // 回滚失败时事务可能仍留在连接上（例如 ROLLBACK 被取消）：调用方收到错误后即丢弃该连接，数据库随之撤销事务。
                 let _ = session.batch("ROLLBACK");
                 return Err(error);
             }
@@ -703,8 +852,8 @@ pub enum StoreError {
     Connect(#[source] tokio_postgres::Error),
     #[error("连接数据库超时（已等待 {} 秒，含已建立 TCP 连接但对端无响应的情况）", .0.as_secs())]
     ConnectTimedOut(Duration),
-    /// 连接已断开且近期重连失败：将在短暂间隔后再次尝试重连，期间的读写请求直接返回此错误。
-    #[error("数据库连接已断开且近期重连失败，请稍后重试")]
+    /// 连接已断开，且近期重连失败或语句无响应：将在短暂间隔后再次尝试重连，期间的读写请求直接返回此错误。
+    #[error("数据库连接已断开，且近期重连失败或语句无响应，请稍后重试")]
     Disconnected,
     /// 连接已断开，重连正在后台进行且未在调用方可等待的时间（[`RECONNECT_WAIT`]、[`RETRY_WAIT`]）内完成：
     /// 期间的读写请求直接返回此错误。
@@ -933,7 +1082,126 @@ mod tests {
         let error = store.execute("SELECT pg_sleep(30)", &[]).unwrap_err();
         assert!(matches!(error, StoreError::Unresponsive(_)) && error.is_database_wide(), "{error:?}");
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
-        assert_eq!(store.meta("k").unwrap().as_deref(), Some(b"v".as_slice()), "下一次读写换了一条新连接");
+
+        // 紧接着的读写（例如同一次持锁里的下一步）不重连、不再等一次：立即失败。
+        let started = Instant::now();
+        assert!(matches!(store.meta("k"), Err(StoreError::Disconnected)));
+        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+
+        // 只是这一条连接没回答，数据库照常：暂停最短的一段之后换一条新连接。
+        std::thread::sleep(RECONNECT_PAUSE.0);
+        assert_eq!(store.meta("k").unwrap().as_deref(), Some(b"v".as_slice()), "换了一条新连接");
+    }
+
+    /// 接受连接、响应新连接上的初始设置，之后不响应任何语句的"数据库"：同步备库掉线时写入无法得到复制确认、
+    /// 存储 I/O 停顿时就是这样。每一条连接都收着不关。
+    fn server_that_answers_only_the_setup() -> Database {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut chunk = [0; 1024];
+                // 启动消息；"认证通过"，"可以发语句了"；初始设置；"SET"，"可以发语句了"。
+                if stream.read(&mut chunk).is_err()
+                    || stream.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").is_err()
+                    || stream.read(&mut chunk).is_err()
+                    || stream.write_all(b"C\0\0\0\x08SET\0Z\0\0\0\x05I").is_err()
+                {
+                    continue;
+                }
+                held.push(stream);
+            }
+        });
+        format!("postgres://i3t@127.0.0.1:{port}/i3t").parse().unwrap()
+    }
+
+    #[test]
+    fn a_database_that_takes_connections_but_answers_no_statements_does_not_hold_up_every_caller() {
+        let scratch = Scratch::new();
+        let mut store = Store::open(&scratch.database()).unwrap();
+        store.set_meta("k", b"v").unwrap();
+        let limit = Duration::from_millis(300);
+        store.set_reconnected_response_timeout(limit);
+        let real = std::mem::replace(&mut store.database, server_that_answers_only_the_setup());
+        assert!(store.execute("SELECT pg_terminate_backend(pg_backend_pid())", &[]).is_err());
+
+        // 调用方逐个到来（每个都持有 controller 的锁）。每次重连都很快成功，语句却始终未收到响应：
+        // 没有暂停的话每个调用方都要等满期限，这段时间里几乎一直有人在等。
+        let period = Duration::from_secs(4);
+        let started = Instant::now();
+        let (mut held, mut unanswered) = (Duration::ZERO, 0);
+        while started.elapsed() < period {
+            let call = Instant::now();
+            let error = store.meta("k").unwrap_err();
+            assert!(error.is_database_wide(), "{error:?}");
+            if matches!(error, StoreError::Unresponsive(_)) {
+                unanswered += 1;
+                held += call.elapsed();
+            } else {
+                assert!(call.elapsed() < limit, "暂停期间立即失败：{:?}", call.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!((2..=4).contains(&unanswered), "每次无响应之后均暂停一段时间：{unanswered} 次");
+        assert!(held < period / 2, "等回答的时间不到一半：{held:?}");
+
+        // 数据库恢复：暂停过后照常。
+        store.database = real;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let value = loop {
+            match store.meta("k") {
+                Ok(value) => break value,
+                Err(error) => assert!(error.is_database_wide() && Instant::now() < deadline, "应当重新连上：{error:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(value.as_deref(), Some(b"v".as_slice()));
+    }
+
+    #[test]
+    fn the_pause_after_an_unanswered_statement_grows_while_they_keep_coming_and_starts_over_later() {
+        let waited = Duration::from_secs(15);
+        let pause = |unanswered: Unanswered, at: Instant| unanswered.until - at;
+        let start = Instant::now();
+        let first = Unanswered::after(None, start, waited);
+        assert_eq!(pause(first, start), RECONNECT_PAUSE.0, "首次无响应通常只是这一条连接失效");
+        // 暂停一结束就有调用方重连，又等了一次。
+        let at = first.until + waited;
+        let second = Unanswered::after(Some(first), at, waited);
+        assert_eq!(pause(second, at), waited);
+        // 暂停结束之后隔了一阵才又有读写，仍算连续。
+        let at = second.until + Duration::from_secs(40);
+        let third = Unanswered::after(Some(second), at, waited);
+        assert_eq!(pause(third, at), RECONNECT_PAUSE.1, "不超过最长的暂停");
+        let at = third.until + waited;
+        let fourth = Unanswered::after(Some(third), at, waited);
+        assert_eq!(pause(fourth, at), RECONNECT_PAUSE.1, "此后保持最长的暂停");
+        let at = fourth.until + UNANSWERED_MEMORY;
+        assert_eq!(pause(Unanswered::after(Some(fourth), at, waited), at), RECONNECT_PAUSE.0, "间隔很久的一次重新计数");
+    }
+
+    #[test]
+    fn statements_get_a_server_side_time_limit_unless_one_is_already_set() {
+        let scratch = Scratch::new();
+        let limit =
+            |store: &Store| store.query_one("SELECT current_setting('statement_timeout')", &[], |row| row.try_get::<_, String>(0)).unwrap();
+        let store = Store::open(&scratch.database()).unwrap();
+        assert_eq!(limit(&store), "20s");
+        assert!(store.execute("SELECT pg_terminate_backend(pg_backend_pid())", &[]).is_err());
+        assert_eq!(limit(&store), "20s", "重连之后的连接上也设");
+
+        // 连接串里设了的（哪怕是 0，也就是不限）照旧。测试库的 schema 也写在 options 里，加在它后面。
+        let mut database = scratch.database();
+        let options = format!("{} -c statement_timeout=0", database.0.get_options().unwrap_or_default());
+        database.0.options(&options);
+        let store = Store::open(&database).unwrap();
+        assert_eq!(limit(&store), "0");
+        assert!(store.execute("SELECT pg_terminate_backend(pg_backend_pid())", &[]).is_err());
+        assert_eq!(limit(&store), "0");
     }
 
     #[test]
@@ -963,6 +1231,8 @@ mod tests {
         }
         other.set_lock_timeout(Duration::from_millis(500));
         other.set_meta("k", b"x").unwrap();
+        // 语句无响应后暂停一段时间再重连（见 `Store::went_unanswered`）。
+        std::thread::sleep(RECONNECT_PAUSE.0);
         assert_eq!(store.meta("k").unwrap().as_deref(), Some(b"x".as_slice()), "再用的时候连一条新的");
     }
 
@@ -1151,7 +1421,9 @@ mod tests {
         assert!(woken.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_ready());
 
         // 数据库那边其实还在做，做完就提交了：这次改动是算数的。调用方要是把这个错当成"没有做"，就错了。
-        // 问得出来：数据库那边做完之前是"还没做完"，然后是"算了数"。
+        // 可以查明（无响应后先暂停一段时间再重连）：数据库那边做完之前是"还没做完"，然后是"算了数"。
+        assert!(matches!(store.settle_commits(), Err(StoreError::Disconnected)), "暂停期间无法查询提交结果");
+        std::thread::sleep(RECONNECT_PAUSE.0);
         let deadline = Instant::now() + Duration::from_secs(20);
         let answer = loop {
             let answer = store.settle_commits().unwrap();
@@ -1165,6 +1437,25 @@ mod tests {
         assert_eq!(answer, Settled { committed: true, pending: false });
         assert_eq!(store.meta("k").unwrap().as_deref(), Some(b"v".as_slice()));
         assert!(!store.has_unsettled_commits(), "问出了结果就不再记着");
+    }
+
+    #[test]
+    fn a_commit_not_to_be_followed_up_that_gets_no_answer_is_still_unknown_but_not_remembered() {
+        let mut store = Store::temporary();
+        store.execute_batch(
+            "CREATE FUNCTION stall() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1.5); RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER stall AFTER INSERT OR UPDATE ON meta DEFERRABLE INITIALLY DEFERRED
+                 FOR EACH ROW EXECUTE FUNCTION stall();",
+        );
+        store.set_response_timeout(Duration::from_millis(200));
+        let wake = Arc::new(Notify::new());
+        store.wake_on_unsettled_commit(Arc::clone(&wake));
+        let outcome: Result<(), StoreError> = store.atomically_untracked(|store| store.set_meta("k", b"v"));
+        let error = outcome.unwrap_err();
+        assert!(matches!(error, StoreError::CommitUnknown(_)), "调用方照样知道结果不明：{error:?}");
+        assert!(!store.has_unsettled_commits(), "不记着它，也就不会事后按数据库补齐");
+        let mut woken = std::pin::pin!(wake.notified());
+        assert!(woken.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending(), "也不叫醒谁");
     }
 
     #[test]
@@ -1432,6 +1723,200 @@ mod tests {
         assert_eq!(store.meta("a").unwrap().as_deref(), Some(b"3".as_slice()));
     }
 
+    /// 代理替换 `ROLLBACK` 所用的语句：由数据库以 57014（语句被取消）报错，效果与 ROLLBACK 开始执行前被取消相同。
+    const CANCELLED_ROLLBACK: &str = "DO $$ BEGIN RAISE EXCEPTION '测试：ROLLBACK 执行前被取消' USING ERRCODE = 'query_canceled'; END $$\0";
+
+    /// 转发到 `database` 所指服务器的代理，经它连接的 `Store` 使用的仍是真实的数据库。`armed` 为真时，经它发出的下一条
+    /// `ROLLBACK` 被替换为 [`CANCELLED_ROLLBACK`]：连接仍然可用，事务未结束且处于失败状态，此后除撤销外的语句均被拒绝（25P02）。
+    fn proxy_cancelling_rollback(database: &Database, armed: Arc<std::sync::atomic::AtomicBool>) -> Database {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = database.0.clone();
+        let mut proxied = Config::new();
+        proxied.host("127.0.0.1").port(listener.local_addr().unwrap().port());
+        if let Some(user) = server.get_user() {
+            proxied.user(user);
+        }
+        if let Some(password) = server.get_password() {
+            proxied.password(password);
+        }
+        if let Some(dbname) = server.get_dbname() {
+            proxied.dbname(dbname);
+        }
+        if let Some(options) = server.get_options() {
+            proxied.options(options);
+        }
+        // 沿用测试服务器的建连期限（见 `Scratch`）：大量测试并发建连时，代理之后的服务器同样响应较慢。
+        if let Some(&timeout) = server.get_connect_timeout() {
+            proxied.connect_timeout(timeout);
+        }
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let client = client.unwrap();
+                client.set_nodelay(true).unwrap();
+                let armed = Arc::clone(&armed);
+                let port = server.get_ports().first().copied().unwrap_or(5432);
+                // 与 `tokio-postgres` 相同：写了地址时连接地址，否则连接主机。
+                let upstream = match (server.get_hostaddrs().first(), server.get_hosts().first()) {
+                    (Some(&address), _) => std::net::TcpStream::connect((address, port)).unwrap(),
+                    (None, Some(tokio_postgres::config::Host::Tcp(host))) => std::net::TcpStream::connect((host.as_str(), port)).unwrap(),
+                    #[cfg(unix)]
+                    (None, Some(tokio_postgres::config::Host::Unix(dir))) => {
+                        let upstream = std::os::unix::net::UnixStream::connect(dir.join(format!(".s.PGSQL.{port}"))).unwrap();
+                        let handles = [upstream.try_clone().unwrap(), upstream.try_clone().unwrap(), upstream];
+                        relay(client, handles, |stream| drop(stream.shutdown(std::net::Shutdown::Both)), armed);
+                        continue;
+                    }
+                    (None, None) => unreachable!("连接串至少写了主机或地址之一"),
+                };
+                upstream.set_nodelay(true).unwrap();
+                let handles = [upstream.try_clone().unwrap(), upstream.try_clone().unwrap(), upstream];
+                relay(client, handles, |stream| drop(stream.shutdown(std::net::Shutdown::Both)), armed);
+            }
+        });
+        Database(proxied)
+    }
+
+    /// 在 `client` 与服务器之间双向转发。`server` 是到服务器的同一条连接的三个句柄：读、写，以及客户端离开后用于 `close` 的一个。
+    fn relay<S>(client: std::net::TcpStream, server: [S; 3], close: fn(&S), armed: Arc<std::sync::atomic::AtomicBool>)
+    where
+        S: std::io::Read + std::io::Write + Send + 'static,
+    {
+        let [mut from_server, to_server, closer] = server;
+        let mut to_client = client.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut from_server, &mut to_client);
+            let _ = to_client.shutdown(std::net::Shutdown::Both);
+        });
+        std::thread::spawn(move || {
+            let _ = forward_requests(client, to_server, &armed);
+            close(&closer);
+        });
+    }
+
+    /// 将客户端发出的消息逐条转给服务器，`armed` 为真时把下一条 `ROLLBACK` 换成 [`CANCELLED_ROLLBACK`]。客户端关闭连接时返回。
+    fn forward_requests(
+        mut client: impl std::io::Read,
+        mut server: impl std::io::Write,
+        armed: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<()> {
+        let length = |bytes: [u8; 4]| usize::try_from(u32::from_be_bytes(bytes)).unwrap();
+        // 启动消息只有长度，没有类型字节。
+        let mut startup = vec![0; 4];
+        client.read_exact(&mut startup)?;
+        startup.resize(length(startup[..4].try_into().unwrap()), 0);
+        client.read_exact(&mut startup[4..])?;
+        server.write_all(&startup)?;
+        loop {
+            let mut head = [0; 5];
+            client.read_exact(&mut head)?;
+            let mut body = vec![0; length(head[1..].try_into().unwrap()) - 4];
+            client.read_exact(&mut body)?;
+            if head[0] == b'Q' && body == b"ROLLBACK\0" && armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                body = CANCELLED_ROLLBACK.as_bytes().to_vec();
+            }
+            let mut message = vec![head[0]];
+            message.extend_from_slice(&u32::try_from(body.len() + 4).unwrap().to_be_bytes());
+            message.extend_from_slice(&body);
+            server.write_all(&message)?;
+        }
+    }
+
+    #[cfg(not(windows))]
+    /// 在 `address` 上放一个从不接受连接、连接队列已满的监听：之后的连接请求被丢弃，与地址不通相同。
+    /// 这台机器上无法构造这种情况（没有这个地址，或者队列满时直接拒绝）时返回 `None`。
+    fn dropping_connections_on(runtime: &tokio::runtime::Runtime, address: std::net::SocketAddr) -> Option<impl Sized> {
+        let _entered = runtime.enter();
+        let socket = if address.is_ipv6() { tokio::net::TcpSocket::new_v6() } else { tokio::net::TcpSocket::new_v4() }.ok()?;
+        socket.bind(address).ok()?;
+        let listener = socket.listen(0).ok()?;
+        let mut queued = Vec::new();
+        for _ in 0..8 {
+            match std::net::TcpStream::connect_timeout(&address, Duration::from_millis(300)) {
+                Ok(stream) => queued.push(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => return Some((listener, queued)),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    // Windows 在连接队列满时回应拒绝，客户端还会重发几次连接请求才报错，上面的探测会把它误当成丢弃；不在 Windows 上运行。
+    #[cfg(not(windows))]
+    #[test]
+    fn an_address_that_drops_connection_requests_leaves_time_for_the_next_address_of_the_same_host() {
+        use std::net::ToSocketAddrs as _;
+        use std::sync::atomic::AtomicBool;
+
+        let scratch = Scratch::new();
+        // 代理仅监听 127.0.0.1；同一端口的 IPv6 回环不通。`localhost` 先解析出 ::1、再解析出 127.0.0.1 的机器上，
+        // 这和主机名同时有 IPv6、IPv4 地址而 IPv6 被防火墙丢弃时一样。
+        let proxied = proxy_cancelling_rollback(&scratch.database(), Arc::new(AtomicBool::new(false)));
+        let port = proxied.0.get_ports()[0];
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let Some(_blackhole) = dropping_connections_on(&runtime, std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))) else {
+            return;
+        };
+        let resolved: Vec<std::net::SocketAddr> = ("localhost", port).to_socket_addrs().unwrap().collect();
+        if !resolved.first().is_some_and(std::net::SocketAddr::is_ipv6) || !resolved.iter().any(std::net::SocketAddr::is_ipv4) {
+            return;
+        }
+
+        let mut config = Config::new();
+        // 每个地址 5 秒：::1 用完它的一份之后，127.0.0.1 还有一份，足以经代理连上测试库。
+        config.host("localhost").port(port).connect_timeout(Duration::from_secs(5));
+        if let Some(user) = proxied.0.get_user() {
+            config.user(user);
+        }
+        if let Some(password) = proxied.0.get_password() {
+            config.password(password);
+        }
+        if let Some(dbname) = proxied.0.get_dbname() {
+            config.dbname(dbname);
+        }
+        if let Some(options) = proxied.0.get_options() {
+            config.options(options);
+        }
+        let store = Store::open(&Database(config)).expect("::1 无法连接时应改连 127.0.0.1：每个地址各有一份期限");
+        store.set_meta("k", b"v").unwrap();
+    }
+
+    #[test]
+    fn a_rollback_that_fails_on_a_working_connection_drops_the_connection_and_the_store_recovers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let scratch = Scratch::new();
+        let armed = Arc::new(AtomicBool::new(false));
+        let mut store = Store::open(&proxy_cancelling_rollback(&scratch.database(), Arc::clone(&armed))).unwrap();
+        store.set_meta("k", b"v").unwrap();
+        let other = Store::open(&scratch.database()).unwrap();
+        let backend = store.backend();
+
+        // 事务修改一行后放弃；撤销它的 ROLLBACK 以 57014 失败，连接本身仍然可用。
+        armed.store(true, Ordering::SeqCst);
+        let outcome: Result<(), StoreError> = store.atomically(|store| {
+            store.set_meta("k", b"w")?;
+            Err(StoreError::Aborted)
+        });
+        assert!(matches!(outcome, Err(StoreError::Aborted)), "{outcome:?}");
+        assert!(!armed.load(Ordering::SeqCst), "ROLLBACK 应经代理发出并被替换");
+        assert!(store.session.borrow().is_none(), "撤销失败的连接应当即丢弃，否则此后每条语句均报 25P02");
+
+        // 数据库侧的连接随之结束，事务被撤销，修改未生效。
+        let still_there = format!("SELECT COUNT(*) FROM pg_stat_activity WHERE pid = {backend}");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while number(&other, &still_there) != 0 {
+            assert!(Instant::now() < deadline, "被丢弃的连接仍留在数据库侧");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(other.meta("k").unwrap().as_deref(), Some(b"v".as_slice()));
+
+        // 下一次读写建立新连接，读写恢复正常。
+        assert_eq!(store.meta("k").unwrap().as_deref(), Some(b"v".as_slice()));
+        assert_ne!(store.backend(), backend);
+        store.atomically(|store| store.set_meta("k", b"x")).unwrap();
+        assert_eq!(other.meta("k").unwrap().as_deref(), Some(b"x".as_slice()));
+    }
+
     #[test]
     fn the_store_works_from_inside_an_async_task() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -1507,6 +1992,8 @@ mod tests {
 
     #[test]
     fn a_host_written_only_as_an_address_is_a_host() {
+        use std::net::ToSocketAddrs as _;
+
         // 只写 `hostaddr`、不写 `host`：不是"没有主机"，照样去连。
         let database: Database = "hostaddr=127.0.0.1 port=1 user=i3t password=s3cret dbname=controller".parse().expect("只写了地址");
         let printed = format!("{database:?}");
@@ -1514,11 +2001,30 @@ mod tests {
         let error = Store::open(&database).err().expect("这个端口上没有数据库");
         assert!(matches!(error, StoreError::Connect(_)), "去连了，而不是说连接串读不懂：{error:?}");
 
-        // 建连的期限按主机的个数给：写名字、写地址都算。
-        let limit = |text: &str| session::connect_limit(&text.parse::<Database>().unwrap().0);
-        assert_eq!(limit("hostaddr=192.0.2.1,192.0.2.2 user=i3t connect_timeout=3"), Duration::from_secs(6));
-        assert_eq!(limit("host=a.example,b.example,c.example user=i3t connect_timeout=3"), Duration::from_secs(9));
-        assert_eq!(limit("host=a.example,b.example hostaddr=192.0.2.1,192.0.2.2 user=i3t connect_timeout=3"), Duration::from_secs(6));
+        // 建连期限按将要尝试的地址数分配：写了地址的主机各一个，只写名字的按解析出的地址数计。
+        let addresses = |text: &str| {
+            let config = text.parse::<Database>().unwrap().0;
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(session::addresses(&config)).addresses
+        };
+        assert_eq!(addresses("hostaddr=192.0.2.1,192.0.2.2 user=i3t connect_timeout=3"), 2);
+        assert_eq!(addresses("host=a.example,b.example hostaddr=192.0.2.1,192.0.2.2 user=i3t connect_timeout=3"), 2);
+        assert_eq!(addresses("host=127.0.0.1,192.0.2.1 user=i3t"), 2);
+        let localhost = ("localhost", 5432).to_socket_addrs().map_or(1, Iterator::count).clamp(1, 8);
+        assert_eq!(addresses("host=localhost user=i3t"), u32::try_from(localhost).unwrap(), "主机名按解析出的地址数计");
+        #[cfg(unix)]
+        assert_eq!(addresses("host=/tmp user=i3t"), 1, "Unix 套接字算一个");
+        let config = "hostaddr=192.0.2.1,192.0.2.2 user=i3t connect_timeout=3".parse::<Database>().unwrap().0;
+        assert_eq!(session::connect_limit(&config, 2), Duration::from_secs(6));
+        assert_eq!(session::connect_limit(&config, 0), Duration::from_secs(3), "至少一份");
+    }
+
+    #[test]
+    fn a_huge_connect_timeout_means_no_time_limit() {
+        // 期限算不出时刻：不设期限，照常去连（这个端口上没有数据库，立即被拒绝），驱动线程不因此崩溃。
+        let database: Database = "hostaddr=127.0.0.1 port=1 user=i3t connect_timeout=9223372036854775807".parse().unwrap();
+        let error = Store::open(&database).err().expect("这个端口上没有数据库");
+        assert!(matches!(error, StoreError::Connect(_)), "{error:?}");
     }
 
     #[test]
@@ -1529,5 +2035,29 @@ mod tests {
         for fine in ["postgres://i3t@db.example/controller?sslmode=disable", "postgres://i3t@db.example/controller?sslmode=prefer"] {
             assert!(fine.parse::<Database>().is_ok(), "{fine}");
         }
+    }
+
+    #[test]
+    fn only_tcp_addresses_on_the_public_internet_count_as_public() {
+        let public = |text: &str| text.parse::<Database>().unwrap().public_addrs();
+        let addr = |text: &str| text.parse::<SocketAddr>().unwrap();
+        for nearby in [
+            "postgres://i3t@127.0.0.1/i3t",
+            "postgres://i3t@localhost/i3t",
+            "postgres://i3t@[::1]:5433/i3t",
+            "postgres://i3t@10.0.0.5/i3t",
+            "postgres://i3t@192.168.1.2/i3t",
+            "postgres://i3t@100.101.102.103/i3t",
+            "postgres://i3t@[fd7a:115c:a1e0::1]/i3t",
+            // 写了地址时只看地址，不解析主机名。
+            "host=db.example hostaddr=10.0.0.5 user=i3t",
+        ] {
+            assert!(public(nearby).is_empty(), "{nearby}");
+        }
+        #[cfg(unix)]
+        assert!(public("host=/run/postgresql user=i3t").is_empty());
+        assert_eq!(public("postgres://i3t@203.0.113.5/i3t"), [addr("203.0.113.5:5432")]);
+        assert_eq!(public("host=localhost hostaddr=203.0.113.5 port=6543 user=i3t"), [addr("203.0.113.5:6543")]);
+        assert_eq!(public("host=10.0.0.5,2001:db8::5 port=5432,6543 user=i3t"), [addr("[2001:db8::5]:6543")]);
     }
 }

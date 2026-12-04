@@ -81,8 +81,11 @@ def join_and_exit(lab: Lab, work: Path, t: Checks) -> None:
     b.start()
 
     controller.ctl("node", "delete", str(a.id))
-    wait_until(lambda: a.proc.poll() is not None, timeout=20, what="被删除的节点自己退出")
-    t.check("被删除的节点说明了原因", "吊销" in a.read_log(), tail(a.read_log(), 5))
+    wait_until(lambda: "吊销" in a.i3t("status").stdout, timeout=20, what="被删除的节点知道自己被吊销了")
+    status = a.i3t("status")
+    t.check("被删除的节点停下，节点程序留着，状态说被吊销了、怎么重新加入",
+            a.proc.poll() is None and status.returncode == 3 and "吊销" in status.stdout and "i3t join" in status.stdout,
+            status.stdout + status.stderr)
     if t.failures:
         print(tail(a.read_log()), tail(b.read_log()), tail(controller.log.read_text(errors="replace")), sep="\n  ---\n")
 
@@ -329,7 +332,7 @@ def relay_on_declared_address(lab: Lab, work: Path, t: Checks) -> None:
     r = Node(nat_r.host("r"), work, declare=("relay",))
     lablib.forward_port_as(nat_r, 40330, r.host, 20330)
     declared = f"{nat_r.ip}:40330"
-    said = r.host.run(binary("i3t"), "--state-dir", str(r.state), "set", "relay-address", declared, check=False)
+    said = r.i3t("set", "relay-address", declared)
     t.check("i3t set relay-address 写进配置", said.returncode == 0 and declared in said.stdout, said.stderr.strip())
     a = Node(lab.nat("nat-a", NatKind.SYMMETRIC).host("a"), work)
     b = Node(lab.nat("nat-b", NatKind.SYMMETRIC).host("b"), work, declare=("exit",))

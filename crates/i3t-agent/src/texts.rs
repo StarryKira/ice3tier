@@ -30,6 +30,15 @@ pub(crate) struct Texts {
     pub(crate) not_an_address: fn(&str) -> String,
     pub(crate) create_state_dir: fn(&Path) -> String,
     pub(crate) restrict_state_dir: fn(&Path) -> String,
+    /// Windows 上已有的状态目录（或里面的一项）不能用：属主（SID）不可信。
+    #[cfg(windows)]
+    pub(crate) untrusted_owner: fn(&str) -> String,
+    /// Windows 上已有的状态目录（或里面的一项）不能用：这个账户（SID）能写或者能改权限。
+    #[cfg(windows)]
+    pub(crate) untrusted_writer: fn(&str) -> String,
+    /// Windows 上已有的状态目录（或里面的一项）不能用：没有访问控制列表。
+    #[cfg(windows)]
+    pub(crate) no_dacl: &'static str,
     pub(crate) parse_key: fn(&Path) -> String,
     pub(crate) read_key: fn(&Path) -> String,
     pub(crate) generate_key: &'static str,
@@ -44,10 +53,44 @@ pub(crate) struct Texts {
     pub(crate) connect: Connect,
     pub(crate) probe_close: &'static str,
     pub(crate) probe_refused: &'static str,
-    pub(crate) query_running: fn(&str) -> String,
-    pub(crate) status_unreadable: &'static str,
     /// `i3t ping` 的节点写得不对。
     pub(crate) bad_peer: fn(&str) -> String,
+    /// `[local]` 里、`i3t local allow` 的账户写得不对。
+    pub(crate) bad_account: fn(&str) -> String,
+    pub(crate) rpc: Rpc,
+}
+
+/// 本机 RPC 的说明：Core 回给客户端的错误（按客户端握手时说的语言），和命令行连它时出的错。
+#[derive(Debug)]
+pub(crate) struct Rpc {
+    pub(crate) hello_first: &'static str,
+    pub(crate) hello_again: &'static str,
+    pub(crate) identity: &'static str,
+    pub(crate) unauthorized: fn(&str) -> String,
+    pub(crate) api_mismatch: fn(u32, u32) -> String,
+    pub(crate) busy: &'static str,
+    pub(crate) bad_frame: &'static str,
+    pub(crate) bad_request: fn(&str) -> String,
+    pub(crate) id_in_use: fn(u64) -> String,
+    pub(crate) unknown_message: fn(&str) -> String,
+    pub(crate) unknown_method: fn(&str) -> String,
+    pub(crate) unknown_topic: fn(&str) -> String,
+    pub(crate) forbidden: fn(&str) -> String,
+    pub(crate) ping_count: fn(u32) -> String,
+    pub(crate) interval: fn(u64, u64) -> String,
+    pub(crate) too_many_subscriptions: fn(usize) -> String,
+    pub(crate) internal: fn(&str) -> String,
+    /// 这个方法（第一个参数）在 Core 现在的阶段（第二个参数）用不了。
+    pub(crate) wrong_state: fn(&str, &str) -> String,
+    pub(crate) already_joined: &'static str,
+    /// 静态模式（`i3t run --static`）下没有 controller。
+    pub(crate) fixed_netmap: &'static str,
+    pub(crate) no_changes: &'static str,
+    /// `local.allow` 只能给 reader 和 operator。
+    pub(crate) listed_role: &'static str,
+    /// `local.allow` 的账户在这台机器上找不到。
+    pub(crate) unresolved: fn(&str) -> String,
+    pub(crate) log_level: fn(&str) -> String,
 }
 
 /// 连 controller 时每一步出错的说明。`i3t run` 的长连接用中文的这一份（它出错只进日志），交互的命令用当前语言的。
@@ -100,6 +143,14 @@ static ZH: Texts = Texts {
     not_an_address: |text| format!("\"{text}\" 不是有效地址：请填写“地址:端口”（如 \"127.0.0.1:1080\"）或 \"off\""),
     create_state_dir: |path| format!("创建状态目录 {}", path.display()),
     restrict_state_dir: |path| format!("设置状态目录 {} 权限", path.display()),
+    #[cfg(windows)]
+    untrusted_owner: |sid| {
+        format!("属主为 {sid}，不是 SYSTEM、Administrators 或当前用户，可能是其他用户预先创建的：请检查后将其删除，再重新运行")
+    },
+    #[cfg(windows)]
+    untrusted_writer: |sid| format!("{sid} 可以写入或修改其权限，其中的内容可能已被改动：请检查后撤销该账户的权限或将其删除，再重新运行"),
+    #[cfg(windows)]
+    no_dacl: "没有访问控制列表，所有用户都可以写入，其中的内容可能已被改动：请检查后为其设置权限或将其删除，再重新运行",
     parse_key: |path| format!("无法解析私钥文件 {}", path.display()),
     read_key: |path| format!("读取私钥文件 {}", path.display()),
     generate_key: "生成节点私钥",
@@ -114,9 +165,41 @@ static ZH: Texts = Texts {
     connect: CONNECT_ZH,
     probe_close: "关闭连接",
     probe_refused: "controller 拒绝了握手",
-    query_running: |error| format!("查询运行中节点状态失败：{error}"),
-    status_unreadable: "无法解析运行中节点返回的状态数据",
     bad_peer: |peer| format!("{peer:?} 不是有效的节点名称或虚拟 IP"),
+    bad_account: |text| format!("{text:?} 不是有效的账户：请填写账户名，或者 \"group:组名\""),
+    rpc: Rpc {
+        hello_first: "连接后的第一条消息必须是 hello",
+        hello_again: "已经握过手了",
+        identity: "节点无法确认连接方的身份",
+        unauthorized: |who| {
+            format!(
+                "账户 {who} 没有获准使用节点的本机接口。管理员可以执行 i3t local allow <账户> 授权（加上 --operator 才能加入网络、修改设置）；或者用 sudo（管理员）执行"
+            )
+        },
+        api_mismatch: |client, core| format!("接口版本不兼容：客户端是第 {client} 版，节点是第 {core} 版。请把两者更新到同一版本"),
+        busy: "连接数已到上限，请稍后再试",
+        bad_frame: "这一帧不是带 type 字段的 JSON 对象",
+        bad_request: |detail| format!("请求有误：{detail}"),
+        id_in_use: |id| format!("id {id} 还有一个请求没有结束"),
+        unknown_message: |kind| format!("不认识的消息类型 {kind:?}"),
+        unknown_method: |name| format!("不认识的方法 {name:?}"),
+        unknown_topic: |name| format!("不认识的订阅主题 {name:?}"),
+        forbidden: |name| format!("这个账户的角色不能使用 {name:?}"),
+        ping_count: |most| format!("count 必须在 1 至 {most} 之间"),
+        interval: |low, high| format!("interval_ms 必须在 {low} 至 {high} 之间"),
+        too_many_subscriptions: |most| format!("一条连接最多 {most} 个订阅"),
+        internal: |detail| format!("节点内部错误：{detail}"),
+        wrong_state: |method, state| match method {
+            "" => format!("节点现在处于 {state} 阶段，做不了这件事"),
+            method => format!("节点现在处于 {state} 阶段，用不了 {method}"),
+        },
+        already_joined: "这个节点已经加入了网络。要换一个网络，先执行 i3t leave",
+        fixed_netmap: "这个节点用的是文件里的 netmap（i3t run --static），没有 controller，谈不上加入和离开",
+        no_changes: "没有要改的设置",
+        listed_role: "[local] 里只能列出 reader 和 operator",
+        unresolved: |account| format!("这台机器上找不到账户或组 {account}，没有写进配置文件"),
+        log_level: |level| format!("不认识的日志级别 {level:?}：可以是 error、warn、info、debug、trace"),
+    },
 };
 
 /// 中文的连接说明。长连接的日志一直用这一份。
@@ -161,6 +244,20 @@ static EN: Texts = Texts {
     not_an_address: |text| format!("\"{text}\" isn't an address: write \"127.0.0.1:1080\" (address:port) or \"off\""),
     create_state_dir: |path| format!("Creating the state directory {}", path.display()),
     restrict_state_dir: |path| format!("Restricting the state directory {}", path.display()),
+    #[cfg(windows)]
+    untrusted_owner: |sid| {
+        format!(
+            "it is owned by {sid}, not by SYSTEM, Administrators or the current user, so another user may have created it: check it, delete it and run again"
+        )
+    },
+    #[cfg(windows)]
+    untrusted_writer: |sid| {
+        format!(
+            "{sid} may write to it or change its permissions, so what is inside may have been altered: check it, take that account's access away or delete it, and run again"
+        )
+    },
+    #[cfg(windows)]
+    no_dacl: "it has no access control list, so every user may write to it and what is inside may have been altered: check it, give it permissions or delete it, and run again",
     parse_key: |path| format!("Private key file {} unreadable", path.display()),
     read_key: |path| format!("Reading the private key file {}", path.display()),
     generate_key: "Generating the node key",
@@ -182,9 +279,46 @@ static EN: Texts = Texts {
     },
     probe_close: "Closing the connection",
     probe_refused: "The controller refused the handshake",
-    query_running: |error| format!("Couldn't ask the running node: {error}"),
-    status_unreadable: "The running node's status is unreadable",
     bad_peer: |peer| format!("{peer:?} isn't a node name or virtual IP"),
+    bad_account: |text| format!("{text:?} isn't an account: write an account name, or \"group:<name>\""),
+    rpc: Rpc {
+        hello_first: "The first message must be hello",
+        hello_again: "Already said hello",
+        identity: "The node can't tell who is connecting",
+        unauthorized: |who| {
+            format!(
+                "The account {who} may not use the node's local interface. An admin can allow it with i3t local allow <account> \
+                 (add --operator to let it join networks and change settings); or run this with sudo (as administrator)"
+            )
+        },
+        api_mismatch: |client, core| {
+            format!(
+                "Incompatible interface versions: the client speaks version {client}, the node version {core}. Update both to the same release"
+            )
+        },
+        busy: "Too many connections; try again later",
+        bad_frame: "This frame isn't a JSON object with a type field",
+        bad_request: |detail| format!("Bad request: {detail}"),
+        id_in_use: |id| format!("A request with id {id} hasn't finished yet"),
+        unknown_message: |kind| format!("Unknown message type {kind:?}"),
+        unknown_method: |name| format!("Unknown method {name:?}"),
+        unknown_topic: |name| format!("Unknown topic {name:?}"),
+        forbidden: |name| format!("This account's role may not use {name:?}"),
+        ping_count: |most| format!("count must be between 1 and {most}"),
+        interval: |low, high| format!("interval_ms must be between {low} and {high}"),
+        too_many_subscriptions: |most| format!("At most {most} subscriptions per connection"),
+        internal: |detail| format!("The node failed: {detail}"),
+        wrong_state: |method, state| match method {
+            "" => format!("The node is {state} and can't do this now"),
+            method => format!("The node is {state}: {method} can't be used now"),
+        },
+        already_joined: "This node has joined a network already. To join another one, run i3t leave first",
+        fixed_netmap: "This node takes its netmap from a file (i3t run --static): there is no controller to join or leave",
+        no_changes: "No setting to change",
+        listed_role: "Only reader and operator can be listed in [local]",
+        unresolved: |account| format!("No account or group {account} on this machine; nothing was written"),
+        log_level: |level| format!("Unknown log level {level:?}: use error, warn, info, debug or trace"),
+    },
 };
 
 const TEMPLATE_ZH: &str = r#"# ice3tier 节点配置文件。修改后重启 i3t 生效，`i3t set …` 也会修改此文件。
@@ -250,6 +384,16 @@ offload = true
 [log]
 # 日志级别：error、warn、info、debug、trace。
 level = "info"
+
+# 本机接口：哪些账户不提权就能查看节点状态（i3t status、i3t routes、i3t ping、桌面程序）。
+# root 与运行节点的账户（Windows 上还有 SYSTEM 和以管理员身份运行的程序）总是可以，不用列。
+# 每一项写账户名，或者 "group:组名"（该组的成员）；Windows 上也可以写 SID。手改之后执行 i3t restart 生效。
+# 用 i3t local allow <账户>、i3t local deny <账户>、i3t local list 修改和查看，改了马上生效。
+[local]
+# 能查看状态。
+readers = []
+# 能查看状态，还能修改设置、加入和离开网络、停下和重启节点。
+operators = []
 "#;
 
 const TEMPLATE_EN: &str = r#"# ice3tier node configuration. Restart i3t after editing. `i3t set …` edits this file too.
@@ -319,6 +463,16 @@ offload = true
 [log]
 # Log level: error, warn, info, debug, trace.
 level = "info"
+
+# Local interface: accounts that see the node's status without admin rights (i3t status, i3t routes, i3t ping, the desktop app).
+# root and the account that runs the node (on Windows also SYSTEM and programs run as administrator) always can; don't list them.
+# Write an account name, or "group:<name>" for the members of a group; on Windows a SID works too. Run i3t restart after editing by hand.
+# i3t local allow <account>, i3t local deny <account> and i3t local list edit and show this; their changes apply at once.
+[local]
+# See the status.
+readers = []
+# See the status, change settings, join and leave the network, stop and restart the node.
+operators = []
 "#;
 
 #[cfg(test)]

@@ -168,8 +168,7 @@ async fn a_tcp_leg_that_sends_anything_but_a_handshake_first_is_closed_at_once()
     assert!(!matches!(Datagram::parse(&reply), Ok(Datagram::AddrReply(_))));
 }
 
-/// 一个来源最多占 8 条还没握手成功的 TCP；别的来源照样连得上。回环上的第二个地址只有 Linux 默认就有。
-#[cfg(target_os = "linux")]
+/// 一个来源最多占 8 条还没握手成功的 TCP；别的来源照样连得上。
 #[tokio::test]
 async fn one_source_cannot_hold_more_than_a_few_tcp_legs_without_a_session() {
     let honest = Client::new(2).await;
@@ -186,8 +185,9 @@ async fn one_source_cannot_hold_more_than_a_few_tcp_legs_without_a_session() {
     }
     assert_eq!(refused, 12, "同一个来源只留 8 条");
 
-    // 只能走 TCP 的节点从另一个地址来：照样握得上手。macOS 的回环网卡上只有 127.0.0.1，没有另一个地址可以来，那里只查上面这一半。
-    if cfg!(target_os = "macos") {
+    // 只能走 TCP 的节点从另一个地址来：照样握得上手。Linux 和 Windows 上整个 127.0.0.0/8 都在回环上；
+    // macOS 的回环网卡上默认只有 127.0.0.1，没有另一个地址可以来，那里（和别的系统上）只查上面这一半。
+    if !cfg!(any(target_os = "linux", windows)) {
         return;
     }
     let stream = connect_from("127.0.0.2:0", &relay).await;

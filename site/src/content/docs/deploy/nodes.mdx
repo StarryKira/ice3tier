@@ -49,7 +49,11 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components'
          sh -s -- --token <注册令牌>
        ```
 
-       脚本只装 `/usr/local/bin/i3t` 并加入网络，不建服务。用你的 init 系统让 `sudo i3t run` 一直运行。
+       脚本只装 `/usr/local/bin/i3t`，不建服务、不替你加入：令牌留在 `/var/lib/i3t/join-token`。用你的 init 系统让下面这条命令一直运行，它第一次启动时用这个令牌加入：
+
+       ```sh
+       sudo i3t run --join-token-file /var/lib/i3t/join-token
+       ```
      </TabItem>
    </Tabs>
 
@@ -81,12 +85,12 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components'
 
 ## 安装时没有带令牌
 
-不带令牌也可以装。之后再加入，加入后服务会自动启动：
+不带令牌也可以装：服务照样运行，等着加入。之后再加入；Linux、macOS 上执行安装脚本的账户不用 `sudo`：
 
 <Tabs syncKey="os">
   <TabItem label="Linux / macOS">
     ```sh
-    echo <注册令牌> | sudo i3t join
+    echo <注册令牌> | i3t join
     ```
   </TabItem>
   <TabItem label="Windows">
