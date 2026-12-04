@@ -1,6 +1,6 @@
 # 节点服务模型：Core 常驻，命令行和 GUI 都是客户端（SPEC 草案）
 
-状态：方向已定（2026-12-03），阶段 A 已按本文实现（分支 `feat/local-rpc-issue-102`），实现时定下的细节和与前文不同的地方见第 16 节；阶段 B、C 还没有做。建立在 [`local-rpc.md`](local-rpc.md)（本机 RPC，issue #102）之上，并改动了其中几节，见第 11 节。
+状态：方向已定（2026-12-03），阶段 A、B 已按本文实现（分支 `feat/local-rpc-issue-102`），实现时定下的细节和与前文不同的地方见第 16、17 节；阶段 C 还没有做。建立在 [`local-rpc.md`](local-rpc.md)（本机 RPC，issue #102）之上，并改动了其中几节，见第 11 节。
 
 下文的 **Core** 指节点进程（`i3t run`，通常由系统服务拉起），**服务** 指把 Core 登记到服务管理器（systemd、launchd、SCM）的那一份定义，**客户端** 指命令行 `i3t` 和桌面 GUI。
 
@@ -390,3 +390,61 @@
   `tests/restarts.rs` 数进程内重启前后打开的文件和线程，平时 20 次，`I3T_TEST_RESTARTS=100` 是 100 次）；
   `tests/e2e`、`scripts/test-install.sh`、`scripts/test-install.ps1` 跟着改了。开工前的那一项（Windows 标准用户连
   `\\.\pipe\i3t`）在 fork 的 CI 上跑过，windows-2022 和 windows-2025 都通过。
+
+## 17. 实现（阶段 B）
+
+代码：`bins/i3t/src/service/`。`mod.rs` 是三个平台共用的流程，`systemd.rs`、`launchd.rs`、`windows.rs` 各一份；
+`unix.rs` 是 Linux、macOS 共用的命令行那一份，`place.rs` 以 root 身份放文件，`tail.rs` 是 macOS、Windows 上看日志。
+和第 6、7 节不同、或者没写到的：
+
+- **`install` 的顺序**：先问在跑的 Core（版本、虚拟网卡开着没有）→ 机器上的那一半（服务账户、目录、程序、服务的定义）
+  → 启动服务，或者有东西换过时重启它 → 等 Core 回应（最多 30 秒，正在停的不算）→ 经 RPC：每个 `--operator`、`--reader`
+  做 `local.allow`；`--no-vnet` 时 `set network off`；带令牌时 `join`，加入过的先 `leave`（密钥不变，和以前的安装脚本一样）。
+- **不直接写 `config.toml`**（7.1 第 4 步原来写的是"不存在时写初始的配置"）：第一次安装也经 RPC 做。没加入的 Core 没有网卡，
+  先起来再关虚拟网卡没有坏处；第一次安装和再装一次走同一条路。
+- **不换回旧的**：Core 的程序是什么版本，先问在跑的 Core，问不到时执行装着的那份的 `--version`（最多等 5 秒）。Linux 上
+  那份对服务账户可写，所以以服务账户、在新的会话里执行它，root 从不执行它。装着的更新时留着它，说一声；一样新时照样覆盖（修复）。
+  root 所有的那一份同样处理。要装回旧版本得先卸载。
+- **只在变了时重启**：程序、单元、drop-in、plist 的内容和属主、权限都和要装的一样时不动它们，服务在运行就不重启。所以只为
+  加一个 `--operator` 再执行一次 `install` 不打断节点。
+- **以 root 往服务账户的目录里放文件**（Linux 的 `/var/lib/i3t/bin`）：只经目录的文件描述符做，新建用
+  `O_CREAT | O_EXCL | O_NOFOLLOW`，换上用 `renameat`；已有的文件从不改属主和权限（它可能是硬链接），要改就整个换掉。
+  代替了以前脚本里"以服务账户执行 `cp`"的做法。系统的目录（`/etc/systemd/system`、`/usr/local/bin`、polkit 的规则目录）
+  不改它们的属主和权限：别的软件也用它们（Intel 的 Mac 上 Homebrew 把 `/usr/local/bin` 给了用户）。
+- **单元和 polkit 规则**编进程序里，就是 `deploy/systemd/i3t.service`、`deploy/polkit/50-i3t-resolved.rules` 原样。CI 里
+  "脚本里的副本和 `deploy/` 一致"那一项只剩 controller 的单元。noexec 时的 `bin-dir.conf`、SELinux 的 `bin_t` 和以前的脚本一样。
+- **虚拟网卡的 drop-in**（`no-vnet.conf`）：`--no-vnet` 时写；没给时跟着在跑的 Core 的设置（开着就删掉它，关着就写），
+  问不到时保持原样。7.1 说的"设置里打开了、服务却没有能力时 Core 停在 `backoff` 并提示重装"没有做：Core 照旧报虚拟网卡建不了。
+- **`/usr/local/bin/i3t`** 是指向 root 所有那一份的符号链接，不再是包装脚本（6.3）。包装脚本做过的另一件事搬进了程序：
+  `i3t run` 用的是系统服务的状态目录、服务装着、父进程不是 1（不是 systemd、launchd 拉起来的）时拒绝，指向
+  `sudo i3t service start`；三个平台一样（Windows 上看 `--service`，原来就有）。检查在打开状态目录之前，root 不会在服务账户的
+  目录里留下自己的文件。
+- **`install.sh` 加的 operator** 是执行脚本的账户：`sudo` 下是 `SUDO_USER`，`doas` 下是 `DOAS_USER`，root 自己不加。
+  `install.ps1` 不加人：以管理员身份运行的终端本来就是 admin。
+- **Windows**：`install` 把自己和旁边的 `wintun.dll`、许可文件复制进 `%ProgramFiles%\ice3tier`，内容变了才复制，复制前停下服务。
+  状态目录由 `StateDir::open` 检查或者建出，规则和 Core 自己的一样（不信任的属主、重解析点都拒绝），代替了 `install.ps1`
+  里的 `EnsureSecureStateDirectory`。机器的 PATH、卸载之后删安装目录、`I3T_PURGE` 删状态目录仍在 `install.ps1` 里：
+  正在执行的程序删不掉自己，状态目录沿用脚本里先查属主和访问控制再删的那一段。"是不是管理员"按能不能在 SCM 里登记服务判断。
+- **macOS**：程序或者 plist 换过时先卸下（`bootout`），等进程和 launchd 里的记录都没了再装载。`stop` 就是卸下：装载着的
+  守护进程停了会被 launchd 拉起来。`start` 是装载，已经装载着就 `kickstart`。
+- **`uninstall`**：停下服务、删掉定义 → `network cleanup` 和去掉 `hosts --apply` 写的区块（在这个进程里做）→ 删程序 →
+  `--purge` 删状态目录（Linux 上还有 `/opt/i3t`，macOS 上还有日志）。`install.sh --uninstall` 先执行 root 所有那一份的
+  `service uninstall`，它不在、太旧（没有 `service`）或者失败时，退回脚本里原来的步骤。
+- **`status`**：退出码 0 是在运行，3 是没在运行（停着或者没装）。systemd 报启动的时刻和重启的次数，launchd 报重启的次数，
+  SCM 只有进程号和退出码。
+- **`logs`**：Linux 上执行 `journalctl -u i3t`，谁能看由 journald 定（root、`adm`、`systemd-journal` 组）。macOS、Windows
+  读日志文件，`-f` 时每半秒看一次，文件变短了（被轮转、被清空）就从头读新的。macOS 的 `/var/log/i3t.log` 一直是 0644
+  （newsyslog 的配置），这次没有改。
+- **连不上时的报错**改成 6.1 原来写的：`sudo i3t service start`、`sudo i3t service install`、`sudo i3t service logs`
+  （Windows 上不带 `sudo`）。
+- **没有 systemd 的 Linux**：`service install` 报错；`install.sh` 照旧把程序装到 `/usr/local/bin/i3t`，提示用自己的 init 运行
+  `i3t run --join-token-file`。
+- **验收**：
+  - `scripts/test-install.sh`（systemd 容器里跑过，macOS 靠 CI）：装好之后服务在运行、停在 `unjoined`；执行安装的账户不用
+    `sudo` 就能 `status`、`join`；`i3t service stop / start / status / logs`；再装一次进程号、密钥都不变；卸载之后没有虚拟网卡、
+    `nft` 里没有 `i3t` 的表、`/etc/hosts` 里没有区块；`/usr/local/bin/i3t` 指向 root 所有的那一份，服务账户可写的那一份
+    没有被任何 `sudo i3t …` 执行过。
+  - `scripts/test-install.ps1`：没列进 `[local]` 的标准用户被拒；列成 operator 之后不提权就能 `status`、`restart`，
+    `join` 时报的是令牌不对而不是没有权限；`i3t service stop / start / status / logs`；再装一次服务的进程、密钥都不变。
+- **还没有做的**：GUI（阶段 C）；上面说的 `backoff` 里提示重装；`install` 的降级开关。
+

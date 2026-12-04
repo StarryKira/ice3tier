@@ -171,8 +171,7 @@ Two nodes connect directly when they can: on the same LAN, through an open port,
    For a node that has already joined:
 
    ```sh
-   sudo i3t set can-relay on
-   sudo systemctl restart i3t   # macOS: sudo launchctl kickstart -k system/com.github.fuqiuluo.ice3tier
+   sudo i3t set can-relay on   # the node restarts itself to apply it
    ```
 
 2. Open UDP 20330 and TCP 20330 on the server.

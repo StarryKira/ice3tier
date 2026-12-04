@@ -13,12 +13,14 @@ A token works once. Create a new one.
 
 ## The node stays offline
 
-Read its log:
+Check that the service runs, then read its log:
 
 ```sh
-sudo journalctl -u i3t -n 50   # Linux
-cat /var/log/i3t.log           # macOS
+i3t service status
+sudo i3t service logs -n 50    # Windows: i3t service logs -n 50 in a terminal run as administrator
 ```
+
+On Linux the log is in journald (`journalctl -u i3t`), on macOS it is `/var/log/i3t.log`, on Windows `%ProgramData%\i3t\i3t.log`.
 
 ## Two nodes are online but cannot reach each other
 

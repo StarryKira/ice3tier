@@ -13,12 +13,14 @@ description: 常见的现象和处理办法。
 
 ## 节点一直不在线
 
-看它的日志：
+先看服务在不在运行，再看它的日志：
 
 ```sh
-sudo journalctl -u i3t -n 50   # Linux
-cat /var/log/i3t.log           # macOS
+i3t service status
+sudo i3t service logs -n 50    # Windows：在以管理员身份运行的终端里执行 i3t service logs -n 50
 ```
+
+Linux 上日志在 journald 里（`journalctl -u i3t`），macOS 上是 `/var/log/i3t.log`，Windows 上是 `%ProgramData%\i3t\i3t.log`。
 
 ## 两个节点都在线，互相却不通
 
