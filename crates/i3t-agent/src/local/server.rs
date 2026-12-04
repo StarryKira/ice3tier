@@ -57,6 +57,8 @@ const STREAM_DEPTH: usize = 64;
 const MAX_PEER_LEN: usize = 255;
 /// 告别（和拒绝）最多等这么久写出去，客户端还不读就断开。
 pub(crate) const BYE_TIMEOUT: Duration = Duration::from_secs(1);
+/// 客户端关了写的一侧之后，最多再等这么久：做完手上的调用、把应答写出去（`join` 要连 controller，最长）。
+const LINGER: Duration = Duration::from_secs(60);
 
 /// 取对端身份：拿着连接同步地取出系统给的编号，再（可能要查账户数据库）异步地查清是谁。参数说要不要查所在的组。
 pub(crate) type Identify<S> = Box<dyn FnOnce(&S, bool) -> Pin<Box<dyn Future<Output = io::Result<Identity>> + Send>> + Send>;
@@ -488,7 +490,21 @@ impl<B: Backend> Session<B> {
             let Ok(permit) = Arc::clone(&self.permits).acquire_owned().await else { return };
             let frame = match frame::read(&mut reader, MAX_REQUEST_LEN).await {
                 Ok(Some(frame)) => frame,
-                Ok(None) => return,
+                Ok(None) => {
+                    // 客户端只关了写的一侧（发完请求就半关闭的脚本）：订阅不再推，手上的调用做完、应答写出去再断开。
+                    // 整条连接都断了的话写应答会失败，连接随之结束，不会等到这里。
+                    drop(permit);
+                    for task in subscriptions.into_values() {
+                        task.abort();
+                    }
+                    let _ = tokio::time::timeout(LINGER, async {
+                        while tasks.join_next().await.is_some() {}
+                        // 名额都回来了：没有还没写出去的应答。
+                        let _ = self.permits.acquire_many(u32::try_from(MAX_PENDING).unwrap_or(u32::MAX)).await;
+                    })
+                    .await;
+                    return;
+                }
                 Err(error) => {
                     tracing::debug!(who = %self.who.display, %error, "本机接口：读请求失败，断开");
                     return;
