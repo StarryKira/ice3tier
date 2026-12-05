@@ -3879,6 +3879,7 @@ dependencies = [
  "i3t-local",
  "i3t-model",
  "libc",
+ "resvg",
  "serde_json",
  "smol",
  "tokio",
