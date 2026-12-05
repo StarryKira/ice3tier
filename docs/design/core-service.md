@@ -446,5 +446,51 @@
     没有被任何 `sudo i3t …` 执行过。
   - `scripts/test-install.ps1`：没列进 `[local]` 的标准用户被拒；列成 operator 之后不提权就能 `status`、`restart`，
     `join` 时报的是令牌不对而不是没有权限；`i3t service stop / start / status / logs`；再装一次服务的进程、密钥都不变。
-- **还没有做的**：GUI（阶段 C）；上面说的 `backoff` 里提示重装；`install` 的降级开关。
+- **还没有做的**：上面说的 `backoff` 里提示重装；`install` 的降级开关。GUI 见第 18 节。
 
+
+## 18. 实现（阶段 C）
+
+代码：`desktop/`，自己的 workspace（第 15 节）。`core.rs` 在后台线程上和 Core 说话，`service.rs` 问服务管理器、提权执行
+随附的 `i3t`，`window.rs` 是窗口，`tray.rs` 是菜单栏图标，`texts.rs` 是两种语言的文字。和第 7.2、7.3 节不同、或者没写到的：
+
+- **样子**：照 Tailscale 的 macOS App，只做它的菜单栏图标和一个小窗口，不做侧边栏、设备详情、设置页。
+  - 菜单栏菜单：第一行是现在怎么样，然后是连接 / 断开、本机、"网络设备"子菜单（点一下复制地址）、打开窗口、退出。
+    只在内容变了时重建菜单，延迟不放进去：菜单开着时换掉它会闪。
+  - 窗口：顶上是状态和连接开关（`up` / `down`）；节点在运行时是本机和网络里的设备（直连 / 中继 / 不通、延迟，点一行复制
+    地址）；不在运行时是下一步该做的那一件事：安装服务、启动服务、把我加进来、加入网络、重新读取配置、立即重试。
+    底下是版本，和不常用的"离开网络…"、"卸载服务…"，都先弹系统的确认框。
+  - 图标在程序里画：三块冰，和 WebUI 的 favicon 一样的摆法；连上了是实心的，没连上是空心的。macOS 上是模板图。
+- **轮询，不订阅**：连上之后每 1.5 秒问一次 `state`、`identity`，节点在运行时再问 `status`（取 `routes`）。一样的结果不交给
+  界面。连不上时每 2 秒再试；Core 重启、换了程序，下一轮重新连上就是。
+- **连不上时**按第 6.1 节分：系统服务的端点上没人在听时问服务管理器（规则和 `i3t service status` 一样，桌面程序里另写了
+  一份只分"没装、停着、在运行"的）。服务管理器说不清时也给"安装服务"：再装一次本来就是修复。`--state-dir` 指定的节点
+  （开发时用）没人在听时只说端点，不给安装、启动。
+- **提权**（第 7.2 节第 3 步）：
+  - macOS：`osascript` 的 `do shell script … with administrator privileges`，每个参数用 `quoted form of` 括起来，对话框上写
+    为什么；`I3T_LANG` 跟着传过去，`i3t` 的报错和桌面程序说同一种语言。取消（-128）什么也不说，失败时显示命令自己的报错。
+    没用 Authorization Services：能执行程序的 `AuthorizationExecuteWithPrivileges` 早就弃用了。
+  - Linux：`pkexec`；对话框被关掉（126）当作取消。没有 `pkexec` 时显示要在终端里执行的 `sudo …`（第 16 节）。
+  - Windows：`ShellExecuteExW` 的 `runas`，等它退出。看不到它的输出，失败时只有退出码。
+  - 账户：Unix 上是账户名；Windows 上写 SID，域账户、微软账户都不会认错。
+  - 种子是和桌面程序在同一个目录里的 `i3t`（macOS 上是 `ice3tier.app/Contents/MacOS/i3t`）。做完马上重新连。
+- **只能看的账户**（reader）：开关和按钮都是灰的，窗口里说一句；菜单栏菜单里的连接 / 断开也是灰的。
+- **静态模式**（`identity.controller` 是空的）没有"离开网络"。
+- **注册令牌**加入之后就从输入框里清掉：它可以重复使用。
+- **Linux 上没有菜单栏图标**：托盘要 GTK 的事件循环，和 GPUI 的不是一个。关掉窗口程序就退出；macOS、Windows 上关掉窗口
+  程序还在菜单栏里，再打开 App 或者点菜单里的"打开"回到窗口。
+- **第 7.3 节**：Windows 卸载程序里那一问属于安装包，没有做；"卸载服务…"在窗口底下，三个平台都有。
+- **Core 的一处修正**：`join` 失败时"不是注册令牌"的说明原来用 Core 自己的语言写，现在按这条连接握手时要的语言（桌面程序
+  跟着 macOS 的语言，launchd 拉起来的 Core 不跟）。controller 的拒绝是它写的，照旧原样转过去。
+- **打包**：`desktop/scripts/bundle-macos.sh` 在 macOS 上打出 `ice3tier.app`（本机架构，`LSUIElement`，ad-hoc 签名）。
+  发布流程里的桌面包（dmg、msi、deb）、Developer ID 签名和公证还没有做。
+- **验收**：
+  - `cargo test --manifest-path desktop/Cargo.toml`：界面的测试在 GPUI 的无头窗口里点按钮，看发给后台的是不是对的那件事：
+    没装时"安装服务"、停着时"启动服务"、被拒时"把我加进来"、输入令牌之后"加入"（加入之后输入框清空）、运行时的开关是
+    `down`、停着时的按钮是 `up`；只能看的账户点了什么也不发；静态模式没有"离开网络"。
+  - 两个默认不跑的测试对真的 Core：`I3T_DESKTOP_TEST_STATE_DIR` 指一个在运行的节点，看到它在运行、让它停下再运行；
+    `I3T_DESKTOP_TEST_UNJOINED_DIR` 指一个没加入的节点，写法不对的令牌，Core 的说明回到界面。
+  - CI 的 `desktop app` 任务在三个平台上做 fmt、clippy、测试。
+  - 在 macOS 上对着 `run --static` 的节点、没加入的节点、端口被占的节点、配置有误的节点、没有节点看过窗口（`--features
+    snapshot` 加 `I3T_DESKTOP_SNAPSHOT=<文件>` 把窗口离屏渲染成 PNG，不用系统的截屏权限）。
+  - 没有在真机上走过的：提权安装、启动、卸载服务、把我加进来（要管理员密码）；Windows、Linux 的窗口没有亲眼看过，只有 CI。
