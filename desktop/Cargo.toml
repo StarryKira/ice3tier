@@ -1,12 +1,11 @@
 [package]
 name = "i3t-desktop"
-# 和节点程序同一个版本号，scripts/bump-version.sh 一起改。
-version = "0.1.34"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 # GPUI 用到的标准库比节点程序要的新。
 rust-version = "1.100"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/fuqiuluo/ice3tier"
+license.workspace = true
+repository.workspace = true
 publish = false
 description = "ice3tier 的桌面程序：菜单栏图标加一个小窗口，经本机 RPC 和系统服务里的节点程序（Core）说话"
 
@@ -19,9 +18,9 @@ gpui-kit = "0.12"
 i3t-lang = { path = "../crates/i3t-lang" }
 i3t-local = { path = "../crates/i3t-local" }
 i3t-model = { path = "../crates/i3t-model" }
-serde_json = "1"
+serde_json.workspace = true
 smol = "2"
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio.workspace = true
 
 # Linux 上的托盘要 GTK 的事件循环，和 GPUI 的不是一个：第一版不做，Linux 上只有窗口。
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
@@ -30,10 +29,10 @@ resvg = { version = "0.49", default-features = false }
 tray-icon = "0.28"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Com",
@@ -45,17 +44,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# 自己一个 workspace：GUI 框架的几百个依赖不进节点的 Cargo.lock，也不进 `cargo test --workspace`。
-[workspace]
-
-[lints.clippy]
-unwrap_used = "warn"
-cast_possible_truncation = "warn"
-needless_pass_by_value = "warn"
-fn_params_excessive_bools = "warn"
-undocumented_unsafe_blocks = "warn"
-wildcard_imports = "warn"
-return_self_not_must_use = "warn"
+[lints]
+workspace = true
 
 [dev-dependencies]
 # 界面的测试：无头窗口里点按钮、打字。

@@ -160,15 +160,17 @@ controller 的测试要一个 PostgreSQL。`scripts/test-postgres.sh start` 起�
 
 ```sh
 export $(scripts/test-postgres.sh start)
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo test
+cargo clippy --all-targets -- -D warnings
 ```
+
+桌面程序（`desktop/`）不点名就不编：它要 Rust 1.100 及以上，Linux 上还要 GPUI 用到的系统库的开发包（Debian、Ubuntu 上是 `libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libx11-xcb-dev libxcb1-dev`）。测试用 `cargo test -p i3t-desktop`；macOS 上 `scripts/build-desktop-macos.sh` 打出 `ice3tier.app`。
 
 Web 界面见 [`web/README.md`](web/README.md)，每一版的变化见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 参与贡献
 
-欢迎提交问题和 Pull Request。提 Pull Request 之前，请确认 `cargo fmt --check`、`cargo clippy` 和 `cargo test --workspace` 都通过；改了 Web 界面的话，在 `web/` 里跑 `pnpm lint` 和 `pnpm test`。
+欢迎提交问题和 Pull Request。提 Pull Request 之前，请确认 `cargo fmt --check`、`cargo clippy` 和 `cargo test` 都通过（改了桌面程序的话，再加上 `-p i3t-desktop` 跑一遍）；改了 Web 界面的话，在 `web/` 里跑 `pnpm lint` 和 `pnpm test`。
 
 ## 许可证
 

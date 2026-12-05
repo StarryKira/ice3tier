@@ -339,7 +339,8 @@
 - 改机器的命令要 `i3t-vnet`（网卡、防火墙规则、hosts 区块）和 `i3t-underlay`（内核参数），所以留在 `bins/i3t`，不进 `i3t-cli`。
   它们要的节点那一半（hosts 条目、节点的端口、网卡的状态）经 RPC 问来。
 - 客户端用 tokio：Windows 上同步打开的管道句柄读写互相排队，订阅和调用并行不了。桌面程序在后台线程上跑一个运行时。
-- 桌面程序放在自己的 workspace（`desktop/`，自己的 `Cargo.lock`）里：GUI 框架的依赖不进节点的锁文件，也不进 `cargo test --workspace`。
+- 桌面程序（`desktop/`）和别的包在同一个 workspace、同一份 `Cargo.lock` 里，但不在 `default-members` 里：不写包名的
+  `cargo build`、`cargo test` 不编它，GUI 框架的几百个依赖、Rust 1.100、Linux 上的图形库只在 `-p i3t-desktop` 时才要。
 
 ## 16. 实现（阶段 A）
 
@@ -451,7 +452,7 @@
 
 ## 18. 实现（阶段 C）
 
-代码：`desktop/`，自己的 workspace（第 15 节）。`core.rs` 在后台线程上和 Core 说话，`service.rs` 问服务管理器、提权执行
+代码：`desktop/`（包名 `i3t-desktop`，要点名才编，见第 15 节）。`core.rs` 在后台线程上和 Core 说话，`service.rs` 问服务管理器、提权执行
 随附的 `i3t`，`window.rs` 是窗口，`tray.rs` 是菜单栏图标，`texts.rs` 是两种语言的文字。和第 7.2、7.3 节不同、或者没写到的：
 
 - **样子**：照 Tailscale 的 macOS App，只做它的菜单栏图标和一个小窗口，不做侧边栏、设备详情、设置页。
@@ -483,15 +484,16 @@
 - **第 7.3 节**：Windows 卸载程序里那一问属于安装包，没有做；"卸载服务…"在窗口底下，三个平台都有。
 - **Core 的一处修正**：`join` 失败时"不是注册令牌"的说明原来用 Core 自己的语言写，现在按这条连接握手时要的语言（桌面程序
   跟着 macOS 的语言，launchd 拉起来的 Core 不跟）。controller 的拒绝是它写的，照旧原样转过去。
-- **打包**：`desktop/scripts/bundle-macos.sh` 在 macOS 上打出 `ice3tier.app`（本机架构，`LSUIElement`，ad-hoc 签名）。
+- **打包**：`scripts/build-desktop-macos.sh` 在 macOS 上编出桌面程序和 `i3t`，打成 `ice3tier.app`（本机架构，`LSUIElement`，
+  ad-hoc 签名）。
   发布流程里的桌面包（dmg、msi、deb）、Developer ID 签名和公证还没有做。
 - **验收**：
-  - `cargo test --manifest-path desktop/Cargo.toml`：界面的测试在 GPUI 的无头窗口里点按钮，看发给后台的是不是对的那件事：
+  - `cargo test -p i3t-desktop`：界面的测试在 GPUI 的无头窗口里点按钮，看发给后台的是不是对的那件事：
     没装时"安装服务"、停着时"启动服务"、被拒时"把我加进来"、输入令牌之后"加入"（加入之后输入框清空）、运行时的开关是
     `down`、停着时的按钮是 `up`；只能看的账户点了什么也不发；静态模式没有"离开网络"。
   - 两个默认不跑的测试对真的 Core：`I3T_DESKTOP_TEST_STATE_DIR` 指一个在运行的节点，看到它在运行、让它停下再运行；
     `I3T_DESKTOP_TEST_UNJOINED_DIR` 指一个没加入的节点，写法不对的令牌，Core 的说明回到界面。
-  - CI 的 `desktop app` 任务在三个平台上做 fmt、clippy、测试。
+  - CI 的 `desktop app` 任务在三个平台上做 clippy、测试（格式和别的包一起在 `cargo fmt --all` 里查）。
   - 在 macOS 上对着 `run --static` 的节点、没加入的节点、端口被占的节点、配置有误的节点、没有节点看过窗口（`--features
     snapshot` 加 `I3T_DESKTOP_SNAPSHOT=<文件>` 把窗口离屏渲染成 PNG，不用系统的截屏权限）。
   - 没有在真机上走过的：提权安装、启动、卸载服务、把我加进来（要管理员密码）；Windows、Linux 的窗口没有亲眼看过，只有 CI。

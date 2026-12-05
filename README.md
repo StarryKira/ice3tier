@@ -160,15 +160,17 @@ The controller's tests need a PostgreSQL. `scripts/test-postgres.sh start` start
 
 ```sh
 export $(scripts/test-postgres.sh start)
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo test
+cargo clippy --all-targets -- -D warnings
 ```
+
+The desktop app in `desktop/` is left out unless named: it needs Rust 1.100 or newer and, on Linux, the development packages of GPUI's system libraries (`libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libx11-xcb-dev libxcb1-dev` on Debian and Ubuntu). Test it with `cargo test -p i3t-desktop`; on macOS, `scripts/build-desktop-macos.sh` builds `ice3tier.app`.
 
 See [`web/README.md`](web/README.md) for the web UI and [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Contributing
 
-Bug reports and pull requests are welcome. Before opening a pull request, please make sure `cargo fmt --check`, `cargo clippy` and `cargo test --workspace` pass, and run `pnpm lint` and `pnpm test` in `web/` if you touched the web UI.
+Bug reports and pull requests are welcome. Before opening a pull request, please make sure `cargo fmt --check`, `cargo clippy` and `cargo test` pass (with `-p i3t-desktop` too if you touched the desktop app), and run `pnpm lint` and `pnpm test` in `web/` if you touched the web UI.
 
 ## License
 

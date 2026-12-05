@@ -7,7 +7,7 @@
 #
 # 本机上：
 #   export $(scripts/test-postgres.sh start)
-#   cargo test --workspace
+#   cargo test
 # CI 里：
 #   scripts/test-postgres.sh start >> "$GITHUB_ENV"
 #
