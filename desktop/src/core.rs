@@ -19,6 +19,8 @@ use crate::texts::texts;
 const POLL: Duration = Duration::from_millis(1500);
 /// 连不上时多久再试一次。
 const RETRY: Duration = Duration::from_secs(2);
+/// 连着的连接断了，过多久重新连（`local-rpc.md`：告别之后 0.5 秒起再连）。
+const RECONNECT: Duration = Duration::from_millis(500);
 /// 一问一答最多等多久。
 const ANSWER: Duration = Duration::from_secs(5);
 /// `down`、`leave`、`join` 要等节点收拾完、注册完才回答。
@@ -190,7 +192,11 @@ impl Worker {
         loop {
             let link = match Client::open(&self.target.endpoint, &self.target.greeting).await {
                 Ok(client) => match self.serve(client).await {
-                    Ok(()) => continue,
+                    // 连接断了（Core 在停、在重启）：稍等再连，别在握手、告别之间空转。
+                    Ok(()) => {
+                        tokio::time::sleep(RECONNECT).await;
+                        continue;
+                    }
                     Err(Closed) => return,
                 },
                 Err(error) => self.unreachable(error).await,
