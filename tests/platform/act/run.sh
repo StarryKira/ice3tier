@@ -52,15 +52,15 @@ import sys
 source, target = sys.argv[1:]
 text = open(source).read()
 step = """      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 """
 assert text.count(step) == 1, "ci.yml 里找不到 Clippy 那一步"
 extra = """      - name: Clippy
         continue-on-error: true
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
       - name: Clippy, chunks_exact_to_as_chunks allowed
         continue-on-error: true
-        run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::chunks_exact_to_as_chunks
+        run: cargo clippy --all-targets -- -D warnings -A clippy::chunks_exact_to_as_chunks
 """
 open(target, "w").write(text.replace(step, extra).replace("name: CI\n", "name: CI (continue after clippy)\n", 1))
 EOF

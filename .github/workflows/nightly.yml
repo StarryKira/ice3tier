@@ -154,8 +154,9 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@v2
+      # 桌面程序不在里面（default-members）：它自己要 Rust 1.100。
       - name: Check workspace builds on MSRV
-        run: cargo check --workspace --all-targets --locked
+        run: cargo check --all-targets --locked
 
   audit:
     name: dependency security audit
