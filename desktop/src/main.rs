@@ -14,6 +14,7 @@ extern crate gpui_kit as gpui;
 
 mod core;
 mod desk;
+#[cfg(any(target_os = "macos", windows))]
 mod icon;
 mod service;
 mod texts;
