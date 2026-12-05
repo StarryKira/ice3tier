@@ -55,12 +55,12 @@ impl Shown {
     }
 
     fn menu(&self) -> Menu {
-        let t = &texts().menu;
+        let (t, menu_t) = (&texts().tray, &texts().menu);
         let menu = Menu::new();
         // 出错只可能是同一个菜单项加了两次，这里不会。
         let _ = menu.append(&MenuItem::with_id("status", format!("ice3tier · {}", self.headline), false, None));
         if let Some((on, enabled)) = self.toggle {
-            let (id, label) = if on { ("down", t.disconnect) } else { ("up", t.connect) };
+            let (id, label) = if on { ("down", t.disconnect) } else { ("up", menu_t.connect) };
             let _ = menu.append(&MenuItem::with_id(id, label, enabled, None));
         }
         if self.this_device.is_some() || !self.devices.is_empty() {

@@ -11,6 +11,8 @@ pub struct Texts {
     pub page: Page,
     pub device: Device,
     pub menu: Menu,
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+    pub tray: Tray,
     pub error: Error,
 }
 
@@ -97,12 +99,6 @@ pub struct Device {
 #[derive(Debug)]
 pub struct Menu {
     pub connect: &'static str,
-    pub disconnect: &'static str,
-    /// 菜单栏菜单里的本机：名字和地址。
-    pub this_device: fn(&str, &str) -> String,
-    pub network_devices: &'static str,
-    pub open: &'static str,
-    pub quit: &'static str,
     pub leave: &'static str,
     pub leave_question: &'static str,
     pub leave_detail: &'static str,
@@ -119,6 +115,18 @@ pub struct Menu {
     pub why_uninstall: &'static str,
     /// 窗口底下的版本：桌面程序的，连上了时还有 Core 的。
     pub version: fn(&str, Option<&str>) -> String,
+}
+
+/// 菜单栏菜单里才有的（Linux 上没有菜单栏图标）。
+#[derive(Debug)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub struct Tray {
+    pub disconnect: &'static str,
+    /// 本机：名字和地址。
+    pub this_device: fn(&str, &str) -> String,
+    pub network_devices: &'static str,
+    pub open: &'static str,
+    pub quit: &'static str,
 }
 
 /// 做不成的时候。
@@ -141,8 +149,7 @@ pub struct Error {
     /// 提权执行的命令失败了：退出码和它说的。
     pub elevated_failed: fn(Option<i32>, &str) -> String,
     /// Linux 上没有 pkexec：把命令给人去终端执行。
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub no_pkexec: fn(&str) -> String,
     pub no_account: fn(&str) -> String,
 }
@@ -207,11 +214,6 @@ const ZH: Texts = Texts {
     },
     menu: Menu {
         connect: "连接",
-        disconnect: "断开",
-        this_device: |name, address| format!("本机：{name}（{address}）"),
-        network_devices: "网络设备",
-        open: "打开 ice3tier…",
-        quit: "退出 ice3tier",
         leave: "离开网络…",
         leave_question: "离开这个网络？",
         leave_detail: "节点会断开，删掉加入网络的记录，密钥留着。重新加入要新的注册令牌。",
@@ -229,6 +231,13 @@ const ZH: Texts = Texts {
             Some(core) => format!("桌面程序 {desktop} · 节点 {core}"),
             None => format!("桌面程序 {desktop}"),
         },
+    },
+    tray: Tray {
+        disconnect: "断开",
+        this_device: |name, address| format!("本机：{name}（{address}）"),
+        network_devices: "网络设备",
+        open: "打开 ice3tier…",
+        quit: "退出 ice3tier",
     },
     error: Error {
         not_connected: "还没有连上 ice3tier 服务。",
@@ -316,11 +325,6 @@ const EN: Texts = Texts {
     },
     menu: Menu {
         connect: "Connect",
-        disconnect: "Disconnect",
-        this_device: |name, address| format!("This device: {name} ({address})"),
-        network_devices: "Network devices",
-        open: "Open ice3tier…",
-        quit: "Quit ice3tier",
         leave: "Leave network…",
         leave_question: "Leave this network?",
         leave_detail: "The node disconnects and forgets the network; its key stays. Joining again needs a new enrollment token.",
@@ -339,6 +343,13 @@ const EN: Texts = Texts {
             Some(core) => format!("Desktop {desktop} · Node {core}"),
             None => format!("Desktop {desktop}"),
         },
+    },
+    tray: Tray {
+        disconnect: "Disconnect",
+        this_device: |name, address| format!("This device: {name} ({address})"),
+        network_devices: "Network devices",
+        open: "Open ice3tier…",
+        quit: "Quit ice3tier",
     },
     error: Error {
         not_connected: "Not connected to the ice3tier service yet.",
