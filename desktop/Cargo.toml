@@ -35,6 +35,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Com",
+    # SHELLEXECUTEINFOW 里有注册表的句柄。
+    "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_System_Threading",
     "Win32_UI_Shell",
