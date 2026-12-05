@@ -1,0 +1,83 @@
+//! ice3tier 的桌面程序：菜单栏图标加一个小窗口（`docs/design/core-service.md` 第 7.2、7.3 节，阶段 C）。
+//!
+//! 它只是系统服务里那个节点程序（Core）的客户端，和命令行 `i3t` 一样经本机 RPC 说话，自己碰不到状态目录。
+//! 服务没装、停着、这个账户没有权限时，拉起随附的 `i3t` 提权执行一条命令（[`service`]），桌面程序自己从不提权。
+//!
+//! `--state-dir <目录>` 换一个节点问（终端里 `i3t --state-dir <目录> run` 起来的那个），开发时用。
+
+// Windows 上不要黑色的控制台窗口。
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+// `#[gpui_kit::test]` 展开出来的代码按 `gpui` 这个名字找它。
+#[cfg(test)]
+extern crate gpui_kit as gpui;
+
+mod core;
+mod desk;
+mod icon;
+mod service;
+mod texts;
+#[cfg(any(target_os = "macos", windows))]
+mod tray;
+mod window;
+
+use std::path::PathBuf;
+
+use gpui_kit::{App, Entity, Global, KeyBinding, QuitMode, actions};
+use i3t_local::Endpoint;
+
+use crate::core::Target;
+use crate::desk::Desk;
+
+actions!(ice3tier, [Quit]);
+
+/// 有菜单栏图标的系统上，关掉窗口程序还在；没有的（Linux）关掉窗口就退出。
+const HAS_TRAY: bool = cfg!(any(target_os = "macos", windows));
+
+/// 程序里唯一的那个 [`Desk`]，从 Dock、启动台再打开程序时用。
+struct Shared(Entity<Desk>);
+
+impl Global for Shared {}
+
+fn main() {
+    let endpoint = Endpoint::of(&state_dir());
+    let application = gpui_kit::application().with_quit_mode(if HAS_TRAY { QuitMode::Explicit } else { QuitMode::LastWindowClosed });
+    // 程序已经在运行，用户又从 Finder、启动台打开它：打开窗口。
+    application.on_reopen(|cx| {
+        if let Some(Shared(desk)) = cx.try_global::<Shared>().map(|shared| Shared(shared.0.clone())) {
+            window::open(desk, cx);
+        }
+    });
+    application.run(move |cx| start(&endpoint, cx));
+}
+
+fn start(endpoint: &Endpoint, cx: &mut App) {
+    gpui_kit::init(cx);
+    // 菜单栏程序：不在 Dock 里占位置。
+    #[cfg(target_os = "macos")]
+    cx.set_activation_policy(gpui_kit::ActivationPolicy::Accessory);
+    let (quit, close) = if cfg!(target_os = "macos") { ("cmd-q", "cmd-w") } else { ("ctrl-q", "ctrl-w") };
+    cx.bind_keys([KeyBinding::new(quit, Quit, None), KeyBinding::new(close, window::CloseWindow, None)]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+
+    let (updates, received) = smol::channel::unbounded();
+    let requests = core::spawn(Target::new(endpoint.clone()), updates);
+    let desk = Desk::new(requests, received, endpoint.is_system(), cx);
+    cx.set_global(Shared(desk.clone()));
+    #[cfg(any(target_os = "macos", windows))]
+    tray::install(&desk, cx);
+    window::open(desk, cx);
+}
+
+/// 问哪一个节点：命令行上的 `--state-dir`，没给就是系统服务的。
+fn state_dir() -> PathBuf {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--state-dir"
+            && let Some(dir) = args.next()
+        {
+            return PathBuf::from(dir);
+        }
+    }
+    i3t_local::system_state_dir().unwrap_or_else(|| PathBuf::from("/var/lib/i3t"))
+}

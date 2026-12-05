@@ -1,0 +1,471 @@
+//! 系统服务：问服务管理器 ice3tier 的服务装没装、在不在运行；提权执行随桌面程序附带的 `i3t`，安装、启动、卸载服务，
+//! 或者把当前账户加进 `[local]`。
+//!
+//! 桌面程序自己从不提权运行（`docs/design/core-service.md` 第 8 节）：要提权时拉起一个提权的 `i3t`，执行一条命令就退出。
+//! 判断服务的规则和 `i3t service status` 一样（`bins/i3t/src/service/`），这里只要分出"没装、停着、在运行"。
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::texts::texts;
+
+/// 服务管理器说 ice3tier 的服务怎么样。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Service {
+    NotInstalled,
+    Stopped,
+    Running,
+    /// 问不到：没有服务管理器，或者它说不清。
+    Unknown,
+}
+
+/// 要提权做的事。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elevated {
+    /// `i3t service install --operator <当前账户>`：没装时安装，装了时修复，服务停着时也会启动它。
+    Install,
+    Start,
+    /// `i3t local allow <当前账户> --operator`：服务是别的账户装的，这个账户被拒绝了。
+    AllowMe,
+    Uninstall,
+}
+
+impl Elevated {
+    fn args(self, account: &str) -> Vec<String> {
+        let words: &[&str] = match self {
+            Self::Install => &["service", "install", "--operator", account],
+            Self::Start => &["service", "start"],
+            Self::AllowMe => &["local", "allow", account, "--operator"],
+            Self::Uninstall => &["service", "uninstall"],
+        };
+        words.iter().map(|&word| word.to_owned()).collect()
+    }
+
+    /// 系统的授权对话框上写的为什么（只有 macOS 写得上去）。
+    fn why(self) -> &'static str {
+        let t = &texts().menu;
+        match self {
+            Self::Install => t.why_install,
+            Self::Start => t.why_start,
+            Self::AllowMe => t.why_allow,
+            Self::Uninstall => t.why_uninstall,
+        }
+    }
+}
+
+/// 提权执行的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    /// 用户在授权对话框上取消了：什么也不说。
+    Cancelled,
+    /// 没做成，说明已经按当前语言写好。
+    Failed(String),
+}
+
+/// 随桌面程序附带的 `i3t`，和桌面程序在同一个目录里（macOS 上是 App 的 `Contents/MacOS`）。它只当种子：
+/// `i3t service install` 把自己复制到 Core 的位置，之后由 Core 自己更新，和这一份无关（第 7.2 节）。
+pub fn seed() -> io::Result<PathBuf> {
+    let program = if cfg!(windows) { "i3t.exe" } else { "i3t" };
+    Ok(std::env::current_exe()?.with_file_name(program))
+}
+
+/// 问服务管理器。谁都问得了，不用提权；会执行外部命令，别在界面线程上调。
+pub fn probe() -> Service {
+    platform::probe()
+}
+
+/// 提权执行 `action`，等它做完。会弹出系统的授权对话框，别在界面线程上调。
+pub fn run(action: Elevated) -> Outcome {
+    let t = &texts().error;
+    let seed = match seed() {
+        Ok(seed) if seed.is_file() => seed,
+        Ok(seed) => return Outcome::Failed((t.no_seed)(&seed.display().to_string())),
+        Err(error) => return Outcome::Failed((t.no_seed)(&error.to_string())),
+    };
+    let account = match account() {
+        Ok(account) => account,
+        Err(error) => return Outcome::Failed((t.no_account)(&error.to_string())),
+    };
+    platform::elevate(&seed, &action.args(&account), action.why())
+}
+
+/// 运行桌面程序的账户，写成 `--operator`、`local allow` 认的样子：Unix 上是账户名。
+#[cfg(unix)]
+fn account() -> io::Result<String> {
+    // SAFETY: geteuid 不会失败，不碰内存。
+    let uid = unsafe { libc::geteuid() };
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: passwd 是只有整数和指针的 C 结构，全零是合法的值；getpwuid_r 会填它。
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: 传入的缓冲区和长度对得上，在调用期间有效；成功时 `found` 指向 `entry`，`entry` 里的字符串指向 `buffer`。
+    let status = unsafe { libc::getpwuid_r(uid, &raw mut entry, buffer.as_mut_ptr(), buffer.len(), &raw mut found) };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status));
+    }
+    if found.is_null() || entry.pw_name.is_null() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("uid {uid}")));
+    }
+    // SAFETY: pw_name 指向 `buffer` 里以 0 结尾的字符串，`buffer` 还在。
+    let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) };
+    name.to_str().map(str::to_owned).map_err(io::Error::other)
+}
+
+/// Windows 上是账户的 SID：域账户、微软账户都不会认错。
+#[cfg(windows)]
+fn account() -> io::Result<String> {
+    i3t_local::windows::current_user()
+}
+
+/// `launchctl print`、`systemctl show` 里 `名字 = 值`、`名字=值` 那一行的值，取第一次出现的。
+#[cfg_attr(not(unix), allow(dead_code))]
+fn value<'a>(printed: &'a str, name: &str) -> Option<&'a str> {
+    printed.lines().find_map(|line| line.trim().strip_prefix(name)?.trim_start().strip_prefix('=').map(str::trim))
+}
+
+/// 把命令写成能贴进终端的样子：带空白或者引号的参数用单引号括起来。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn shell_words(program: &Path, args: &[String]) -> String {
+    std::iter::once(program.display().to_string())
+        .chain(args.iter().cloned())
+        .map(|word| {
+            if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@".contains(c)) {
+                word
+            } else {
+                format!("'{}'", word.replace('\'', r"'\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::{Outcome, Service, value};
+    use crate::texts::texts;
+
+    const DOMAIN_LABEL: &str = "system/com.github.fuqiuluo.ice3tier";
+    const PLIST: &str = "/Library/LaunchDaemons/com.github.fuqiuluo.ice3tier.plist";
+
+    pub(super) fn probe() -> Service {
+        let defined = Path::new(PLIST).exists();
+        let Ok(printed) = Command::new("/bin/launchctl").args(["print", DOMAIN_LABEL]).output() else { return Service::Unknown };
+        if !printed.status.success() {
+            // launchd 里没有它：没装的、装了被卸下（`i3t service stop`）的都是这样，看定义在不在。
+            return if String::from_utf8_lossy(&printed.stderr).contains("Could not find service") {
+                if defined { Service::Stopped } else { Service::NotInstalled }
+            } else {
+                Service::Unknown
+            };
+        }
+        // `spawn scheduled`：退出了，launchd 过一会儿就把它拉起来，算在运行。
+        match value(&String::from_utf8_lossy(&printed.stdout), "state") {
+            Some("running" | "spawn scheduled") => Service::Running,
+            _ => Service::Stopped,
+        }
+    }
+
+    /// 参数：为什么、语言、程序、程序的参数。每个词都用 `quoted form of` 括起来，再以 root 执行；语言经 `I3T_LANG`
+    /// 传过去，`i3t` 的报错和桌面程序说同一种语言。
+    const SCRIPT: &str = r#"on run argv
+set command to "I3T_LANG=" & quoted form of (item 2 of argv)
+repeat with i from 3 to count of argv
+set command to command & " " & quoted form of (item i of argv)
+end repeat
+do shell script command with prompt (item 1 of argv) with administrator privileges
+end run"#;
+
+    /// 用 `osascript` 的 `with administrator privileges` 执行：系统弹出要管理员密码（或者指纹）的对话框。
+    pub(super) fn elevate(program: &Path, args: &[String], why: &str) -> Outcome {
+        let t = &texts().error;
+        let lang = i3t_lang::current().code();
+        let output = Command::new("/usr/bin/osascript").arg("-e").arg(SCRIPT).arg(why).arg(lang).arg(program).args(args).output();
+        match output {
+            Err(error) => Outcome::Failed((t.elevated_failed)(None, &error.to_string())),
+            Ok(output) if output.status.success() => Outcome::Done,
+            Ok(output) => {
+                let said = String::from_utf8_lossy(&output.stderr);
+                // -128 是用户取消了。
+                if said.contains("(-128)") { Outcome::Cancelled } else { Outcome::Failed(failure(&said)) }
+            }
+        }
+    }
+
+    /// `osascript` 把命令的报错写成 `0:42: execution error: <命令的报错> (<退出码>)`。
+    fn failure(said: &str) -> String {
+        let t = &texts().error;
+        let said = said.trim();
+        let Some((_, rest)) = said.split_once("execution error: ") else { return (t.elevated_failed)(None, said) };
+        match rest.rsplit_once(" (") {
+            Some((message, code)) => (t.elevated_failed)(code.trim_end_matches(')').parse().ok(), message.trim()),
+            None => (t.elevated_failed)(None, rest),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_command_s_own_words_come_out_of_the_osascript_error() {
+            let t = &texts().error;
+            assert_eq!(
+                failure("0:243: execution error: service install: no such account (1)\n"),
+                (t.elevated_failed)(Some(1), "service install: no such account")
+            );
+            assert_eq!(failure("something else"), (t.elevated_failed)(None, "something else"));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::{Outcome, Service, shell_words, value};
+    use crate::texts::texts;
+
+    pub(super) fn probe() -> Service {
+        match Command::new("systemctl").args(["show", "i3t.service", "--property=LoadState,ActiveState"]).output() {
+            Ok(shown) if shown.status.success() => parse_show(&String::from_utf8_lossy(&shown.stdout)),
+            _ => Service::Unknown,
+        }
+    }
+
+    fn parse_show(shown: &str) -> Service {
+        match (value(shown, "LoadState"), value(shown, "ActiveState")) {
+            (Some("not-found" | "masked"), _) => Service::NotInstalled,
+            (Some(_), Some("active" | "activating" | "reloading")) => Service::Running,
+            (Some(_), Some(_)) => Service::Stopped,
+            _ => Service::Unknown,
+        }
+    }
+
+    /// 用 `pkexec` 执行：桌面的 polkit 代理弹出要管理员密码的对话框。没有 `pkexec` 时不替人调 `sudo`（没有终端，
+    /// 输不了密码），把命令给人去终端里执行。
+    pub(super) fn elevate(program: &Path, args: &[String], _why: &str) -> Outcome {
+        let t = &texts().error;
+        let Some(pkexec) = find("pkexec") else {
+            return Outcome::Failed((t.no_pkexec)(&format!("sudo {}", shell_words(program, args))));
+        };
+        match Command::new(pkexec).arg(program).args(args).output() {
+            Err(error) => Outcome::Failed((t.elevated_failed)(None, &error.to_string())),
+            Ok(output) if output.status.success() => Outcome::Done,
+            // 126：对话框被关掉了；127：没有通过授权（pkexec 自己说了原因）。
+            Ok(output) if output.status.code() == Some(126) => Outcome::Cancelled,
+            Ok(output) => Outcome::Failed((t.elevated_failed)(output.status.code(), String::from_utf8_lossy(&output.stderr).trim())),
+        }
+    }
+
+    fn find(program: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).map(|dir| dir.join(program)).find(|candidate| candidate.is_file())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn systemd_s_answer_tells_the_three_apart() {
+            assert_eq!(parse_show("LoadState=not-found\nActiveState=inactive\n"), Service::NotInstalled);
+            assert_eq!(parse_show("LoadState=loaded\nActiveState=active\n"), Service::Running);
+            assert_eq!(parse_show("LoadState=loaded\nActiveState=failed\n"), Service::Stopped);
+            assert_eq!(parse_show(""), Service::Unknown);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::ffi::OsStr;
+    use std::path::Path;
+    use std::ptr;
+
+    use i3t_local::windows::{terminated, wide};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, ERROR_SERVICE_DOES_NOT_EXIST, GetLastError};
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_STATUS,
+        SERVICE_STOPPED,
+    };
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    use super::{Outcome, Service};
+    use crate::texts::texts;
+
+    /// 服务的名字（`bins/i3t/src/service/windows.rs` 的 `NAME`）。
+    const NAME: &str = "i3t";
+
+    pub(super) fn probe() -> Service {
+        let Ok(name) = wide(OsStr::new(NAME)).and_then(terminated) else { return Service::Unknown };
+        // SAFETY: 两个名字参数都可以是空指针（本机、默认的数据库）；返回的句柄在下面关掉。
+        let manager = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
+        if manager.is_null() {
+            return Service::Unknown;
+        }
+        // SAFETY: `manager` 是刚打开的句柄，`name` 以 0 结尾、在调用期间有效。
+        let service = unsafe { OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS) };
+        let answer = if service.is_null() {
+            // SAFETY: 紧跟在失败的调用之后读这个线程的错误码。
+            if unsafe { GetLastError() } == ERROR_SERVICE_DOES_NOT_EXIST { Service::NotInstalled } else { Service::Unknown }
+        } else {
+            // SAFETY: SERVICE_STATUS 只有整数，全零是合法的值。
+            let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+            // SAFETY: `service` 是以 SERVICE_QUERY_STATUS 打开的句柄，`status` 可写。
+            let queried = unsafe { QueryServiceStatus(service, &raw mut status) } != 0;
+            // SAFETY: 关掉上面打开的句柄，之后不再用它。
+            unsafe { CloseServiceHandle(service) };
+            match (queried, status.dwCurrentState) {
+                (false, _) => Service::Unknown,
+                (true, SERVICE_STOPPED) => Service::Stopped,
+                // 正在启动、正在停止的都还没停。
+                (true, _) => Service::Running,
+            }
+        };
+        // SAFETY: 关掉上面打开的句柄，之后不再用它。
+        unsafe { CloseServiceHandle(manager) };
+        answer
+    }
+
+    /// 用 `ShellExecuteExW` 的 `runas` 执行：系统弹出 UAC 对话框。看不到它的输出，失败时只有退出码。
+    pub(super) fn elevate(program: &Path, args: &[String], _why: &str) -> Outcome {
+        let t = &texts().error;
+        let failed = |error: std::io::Error| Outcome::Failed((t.elevated_failed)(None, &error.to_string()));
+        let parameters = args.iter().map(|arg| quote(arg)).collect::<Vec<_>>().join(" ");
+        let (verb, file, parameters) = match (
+            wide(OsStr::new("runas")).and_then(terminated),
+            wide(program.as_os_str()).and_then(terminated),
+            wide(OsStr::new(&parameters)).and_then(terminated),
+        ) {
+            (Ok(verb), Ok(file), Ok(parameters)) => (verb, file, parameters),
+            (Err(error), ..) | (_, Err(error), _) | (.., Err(error)) => return failed(error),
+        };
+        // ShellExecuteExW 要求调用它的线程初始化过 COM；这个线程只做这一件事，重复初始化无害。
+        // SAFETY: 保留参数必须是空指针。
+        unsafe { CoInitializeEx(ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
+        // SAFETY: SHELLEXECUTEINFOW 只有整数和指针，全零是合法的初值。
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>()).unwrap_or(u32::MAX);
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = parameters.as_ptr();
+        info.nShow = SW_HIDE;
+        // SAFETY: `info` 填好了，里面的字符串以 0 结尾、在调用期间有效；成功时 hProcess 是新进程的句柄，下面关掉。
+        if unsafe { ShellExecuteExW(&raw mut info) } == 0 {
+            // SAFETY: 紧跟在失败的调用之后读这个线程的错误码。
+            let code = unsafe { GetLastError() };
+            if code == ERROR_CANCELLED {
+                return Outcome::Cancelled;
+            }
+            return failed(std::io::Error::from_raw_os_error(i32::try_from(code).unwrap_or(i32::MAX)));
+        }
+        if info.hProcess.is_null() {
+            return Outcome::Done;
+        }
+        let mut code = 0u32;
+        // SAFETY: hProcess 是有效的进程句柄，等它退出、读退出码，再关掉。
+        let read = unsafe {
+            WaitForSingleObject(info.hProcess, INFINITE);
+            let read = GetExitCodeProcess(info.hProcess, &raw mut code) != 0;
+            CloseHandle(info.hProcess);
+            read
+        };
+        match (read, code) {
+            (true, 0) => Outcome::Done,
+            (true, code) => Outcome::Failed((t.elevated_failed)(i32::try_from(code).ok(), "")),
+            (false, _) => failed(std::io::Error::last_os_error()),
+        }
+    }
+
+    /// 按 `CommandLineToArgvW` 的规矩把一个参数写进命令行。
+    fn quote(arg: &str) -> String {
+        if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+            return arg.to_owned();
+        }
+        let mut quoted = String::from('"');
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    quoted.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    quoted.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    quoted.extend(std::iter::repeat_n('\\', backslashes));
+                    quoted.push(c);
+                    backslashes = 0;
+                }
+            }
+        }
+        quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
+        quoted.push('"');
+        quoted
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::quote;
+
+        #[test]
+        fn arguments_survive_the_command_line() {
+            assert_eq!(quote("S-1-5-21-1-2-3-1001"), "S-1-5-21-1-2-3-1001");
+            assert_eq!(quote("a b"), r#""a b""#);
+            assert_eq!(quote(r#"say "hi""#), r#""say \"hi\"""#);
+            assert_eq!(quote(r"C:\dir with space\"), r#""C:\dir with space\\""#);
+            assert_eq!(quote(""), r#""""#);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+mod platform {
+    use std::path::Path;
+
+    use super::{Outcome, Service, shell_words};
+    use crate::texts::texts;
+
+    pub(super) fn probe() -> Service {
+        Service::Unknown
+    }
+
+    pub(super) fn elevate(program: &Path, args: &[String], _why: &str) -> Outcome {
+        Outcome::Failed((texts().error.no_pkexec)(&format!("sudo {}", shell_words(program, args))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_elevated_commands_are_the_ones_the_spec_names() {
+        assert_eq!(Elevated::Install.args("ann"), ["service", "install", "--operator", "ann"]);
+        assert_eq!(Elevated::AllowMe.args("ann"), ["local", "allow", "ann", "--operator"]);
+        assert_eq!(Elevated::Start.args("ann"), ["service", "start"]);
+        assert_eq!(Elevated::Uninstall.args("ann"), ["service", "uninstall"]);
+    }
+
+    #[test]
+    fn a_command_to_paste_quotes_what_the_shell_would_split() {
+        let args = ["local".to_owned(), "allow".to_owned(), "Ann Lee".to_owned(), "it's".to_owned()];
+        assert_eq!(shell_words(Path::new("/opt/i3t"), &args), r"/opt/i3t local allow 'Ann Lee' 'it'\''s'");
+    }
+
+    #[test]
+    fn values_are_read_from_either_spelling() {
+        assert_eq!(value("\tstate = running\n\tstate = waiting\n", "state"), Some("running"));
+        assert_eq!(value("LoadState=loaded\n", "LoadState"), Some("loaded"));
+        assert_eq!(value("states = x\n", "state"), None);
+    }
+}
