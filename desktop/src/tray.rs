@@ -92,16 +92,14 @@ fn copy_id(address: &str) -> String {
     format!("copy:{address}")
 }
 
-/// 图标：macOS 上是模板图（系统按菜单栏的深浅上色），Windows 上是彩色的。
+/// 图标：🧊，连上了是原色的，没连上是灰的（[`icon::rgba`]）。macOS 上按每点两个像素画。
 fn icon(connected: bool) -> Option<Icon> {
-    let color = if cfg!(target_os = "macos") {
-        [0, 0, 0]
-    } else if connected {
-        [0x3b, 0x9e, 0xe8]
+    let rgba = icon::rgba(connected)?;
+    if cfg!(target_os = "macos") {
+        Icon::from_rgba_with_scale(rgba, icon::SIZE, icon::SIZE, icon::SCALE).ok()
     } else {
-        [0x9a, 0x9a, 0x9a]
-    };
-    Icon::from_rgba(icon::rgba(connected, color), icon::SIZE, icon::SIZE).ok()
+        Icon::from_rgba(rgba, icon::SIZE, icon::SIZE).ok()
+    }
 }
 
 /// 放上菜单栏图标，跟着 `desk` 更新。放不上（比如 Windows 上没有通知区域）时只有窗口。
@@ -114,11 +112,7 @@ pub fn install(desk: &Entity<Desk>, cx: &mut App) {
     let mut shown = Shown::of(desk.read(cx));
     let mut builder = TrayIconBuilder::new().with_tooltip("ice3tier").with_menu(Box::new(shown.menu()));
     if let Some(icon) = icon(shown.connected) {
-        #[cfg(target_os = "macos")]
-        let with = builder.with_icon_templated(icon);
-        #[cfg(not(target_os = "macos"))]
-        let with = builder.with_icon(icon);
-        builder = with;
+        builder = builder.with_icon(icon);
     }
     let tray: TrayIcon = match builder.build() {
         Ok(tray) => tray,
@@ -133,9 +127,6 @@ pub fn install(desk: &Entity<Desk>, cx: &mut App) {
             return;
         }
         if now.connected != shown.connected {
-            #[cfg(target_os = "macos")]
-            let _ = tray.set_icon_templated(icon(now.connected));
-            #[cfg(not(target_os = "macos"))]
             let _ = tray.set_icon(icon(now.connected));
         }
         tray.set_menu(Some(Box::new(now.menu())));
