@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use gpui_kit::{App, AppContext, Context, Entity, Task};
+use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Task};
 use i3t_model::local::CoreState;
 use tokio::sync::mpsc;
 
@@ -21,6 +21,10 @@ pub enum Notice {
     /// 做成了的小事（复制了地址）：过一会儿自己消失。
     Note(String),
 }
+
+/// 加入网络成功了（Core 回答了 `join`）：窗口据此清掉输入框里的令牌。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Joined;
 
 pub struct Desk {
     pub link: Link,
@@ -61,8 +65,10 @@ impl Desk {
                 if self.busy == Some(kind) {
                     self.busy = None;
                 }
-                if let Err(said) = done {
-                    self.notice = Some(Notice::Error(said));
+                match done {
+                    Ok(()) if kind == Kind::Join => cx.emit(Joined),
+                    Ok(()) => {}
+                    Err(said) => self.notice = Some(Notice::Error(said)),
                 }
             }
         }
@@ -110,6 +116,8 @@ impl Desk {
         cx.notify();
     }
 }
+
+impl EventEmitter<Joined> for Desk {}
 
 /// 状态的颜色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
