@@ -71,8 +71,21 @@ pub fn seed() -> io::Result<PathBuf> {
 }
 
 /// 安装服务时要和种子放在一起的文件：Windows 上是虚拟网卡的驱动。`i3t service install` 找不到它时只打印一句警告、
-/// 照样装上，这句话在提权的窗口里，桌面程序看不到；装好的节点没有虚拟网卡，窗口上却是"已连接"。所以提权之前先看。
+/// 照样装上，这句话在提权的窗口里，桌面程序看不到；装好的节点没有虚拟网卡，窗口上却是"已连接"。所以提权之前先看，
+/// 装完再看一眼装好的地方（[`installed`]）。
 const BESIDE_SEED: &[&str] = if cfg!(windows) { &["wintun.dll"] } else { &[] };
+
+/// 装好的程序在哪里：只有 Windows 上要看（`%ProgramFiles%\ice3tier`，`bins/i3t/src/service/windows.rs` 的 `program_dir`）。
+fn installed() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let base = ["ProgramW6432", "ProgramFiles"]
+        .into_iter()
+        .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
+        .map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from);
+    Some(base.join("ice3tier").join("i3t.exe"))
+}
 
 /// `names` 里第一个不在种子旁边的文件。
 fn missing_beside(seed: &Path, names: &[&str]) -> Option<PathBuf> {
@@ -86,22 +99,38 @@ pub fn probe() -> Service {
 
 /// 提权执行 `action`，等它做完。会弹出系统的授权对话框，别在界面线程上调。
 pub fn run(action: Elevated) -> Outcome {
+    let (seed, args) = match prepare(action, seed()) {
+        Ok(prepared) => prepared,
+        Err(said) => return Outcome::Failed(said),
+    };
+    let outcome = platform::elevate(&seed, &args, action.why());
+    // 授权的时候驱动被挪走了、安装器没读出来：它照样装好，只在提权的窗口里警告。
+    if outcome == Outcome::Done
+        && action == Elevated::Install
+        && let Some(missing) = installed().and_then(|program| missing_beside(&program, BESIDE_SEED))
+    {
+        return Outcome::Failed((texts().error.no_driver)(&missing.display().to_string()));
+    }
+    outcome
+}
+
+/// 提权之前能看的都先看：种子在不在，安装时驱动在不在，当前是哪个账户。返回种子和要它执行的参数，或者按当前语言写好的
+/// 为什么不行。
+fn prepare(action: Elevated, seed: io::Result<PathBuf>) -> Result<(PathBuf, Vec<String>), String> {
     let t = &texts().error;
-    let seed = match seed() {
+    let seed = match seed {
         Ok(seed) if seed.is_file() => seed,
-        Ok(seed) => return Outcome::Failed((t.no_seed)(&seed.display().to_string())),
-        Err(error) => return Outcome::Failed((t.no_seed)(&error.to_string())),
+        Ok(seed) => return Err((t.no_seed)(&seed.display().to_string())),
+        Err(error) => return Err((t.no_seed)(&error.to_string())),
     };
     if action == Elevated::Install
         && let Some(missing) = missing_beside(&seed, BESIDE_SEED)
     {
-        return Outcome::Failed((t.no_driver)(&missing.display().to_string()));
+        return Err((t.no_driver)(&missing.display().to_string()));
     }
-    let account = match account() {
-        Ok(account) => account,
-        Err(error) => return Outcome::Failed((t.no_account)(&error.to_string())),
-    };
-    platform::elevate(&seed, &action.args(&account), action.why())
+    let account = account().map_err(|error| (t.no_account)(&error.to_string()))?;
+    let args = action.args(&account);
+    Ok((seed, args))
 }
 
 /// 运行桌面程序的账户，写成 `--operator`、`local allow` 认的样子：Unix 上是账户名。
@@ -358,10 +387,9 @@ mod platform {
     pub(super) fn elevate(program: &Path, args: &[String], _why: &str) -> Outcome {
         let t = &texts().error;
         let failed = |error: std::io::Error| Outcome::Failed((t.elevated_failed)(None, &error.to_string()));
-        let parameters = args.iter().map(|arg| quote(arg)).collect::<Vec<_>>().join(" ");
-        let (verb, file, parameters) = match (wide(OsStr::new("runas")), wide(program.as_os_str()), wide(OsStr::new(&parameters))) {
-            (Ok(verb), Ok(file), Ok(parameters)) => (verb, file, parameters),
-            (Err(error), ..) | (_, Err(error), _) | (.., Err(error)) => return failed(error),
+        let [verb, file, parameters] = match command_line(program, args) {
+            Ok(strings) => strings,
+            Err(error) => return failed(error),
         };
         // ShellExecuteExW 要求调用它的线程初始化过 COM；这个线程只做这一件事，重复初始化无害。
         // SAFETY: 保留参数必须是空指针。
@@ -401,6 +429,12 @@ mod platform {
         }
     }
 
+    /// 给 `ShellExecuteExW` 的动词、程序、参数，都以 0 结尾（`wide` 给的已经以 0 结尾）。
+    fn command_line(program: &Path, args: &[String]) -> std::io::Result<[Vec<u16>; 3]> {
+        let parameters = args.iter().map(|arg| quote(arg)).collect::<Vec<_>>().join(" ");
+        Ok([wide(OsStr::new("runas"))?, wide(program.as_os_str())?, wide(OsStr::new(&parameters))?])
+    }
+
     /// 按 `CommandLineToArgvW` 的规矩把一个参数写进命令行。
     fn quote(arg: &str) -> String {
         if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
@@ -430,7 +464,20 @@ mod platform {
 
     #[cfg(test)]
     mod tests {
-        use super::{Service, probe_named, quote};
+        use std::path::Path;
+
+        use super::{Service, command_line, probe_named, quote};
+
+        #[test]
+        fn the_command_line_is_ready_for_win32() {
+            let args = ["service".to_owned(), "install".to_owned(), "--operator".to_owned(), "S-1-5-21-1".to_owned()];
+            let strings = command_line(Path::new(r"C:\Apps\ice3tier\i3t.exe"), &args).expect("能写成 UTF-16");
+            for string in &strings {
+                assert_eq!(string.iter().filter(|&&unit| unit == 0).count(), 1, "只有结尾一个 0");
+                assert_eq!(string.last(), Some(&0));
+            }
+            assert_eq!(String::from_utf16_lossy(&strings[2]), "service install --operator S-1-5-21-1\0");
+        }
 
         #[test]
         fn a_service_that_is_not_there_is_not_installed() {
@@ -486,12 +533,23 @@ mod tests {
     fn a_missing_driver_is_noticed_before_anything_is_elevated() {
         let dir = std::env::temp_dir().join(format!("i3t-desktop-beside-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let seed = dir.join("i3t.exe");
-        assert_eq!(missing_beside(&seed, &["wintun.dll"]), Some(dir.join("wintun.dll")));
-        std::fs::write(dir.join("wintun.dll"), b"").unwrap();
+        let seed = dir.join(if cfg!(windows) { "i3t.exe" } else { "i3t" });
+        let t = &texts().error;
+        assert_eq!(prepare(Elevated::Install, Ok(seed.clone())), Err((t.no_seed)(&seed.display().to_string())));
+        std::fs::write(&seed, b"").unwrap();
+        let driver = dir.join("wintun.dll");
+        assert_eq!(missing_beside(&seed, &["wintun.dll"]), Some(driver.clone()));
+        let install = prepare(Elevated::Install, Ok(seed.clone()));
+        if cfg!(windows) {
+            assert_eq!(install, Err((t.no_driver)(&driver.display().to_string())), "Windows 上没有驱动不装");
+        } else {
+            assert_eq!(install.map(|(_, args)| args[..2].to_vec()), Ok(vec!["service".to_owned(), "install".to_owned()]));
+        }
+        assert!(prepare(Elevated::Start, Ok(seed.clone())).is_ok(), "启动服务不看驱动");
+        std::fs::write(&driver, b"").unwrap();
         assert_eq!(missing_beside(&seed, &["wintun.dll"]), None);
+        assert!(prepare(Elevated::Install, Ok(seed)).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(BESIDE_SEED.contains(&"wintun.dll"), cfg!(windows));
     }
 
     #[test]
