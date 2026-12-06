@@ -179,6 +179,8 @@ pub fn spawn(target: Target, updates: smol::channel::Sender<Update>) -> mpsc::Un
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio 运行时");
             runtime.block_on(worker.run());
+            // 不等还在做的提权（它在等授权对话框、等子进程退出）：放下运行时默认会等 `spawn_blocking` 的任务做完。
+            runtime.shutdown_background();
         })
         .expect("开线程");
     requests
