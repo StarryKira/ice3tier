@@ -3,25 +3,43 @@
 #
 #   scripts/build-desktop-macos.sh [输出目录]      默认 target/desktop
 #
-# 只做本机的架构，签的是 ad-hoc 签名（codesign -s -），没有 Developer ID 签名和公证：从浏览器下载的要先
+# 签的是 ad-hoc 签名（codesign -s -），没有 Developer ID 签名和公证：从浏览器下载的要先
 # `xattr -dr com.apple.quarantine ice3tier.app` 才打得开。
-# 别的系统上没有要打的包：`cargo build --release -p i3t -p i3t-desktop`，把 i3t 和 i3t-desktop 放在同一个目录里。
+# 别的系统上没有要打的包：`cargo build --release -p i3t -p i3t-desktop`，把 i3t 和 i3t-desktop 放在同一个目录里，
+# 再放上许可证（LICENSE-MIT、LICENSE-APACHE，图标的 desktop/assets/LICENSE-noto-emoji）。Windows 上还要发布包里的
+# wintun.dll 和 wintun-LICENSE.txt：桌面程序安装服务之前会看 wintun.dll 在不在。
 set -eu
 
 cd "$(dirname "$0")/.."
 out=${1:-target/desktop}
 version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
 
-cargo build --release -p i3t -p i3t-desktop
-# 编出来的程序在 cargo 用的产物目录里：设了 CARGO_TARGET_DIR（或者 cargo 配置的 build.target-dir）时不是 target/。
-built=$(cargo metadata --format-version 1 --no-deps | plutil -extract target_directory raw -o - -)/release
+# 编出来的程序在哪里问 cargo 自己：设了 CARGO_TARGET_DIR、CARGO_BUILD_TARGET（或者 cargo 配置里的 build.target-dir、
+# build.target）时都不在 target/release。cargo 每编好（或者不用重编）一个目标说一行 JSON，程序的那一行里有 executable。
+messages=$(cargo build --release -p i3t -p i3t-desktop --message-format=json-render-diagnostics)
+built() {
+    found=$(printf '%s\n' "$messages" | grep '"reason":"compiler-artifact"' | grep '"executable":"' | while IFS= read -r line; do
+        if [ "$(printf '%s' "$line" | plutil -extract target.name raw -o - -)" = "$1" ]; then
+            printf '%s' "$line" | plutil -extract executable raw -o - -
+        fi
+    done)
+    if [ -z "$found" ]; then
+        echo "cargo 没有说 $1 编到了哪里" >&2
+        exit 1
+    fi
+    printf '%s' "$found"
+}
+desktop=$(built i3t-desktop)
+seed=$(built i3t)
 
 app="$out/ice3tier.app"
 rm -rf "${app:?}"
-mkdir -p "$app/Contents/MacOS"
-cp "$built/i3t-desktop" "$app/Contents/MacOS/ice3tier"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$desktop" "$app/Contents/MacOS/ice3tier"
 # 种子和桌面程序在同一个目录里：桌面程序按这个位置找它。
-cp "$built/i3t" "$app/Contents/MacOS/i3t"
+cp "$seed" "$app/Contents/MacOS/i3t"
+# 许可证跟着程序走：ice3tier 自己的，和编进程序里的图标（Noto Emoji，Apache-2.0 要求随分发附上许可证）。
+cp LICENSE-MIT LICENSE-APACHE desktop/assets/LICENSE-noto-emoji "$app/Contents/Resources/"
 
 # LSUIElement：菜单栏程序，启动时不在 Dock 里出现。
 cat > "$app/Contents/Info.plist" <<EOF
