@@ -2,6 +2,13 @@
 
 The node, the controller, the command line and the web UI share one version number.
 
+## 0.2.1 (2026-12-06)
+
+- **New: a desktop app for the node** (`i3t-desktop`). A menu bar icon (the notification area on Windows) and a small window show whether the node service on this machine runs, which network it is in and how each device is reached. They switch the connection on and off, install, start and uninstall the service, join a network with an enrollment token and leave it. The app talks to the node program only over its local interface. Installing, starting and uninstalling the service ask for an administrator's password each time; everything else does not. Linux has a window but no menu bar icon.
+  - Not in the release downloads yet: build it from source with Rust 1.100 or newer. On macOS, `scripts/build-desktop-macos.sh` builds `ice3tier.app` with `i3t` inside. Elsewhere, put `i3t-desktop` and `i3t` in one directory; on Windows, add `wintun.dll` from the release zip.
+- Fixed: `i3t join` with something that is not an enrollment token says so in the language of the command line, not in the node program's.
+- The controller and the web UI have not changed. Upgrade nodes for the fix above.
+
 ## 0.2.0 (2026-12-04)
 
 **The controller keeps its data in PostgreSQL only, and the node program stays up as a service that the command line talks to.** Upgrade the controller, nodes, command line and web UI together.
