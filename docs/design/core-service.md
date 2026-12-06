@@ -488,7 +488,7 @@
 - **Core 的一处修正**：`join` 失败时"不是注册令牌"的说明原来用 Core 自己的语言写，现在按这条连接握手时要的语言（桌面程序
   跟着 macOS 的语言，launchd 拉起来的 Core 不跟）。controller 的拒绝是它写的，照旧原样转过去。
 - **打包**：`scripts/build-desktop-macos.sh` 在 macOS 上编出桌面程序和 `i3t`，打成 `ice3tier.app`（本机架构，`LSUIElement`，
-  ad-hoc 签名）。
+  ad-hoc 签名）。程序从 cargo 用的产物目录里取（`cargo metadata` 的 `target_directory`），设了 `CARGO_TARGET_DIR` 也对。
   发布流程里的桌面包（dmg、msi、deb）、Developer ID 签名和公证还没有做。
 - **验收**：
   - `cargo test -p i3t-desktop`：界面的测试在 GPUI 的无头窗口里点按钮，看发给后台的是不是对的那件事：
