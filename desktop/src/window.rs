@@ -93,7 +93,7 @@ impl Panel {
         let token = cx.new(|cx| InputState::new(window, cx).placeholder(texts().page.token));
         let subscriptions = vec![
             cx.observe(&desk, |_, _, cx| cx.notify()),
-            // 加入成功了才清掉令牌：它可以重复使用，是个秘密。没成时留着，改一改再试。
+            // 加入成功了才清掉令牌：它只能用一次，已经用掉了。没成时留着，改一改再试。
             // 不按"加入过网络"来清：被吊销、被拒绝的节点还记着原来的网络，那时清掉就把刚贴进去的令牌丢了。
             cx.subscribe_in(&desk, window, |this, _, _: &Joined, window, cx| {
                 this.token.update(cx, |state, cx| state.set_value("", window, cx));
