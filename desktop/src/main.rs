@@ -46,7 +46,7 @@ fn main() {
     let endpoint = Endpoint::of(&state_dir());
     // Windows 上已经有一个在运行：叫它打开窗口，这个退出。
     #[cfg(windows)]
-    let Some(reopened) = instance::claim(&instance::name(&endpoint)) else { return };
+    let Some(reopens) = instance::claim(&instance::name(&endpoint)) else { return };
     let application = gpui_kit::application().with_quit_mode(if HAS_TRAY { QuitMode::Explicit } else { QuitMode::LastWindowClosed });
     // macOS 上用户又从 Finder、启动台打开它：系统不起第二个进程，告诉这一个。
     application.on_reopen(reopen);
@@ -54,8 +54,9 @@ fn main() {
         start(&endpoint, cx);
         #[cfg(windows)]
         cx.spawn(async move |cx| {
-            while reopened.recv().await.is_ok() {
+            while reopens.next().await {
                 cx.update(reopen);
+                reopens.answer();
             }
         })
         .detach();
