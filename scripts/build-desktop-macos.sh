@@ -13,13 +13,15 @@ out=${1:-target/desktop}
 version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
 
 cargo build --release -p i3t -p i3t-desktop
+# 编出来的程序在 cargo 用的产物目录里：设了 CARGO_TARGET_DIR（或者 cargo 配置的 build.target-dir）时不是 target/。
+built=$(cargo metadata --format-version 1 --no-deps | plutil -extract target_directory raw -o - -)/release
 
 app="$out/ice3tier.app"
 rm -rf "${app:?}"
 mkdir -p "$app/Contents/MacOS"
-cp target/release/i3t-desktop "$app/Contents/MacOS/ice3tier"
+cp "$built/i3t-desktop" "$app/Contents/MacOS/ice3tier"
 # 种子和桌面程序在同一个目录里：桌面程序按这个位置找它。
-cp target/release/i3t "$app/Contents/MacOS/i3t"
+cp "$built/i3t" "$app/Contents/MacOS/i3t"
 
 # LSUIElement：菜单栏程序，启动时不在 Dock 里出现。
 cat > "$app/Contents/Info.plist" <<EOF
