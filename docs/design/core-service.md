@@ -112,7 +112,7 @@
 
 - 终端里的 `i3t run` 和服务里的是同一个常驻 Core：没加入就停在 `unjoined`，在终端打印"在另一个终端执行 `echo <令牌> | i3t join`"。
 - **`i3t run --join-token-file <文件>`**：Core 在 `unjoined` 时用这个令牌加入，成功后进程内重启。`-` 表示从标准输入读。
-  - 只在 `unjoined` 时用。`revoked`、`rejected` 时不用：否则管理员吊销了节点，它拿着可重复使用的令牌马上又加入回来，吊销就不起作用了。
+  - 只在 `unjoined` 时用。`revoked`、`rejected` 时不用：被吊销、被拒绝之后回不回来由人决定，不由放在那里的一个文件决定。注册令牌只能用一次（同一把公钥重试除外），文件里的那个多半也已经用掉了。
   - 已经加入过时忽略，记一条 info。
   - 令牌经文件传，不经命令行参数：参数别的用户用 `ps` 就看得到。读完不删文件，容器的 secret 一般是只读的。令牌不进日志。
   - 给容器、测试（`tests/e2e/harness.py`）、没有 systemd 的 Linux 用。
@@ -219,7 +219,11 @@
 ## 8. 安全
 
 - **GUI 进程自己从不提权运行。** 需要提权时，临时拉起一个提权的 `i3t`，执行一条命令就退出。提权只发生在安装器这一层（`service`、`hosts`、`tune`、`network cleanup`），以及 admin 角色的 RPC（`local.*`）。
-- **提权执行的种子程序要可信。** Windows、macOS 上种子在签了名的安装包或 App 里，提权之前系统会核对签名。Linux 上如果 GUI 是放在用户目录里的 AppImage，`pkexec` 执行的是用户自己可写的文件。这本来就是这个用户在授权，但同一账户下的恶意程序有机会先换掉它。所以 Linux 的 GUI 优先做成 deb/rpm，程序放在 root 所有的位置（第 12 节）。
+- **提权执行的种子程序要可信。** 现在没有谁核对它：桌面程序只看同一个目录里有没有 `i3t`，有就请系统提权执行它（第 18 节）。osascript、pkexec 都不看签名，UAC 只在对话框上写发布者，没签名的写"未知"。
+  - 同一账户下的程序换得了种子，也就换得了旁边的桌面程序，或者自己弹一个要密码的框：对它来说这不是新的口子。
+  - 别的账户换不了：程序要放在只有自己、root 或管理员写得了的地方。安装包装的、拖进"应用程序"的都是这样。
+  - 发布流程有了签名之后（macOS 的 Developer ID，Windows 的 Authenticode），提权的一侧先把种子复制到只有 root 写得了的地方，核对签名，再执行复制的那一份：免得核对完、执行前被换掉。
+  - Linux 上如果 GUI 是放在用户目录里的 AppImage，`pkexec` 执行的是用户自己可写的文件。所以 Linux 的 GUI 优先做成 deb/rpm，程序放在 root 所有的位置（第 12 节）。
 - **令牌**：经 RPC 传的令牌，按 `local-rpc.md` 第 5.3 节，客户端要先确认对面是 Core 才发。`--join-token-file` 的令牌不进日志、不出现在错误说明里。
 - **operator 能让节点下线**（`down`、`leave`）：这是这个角色本来就有的权力，安装时只加执行安装的那个人。
 
@@ -464,7 +468,8 @@
   - 图标是 🧊：Noto Emoji 的那块冰（`desktop/assets/ice-cube.svg`，Apache-2.0），用 resvg 画成位图。连上了是原色的，
     没连上是灰的、淡一些。macOS 上画成 18 点、两倍像素，不是模板图（系统自带的 Apple 表情不能随程序分发）。
 - **轮询，不订阅**：连上之后每 1.5 秒问一次 `state`、`identity`，节点在运行时再问 `status`（取 `routes`）。一样的结果不交给
-  界面。连不上时每 2 秒再试；Core 重启、换了程序，下一轮重新连上就是。
+  界面。连不上时每 2 秒再试；Core 重启、换了程序，下一轮重新连上就是。界面放掉发请求的一头，后台线程就结束：它给自己
+  发"马上再问"用的是弱的一头。结果一直一样时什么也不交，靠交的时候失败是发现不了界面没了的。
 - **连不上时**按第 6.1 节分：系统服务的端点上没人在听时问服务管理器（规则和 `i3t service status` 一样，桌面程序里另写了
   一份只分"没装、停着、在运行"的）。服务管理器说不清时也给"安装服务"：再装一次本来就是修复。`--state-dir` 指定的节点
   （开发时用）没人在听时只说端点，不给安装、启动。
@@ -473,28 +478,39 @@
     为什么；`I3T_LANG` 跟着传过去，`i3t` 的报错和桌面程序说同一种语言。取消（-128）什么也不说，失败时显示命令自己的报错。
     没用 Authorization Services：能执行程序的 `AuthorizationExecuteWithPrivileges` 早就弃用了。
   - Linux：`pkexec`；对话框被关掉（126）当作取消。没有 `pkexec` 时显示要在终端里执行的 `sudo …`（第 16 节）。
-  - Windows：`ShellExecuteExW` 的 `runas`，等它退出。看不到它的输出，失败时只有退出码。
+  - Windows：`ShellExecuteExW` 的 `runas`，等它退出。看不到它的输出，失败时只有退出码。所以种子旁边没有 `wintun.dll`
+    时不提权安装，先说缺了什么：`i3t service install` 缺它时只在提权的窗口里警告一句，照样装上，装好的节点没有虚拟网卡，
+    窗口上却是"已连接"。
   - 账户：Unix 上是账户名；Windows 上写 SID，域账户、微软账户都不会认错。
-  - 种子是和桌面程序在同一个目录里的 `i3t`（macOS 上是 `ice3tier.app/Contents/MacOS/i3t`）。做完马上重新连。
+  - 种子是和桌面程序在同一个目录里的 `i3t`（macOS 上是 `ice3tier.app/Contents/MacOS/i3t`）。没有核对它的签名（第 8 节）。
+    做完马上重新连。
 - **只能看的账户**（reader）：开关和按钮都是灰的，窗口里说一句；菜单栏菜单里的连接 / 断开也是灰的。输入框里按回车和点
   "加入"走同一处，也不发。
-- **静态模式**（`identity.controller` 是空的）没有"离开网络"。
-- **注册令牌**在 Core 回答 `join` 成功之后从输入框里清掉：它可以重复使用。没成时留着，改一改再试。不按"加入过网络"来清：
-  被吊销、被拒绝的节点还记着原来的网络。
+- **离开网络**只在 Core 收得下 `leave` 的阶段有：运行、停着、退避、被吊销、被拒绝。配置有误、正在起来、重启、注册、停止时
+  节点还记着网络和 controller，Core 却一定拒绝。静态模式（`identity.controller` 是空的）没有。
+- **注册令牌**在 Core 回答 `join` 成功之后从输入框里清掉：它只能用一次，已经用掉了。没成时留着，改一改再试（同一台机器拿
+  同一个令牌重试，controller 认得出来，不算第二次）。不按"加入过网络"来清：被吊销、被拒绝的节点还记着原来的网络。
 - **退避**页上"几秒后自动重试"由窗口自己每半秒重画：后台只在 Core 的回答变了时才交来更新，退避时每次都一样。
 - **Linux 上没有菜单栏图标**：托盘要 GTK 的事件循环，和 GPUI 的不是一个。关掉窗口程序就退出；macOS、Windows 上关掉窗口
   程序还在菜单栏里，再打开 App 或者点菜单里的"打开"回到窗口。
+  - macOS 上再打开 App，系统交给在运行的那个（`on_reopen`），不起第二个进程。
+  - Windows 上系统会再起一个进程。先起来的那个建一个有名字的事件（`Local\…`，名字里带着端点）等着；后起来的发现它已经在了，
+    就触发它、自己退出，先起来的打开窗口。
 - **第 7.3 节**：Windows 卸载程序里那一问属于安装包，没有做；"卸载服务…"在窗口底下，三个平台都有。
 - **Core 的一处修正**：`join` 失败时"不是注册令牌"的说明原来用 Core 自己的语言写，现在按这条连接握手时要的语言（桌面程序
   跟着 macOS 的语言，launchd 拉起来的 Core 不跟）。controller 的拒绝是它写的，照旧原样转过去。
-- **打包**：`scripts/build-desktop-macos.sh` 在 macOS 上编出桌面程序和 `i3t`，打成 `ice3tier.app`（本机架构，`LSUIElement`，
-  ad-hoc 签名）。程序从 cargo 用的产物目录里取（`cargo metadata` 的 `target_directory`），设了 `CARGO_TARGET_DIR` 也对。
-  发布流程里的桌面包（dmg、msi、deb）、Developer ID 签名和公证还没有做。
+- **打包**：`scripts/build-desktop-macos.sh` 在 macOS 上编出桌面程序和 `i3t`，打成 `ice3tier.app`（`LSUIElement`，ad-hoc 签名）。
+  - 程序在哪里问 cargo 自己（`--message-format=json` 里程序那一行的 `executable`）：设了 `CARGO_TARGET_DIR`、
+    `CARGO_BUILD_TARGET` 时都不在 `target/release`。
+  - 许可证放在 `Contents/Resources`：ice3tier 自己的两份，和图标的 `LICENSE-noto-emoji`（Apache-2.0 要求随分发附上）。
+  - 发布流程里的桌面包（dmg、msi、deb）、Developer ID 签名和公证还没有做。
 - **验收**：
   - `cargo test -p i3t-desktop`：界面的测试在 GPUI 的无头窗口里点按钮，看发给后台的是不是对的那件事：
     没装时"安装服务"、停着时"启动服务"、被拒时"把我加进来"、输入令牌之后"加入"、回车也是（Core 回答成功之后输入框清空，被吊销的
-    节点加入没成时令牌留着）、运行时的开关是 `down`、停着时的按钮是 `up`；只能看的账户点了、按回车什么也不发；静态模式没有
-    "离开网络"；退避时窗口按时重画，不退避了就停。
+    节点加入没成时令牌留着）、运行时的开关是 `down`、停着时的按钮是 `up`；只能看的账户点了、按回车什么也不发；静态模式、
+    Core 收不下 `leave` 的阶段没有"离开网络"；退避时窗口按时重画，不退避了就停。
+  - 不开窗口的：界面放掉通道后后台线程结束；种子旁边缺 `wintun.dll` 时（Windows）不提权；Windows 上第二个启动的叫醒第一个、
+    自己退出；Windows 上问服务管理器一个没有的服务，答"没装"。
   - 两个默认不跑的测试对真的 Core：`I3T_DESKTOP_TEST_STATE_DIR` 指一个在运行的节点，看到它在运行、让它停下再运行；
     `I3T_DESKTOP_TEST_UNJOINED_DIR` 指一个没加入的节点，写法不对的令牌，Core 的说明回到界面。
   - CI 的 `desktop app` 任务在三个平台上做 clippy、测试（格式和别的包一起在 `cargo fmt --all` 里查）。
