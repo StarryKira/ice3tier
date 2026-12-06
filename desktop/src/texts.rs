@@ -146,6 +146,8 @@ pub struct Error {
     pub internal: fn(&str, &str) -> String,
     /// 找不到随附的 `i3t`。
     pub no_seed: fn(&str) -> String,
+    /// Windows 上种子旁边没有虚拟网卡的驱动（`wintun.dll`）。
+    pub no_driver: fn(&str) -> String,
     /// 提权执行的命令失败了：退出码和它说的。
     pub elevated_failed: fn(Option<i32>, &str) -> String,
     /// Linux 上没有 pkexec：把命令给人去终端执行。
@@ -253,6 +255,11 @@ const ZH: Texts = Texts {
         refused: |message| format!("ice3tier 服务拒绝了连接：{message}"),
         internal: |code, message| format!("ice3tier 服务出错（{code}）：{message}"),
         no_seed: |path| format!("找不到随桌面程序附带的 i3t：{path}"),
+        no_driver: |path| {
+            format!(
+                "找不到虚拟网卡的驱动：{path}。没有它，装好的节点建不起虚拟网卡。请把发布包里的 wintun.dll 放到桌面程序和 i3t.exe 旁边，再安装。"
+            )
+        },
         elevated_failed: |code, said| {
             let code = code.map_or_else(String::new, |code| format!("（退出码 {code}）"));
             if said.is_empty() { format!("没有做成{code}。") } else { format!("没有做成{code}：{said}") }
@@ -367,6 +374,11 @@ const EN: Texts = Texts {
         refused: |message| format!("The ice3tier service refused the connection: {message}"),
         internal: |code, message| format!("The ice3tier service failed ({code}): {message}"),
         no_seed: |path| format!("The i3t program that comes with this app is missing: {path}"),
+        no_driver: |path| {
+            format!(
+                "The virtual network adapter driver is missing: {path}. Without it the node cannot create its virtual adapter. Put wintun.dll from the release package next to this app and i3t.exe, then install again."
+            )
+        },
         elevated_failed: |code, said| {
             let code = code.map_or_else(String::new, |code| format!(" (exit code {code})"));
             if said.is_empty() { format!("It did not work{code}.") } else { format!("It did not work{code}: {said}") }

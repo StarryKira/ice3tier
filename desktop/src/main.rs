@@ -16,6 +16,8 @@ mod core;
 mod desk;
 #[cfg(any(target_os = "macos", windows))]
 mod icon;
+#[cfg(windows)]
+mod instance;
 mod service;
 mod texts;
 #[cfg(any(target_os = "macos", windows))]
@@ -35,21 +37,36 @@ actions!(ice3tier, [Quit]);
 /// 有菜单栏图标的系统上，关掉窗口程序还在；没有的（Linux）关掉窗口就退出。
 const HAS_TRAY: bool = cfg!(any(target_os = "macos", windows));
 
-/// 程序里唯一的那个 [`Desk`]，从 Dock、启动台再打开程序时用。
+/// 程序里唯一的那个 [`Desk`]，程序在运行时又被打开（[`reopen`]）时用。
 struct Shared(Entity<Desk>);
 
 impl Global for Shared {}
 
 fn main() {
     let endpoint = Endpoint::of(&state_dir());
+    // Windows 上已经有一个在运行：叫它打开窗口，这个退出。
+    #[cfg(windows)]
+    let Some(reopened) = instance::claim(&instance::name(&endpoint)) else { return };
     let application = gpui_kit::application().with_quit_mode(if HAS_TRAY { QuitMode::Explicit } else { QuitMode::LastWindowClosed });
-    // 程序已经在运行，用户又从 Finder、启动台打开它：打开窗口。
-    application.on_reopen(|cx| {
-        if let Some(Shared(desk)) = cx.try_global::<Shared>().map(|shared| Shared(shared.0.clone())) {
-            window::open(desk, cx);
-        }
+    // macOS 上用户又从 Finder、启动台打开它：系统不起第二个进程，告诉这一个。
+    application.on_reopen(reopen);
+    application.run(move |cx| {
+        start(&endpoint, cx);
+        #[cfg(windows)]
+        cx.spawn(async move |cx| {
+            while reopened.recv().await.is_ok() {
+                cx.update(reopen);
+            }
+        })
+        .detach();
     });
-    application.run(move |cx| start(&endpoint, cx));
+}
+
+/// 程序已经在运行，用户又打开它：打开窗口，开着的话拿到前面来。
+fn reopen(cx: &mut App) {
+    if let Some(desk) = cx.try_global::<Shared>().map(|shared| shared.0.clone()) {
+        window::open(desk, cx);
+    }
 }
 
 fn start(endpoint: &Endpoint, cx: &mut App) {

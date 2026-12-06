@@ -164,7 +164,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-The desktop app in `desktop/` is left out unless named: it needs Rust 1.100 or newer and, on Linux, the development packages of GPUI's system libraries (`libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libx11-xcb-dev libxcb1-dev` on Debian and Ubuntu). Test it with `cargo test -p i3t-desktop`; on macOS, `scripts/build-desktop-macos.sh` builds `ice3tier.app`.
+The desktop app in `desktop/` is left out unless named: it needs Rust 1.100 or newer and, on Linux, the development packages of GPUI's system libraries (`libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libx11-xcb-dev libxcb1-dev` on Debian and Ubuntu). Test it with `cargo test -p i3t-desktop`; on macOS, `scripts/build-desktop-macos.sh` builds `ice3tier.app`. Elsewhere, put `i3t-desktop` and `i3t` in one directory; on Windows add `wintun.dll` from the release zip, or the app will not install the service.
 
 See [`web/README.md`](web/README.md) for the web UI and [CHANGELOG.md](CHANGELOG.md) for release notes.
 
