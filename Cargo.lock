@@ -4273,7 +4273,7 @@ dependencies = [
 
 [[package]]
 name = "i3t-desktop"
-version = "0.1.34"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "i3t-lang",
