@@ -10,17 +10,20 @@ use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity, FontWeight, Global, Hsla, InteractiveElement,
-    IntoElement, ParentElement, PromptLevel, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, TitlebarOptions,
+    IntoElement, ParentElement, PromptLevel, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, TitlebarOptions,
     Window, WindowBounds, WindowOptions, actions, div, px, size,
 };
 use i3t_model::local::CoreState;
 
 use crate::core::{Action, Kind, Link, Node, Path};
-use crate::desk::{Desk, Notice, Tone, headline, node_headline};
+use crate::desk::{Desk, Joined, Notice, Tone, headline, node_headline};
 use crate::service::{Elevated, Service};
 use crate::texts::texts;
 
 actions!(ice3tier, [CloseWindow]);
+
+/// 退避页上的倒计时多久重画一次：不到一秒，每个秒数都显示得到。
+const COUNTDOWN: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// 看系统服务日志的命令，写在"服务在运行，接口没有打开"里。
 const SERVICE_LOGS: &str = if cfg!(windows) { "i3t service logs" } else { "sudo i3t service logs" };
@@ -80,6 +83,8 @@ fn snapshots(handle: AnyWindowHandle, cx: &mut App) {
 pub struct Panel {
     desk: Entity<Desk>,
     token: Entity<InputState>,
+    /// 节点在退避时，按时重画倒计时：后台只在 Core 的回答变了时才交来更新，退避时它每次都一样。
+    countdown: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -87,13 +92,11 @@ impl Panel {
     fn new(desk: Entity<Desk>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let token = cx.new(|cx| InputState::new(window, cx).placeholder(texts().page.token));
         let subscriptions = vec![
-            cx.observe_in(&desk, window, |this, desk, window, cx| {
-                // 加入了就不再留着令牌：它可以重复使用，是个秘密。
-                let joined = matches!(&desk.read(cx).link, Link::Connected(node) if node.joined());
-                if joined && !this.token.read(cx).value().is_empty() {
-                    this.token.update(cx, |state, cx| state.set_value("", window, cx));
-                }
-                cx.notify();
+            cx.observe(&desk, |_, _, cx| cx.notify()),
+            // 加入成功了才清掉令牌：它可以重复使用，是个秘密。没成时留着，改一改再试。
+            // 不按"加入过网络"来清：被吊销、被拒绝的节点还记着原来的网络，那时清掉就把刚贴进去的令牌丢了。
+            cx.subscribe_in(&desk, window, |this, _, _: &Joined, window, cx| {
+                this.token.update(cx, |state, cx| state.set_value("", window, cx));
             }),
             cx.subscribe_in(&token, window, |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
@@ -101,17 +104,36 @@ impl Panel {
                 }
             }),
         ];
-        Self { desk, token, _subscriptions: subscriptions }
+        Self { desk, token, countdown: None, _subscriptions: subscriptions }
     }
 
     fn act(&self, action: Action, cx: &mut Context<Self>) {
         self.desk.update(cx, |desk, cx| desk.act(action, cx));
     }
 
+    /// 加入按钮和输入框里的回车都走这里：按钮置灰时（只能看的账户）回车也不发。
     fn join(&self, cx: &mut Context<Self>) {
+        let allowed = matches!(&self.desk.read(cx).link, Link::Connected(node) if node.can_operate());
         let token = self.token.read(cx).value().trim().to_owned();
-        if !token.is_empty() {
+        if allowed && !token.is_empty() {
             self.act(Action::Join(token), cx);
+        }
+    }
+
+    /// 节点在退避时开着倒计时的定时重画，不在了就停。
+    fn count_down(&mut self, link: &Link, cx: &mut Context<Self>) {
+        let backoff = matches!(link, Link::Connected(node) if matches!(node.state, CoreState::Backoff { .. }));
+        if !backoff {
+            self.countdown = None;
+        } else if self.countdown.is_none() {
+            self.countdown = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(COUNTDOWN).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
         }
     }
 
@@ -406,6 +428,7 @@ impl Render for Panel {
             let desk = self.desk.read(cx);
             (desk.link.clone(), desk.busy, desk.notice.clone(), desk.system)
         };
+        self.count_down(&link, cx);
         let header = self.header(&link, busy, cx);
         let notice = notice.map(|notice| self.notice(&notice, cx));
         let body = self.body(&link, busy, system, cx);
@@ -511,6 +534,28 @@ mod tests {
         }
     }
 
+    fn connected(state: CoreState, role: Role) -> Link {
+        Link::Connected(Box::new(node(state, role)))
+    }
+
+    /// 往输入框里填令牌，返回输入框。
+    fn type_token(panel: &Entity<Panel>, window: &mut VisualTestContext, text: &str) -> Entity<InputState> {
+        let token = window.read(|cx| panel.read(cx).token.clone());
+        window.update(|window, cx| token.update(cx, |state, cx| state.set_value(text.to_owned(), window, cx)));
+        token
+    }
+
+    fn token_text(window: &mut VisualTestContext, token: &Entity<InputState>) -> String {
+        window.read(|cx| token.read(cx).value().to_string())
+    }
+
+    /// 在输入框里按回车。
+    fn press_enter(window: &mut VisualTestContext, token: &Entity<InputState>) {
+        window.update(|window, cx| token.update(cx, |state, cx| state.focus(window, cx)));
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+    }
+
     #[gpui_kit::test]
     fn without_the_service_the_one_thing_to_do_is_install_it(cx: &mut TestAppContext) {
         let (_, window, mut sent) = open(cx, Link::Absent(Service::NotInstalled));
@@ -534,15 +579,68 @@ mod tests {
 
     #[gpui_kit::test]
     fn the_token_typed_in_is_what_join_sends(cx: &mut TestAppContext) {
-        let (panel, window, mut sent, updates) = open_live(cx, Link::Connected(Box::new(node(CoreState::Unjoined, Role::Operator))));
-        let token = window.read(|cx| panel.read(cx).token.clone());
-        window.update(|window, cx| token.update(cx, |state, cx| state.set_value("  i3t-token  ", window, cx)));
+        let (panel, window, mut sent, updates) = open_live(cx, connected(CoreState::Unjoined, Role::Operator));
+        let token = type_token(&panel, window, "  i3t-token  ");
         click(window, "join");
         assert_eq!(acted(&mut sent), Some(Action::Join("i3t-token".into())));
         // 加入了：输入框里的令牌清掉。
-        updates.try_send(Update::Link(Link::Connected(Box::new(node(CoreState::Running, Role::Operator))))).unwrap();
+        updates.try_send(Update::Done(Kind::Join, Ok(()))).unwrap();
+        updates.try_send(Update::Link(connected(CoreState::Running, Role::Operator))).unwrap();
         window.run_until_parked();
-        assert_eq!(window.read(|cx| token.read(cx).value()), "");
+        assert_eq!(token_text(window, &token), "");
+    }
+
+    #[gpui_kit::test]
+    fn a_revoked_node_keeps_the_new_token_until_the_join_works(cx: &mut TestAppContext) {
+        // 被吊销的节点还记着原来的网络。
+        let (panel, window, mut sent, updates) = open_live(cx, connected(CoreState::Revoked, Role::Operator));
+        let token = type_token(&panel, window, "i3t-new");
+        click(window, "join");
+        assert_eq!(acted(&mut sent), Some(Action::Join("i3t-new".into())));
+        assert_eq!(token_text(window, &token), "i3t-new", "等 Core 回答时还在");
+        updates.try_send(Update::Done(Kind::Join, Err("expired".into()))).unwrap();
+        window.run_until_parked();
+        assert_eq!(token_text(window, &token), "i3t-new", "没加入成，留着再试");
+        click(window, "join");
+        assert_eq!(acted(&mut sent), Some(Action::Join("i3t-new".into())));
+        updates.try_send(Update::Done(Kind::Join, Ok(()))).unwrap();
+        window.run_until_parked();
+        assert_eq!(token_text(window, &token), "");
+    }
+
+    #[gpui_kit::test]
+    fn enter_joins_like_the_button_and_not_for_a_reader(cx: &mut TestAppContext) {
+        let (panel, window, mut sent) = open(cx, connected(CoreState::Unjoined, Role::Operator));
+        let token = type_token(&panel, window, "i3t-token");
+        press_enter(window, &token);
+        assert_eq!(acted(&mut sent), Some(Action::Join("i3t-token".into())));
+
+        let (panel, window, mut sent) = open(cx, connected(CoreState::Unjoined, Role::Reader));
+        let token = type_token(&panel, window, "i3t-token");
+        press_enter(window, &token);
+        assert_eq!(acted(&mut sent), None, "只能看的账户按回车也不发令牌");
+    }
+
+    #[gpui_kit::test]
+    fn the_retry_countdown_ticks_only_while_backing_off(cx: &mut TestAppContext) {
+        let retry_at = i3t_model::local::timestamp(std::time::SystemTime::now() + std::time::Duration::from_secs(30), false);
+        let backoff = CoreState::Backoff { message: "port taken".into(), retry_at };
+        let (panel, window, _, updates) = open_live(cx, connected(backoff, Role::Operator));
+        // 后台没有再交来更新，窗口也每隔一会儿重画。
+        let redrawn = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = redrawn.clone();
+        let _watch = window.update(|_, cx| cx.observe(&panel, move |_, _| counted.set(counted.get() + 1)));
+        let after_a_second = |window: &mut VisualTestContext| {
+            let before = redrawn.get();
+            window.executor().advance_clock(std::time::Duration::from_secs(1));
+            window.run_until_parked();
+            redrawn.get() - before
+        };
+        assert!(after_a_second(window) >= 2);
+        updates.try_send(Update::Link(connected(CoreState::Running, Role::Operator))).unwrap();
+        window.run_until_parked();
+        assert!(window.read(|cx| panel.read(cx).countdown.is_none()));
+        assert_eq!(after_a_second(window), 0, "不在退避了就不再重画");
     }
 
     #[gpui_kit::test]
