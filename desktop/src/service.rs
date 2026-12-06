@@ -70,6 +70,15 @@ pub fn seed() -> io::Result<PathBuf> {
     Ok(std::env::current_exe()?.with_file_name(program))
 }
 
+/// 安装服务时要和种子放在一起的文件：Windows 上是虚拟网卡的驱动。`i3t service install` 找不到它时只打印一句警告、
+/// 照样装上，这句话在提权的窗口里，桌面程序看不到；装好的节点没有虚拟网卡，窗口上却是"已连接"。所以提权之前先看。
+const BESIDE_SEED: &[&str] = if cfg!(windows) { &["wintun.dll"] } else { &[] };
+
+/// `names` 里第一个不在种子旁边的文件。
+fn missing_beside(seed: &Path, names: &[&str]) -> Option<PathBuf> {
+    names.iter().map(|name| seed.with_file_name(name)).find(|path| !path.is_file())
+}
+
 /// 问服务管理器。谁都问得了，不用提权；会执行外部命令，别在界面线程上调。
 pub fn probe() -> Service {
     platform::probe()
@@ -83,6 +92,11 @@ pub fn run(action: Elevated) -> Outcome {
         Ok(seed) => return Outcome::Failed((t.no_seed)(&seed.display().to_string())),
         Err(error) => return Outcome::Failed((t.no_seed)(&error.to_string())),
     };
+    if action == Elevated::Install
+        && let Some(missing) = missing_beside(&seed, BESIDE_SEED)
+    {
+        return Outcome::Failed((t.no_driver)(&missing.display().to_string()));
+    }
     let account = match account() {
         Ok(account) => account,
         Err(error) => return Outcome::Failed((t.no_account)(&error.to_string())),
@@ -466,6 +480,18 @@ mod tests {
     fn a_command_to_paste_quotes_what_the_shell_would_split() {
         let args = ["local".to_owned(), "allow".to_owned(), "Ann Lee".to_owned(), "it's".to_owned()];
         assert_eq!(shell_words(Path::new("/opt/i3t"), &args), r"/opt/i3t local allow 'Ann Lee' 'it'\''s'");
+    }
+
+    #[test]
+    fn a_missing_driver_is_noticed_before_anything_is_elevated() {
+        let dir = std::env::temp_dir().join(format!("i3t-desktop-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seed = dir.join("i3t.exe");
+        assert_eq!(missing_beside(&seed, &["wintun.dll"]), Some(dir.join("wintun.dll")));
+        std::fs::write(dir.join("wintun.dll"), b"").unwrap();
+        assert_eq!(missing_beside(&seed, &["wintun.dll"]), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(BESIDE_SEED.contains(&"wintun.dll"), cfg!(windows));
     }
 
     #[test]
