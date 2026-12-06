@@ -287,7 +287,7 @@ mod platform {
     use std::path::Path;
     use std::ptr;
 
-    use i3t_local::windows::{terminated, wide};
+    use i3t_local::windows::wide;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, ERROR_SERVICE_DOES_NOT_EXIST, GetLastError};
     use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
     use windows_sys::Win32::System::Services::{
@@ -305,7 +305,12 @@ mod platform {
     const NAME: &str = "i3t";
 
     pub(super) fn probe() -> Service {
-        let Ok(name) = wide(OsStr::new(NAME)).and_then(terminated) else { return Service::Unknown };
+        probe_named(NAME)
+    }
+
+    fn probe_named(name: &str) -> Service {
+        // `wide` 给的已经以 0 结尾。
+        let Ok(name) = wide(OsStr::new(name)) else { return Service::Unknown };
         // SAFETY: 两个名字参数都可以是空指针（本机、默认的数据库）；返回的句柄在下面关掉。
         let manager = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
         if manager.is_null() {
@@ -340,11 +345,7 @@ mod platform {
         let t = &texts().error;
         let failed = |error: std::io::Error| Outcome::Failed((t.elevated_failed)(None, &error.to_string()));
         let parameters = args.iter().map(|arg| quote(arg)).collect::<Vec<_>>().join(" ");
-        let (verb, file, parameters) = match (
-            wide(OsStr::new("runas")).and_then(terminated),
-            wide(program.as_os_str()).and_then(terminated),
-            wide(OsStr::new(&parameters)).and_then(terminated),
-        ) {
+        let (verb, file, parameters) = match (wide(OsStr::new("runas")), wide(program.as_os_str()), wide(OsStr::new(&parameters))) {
             (Ok(verb), Ok(file), Ok(parameters)) => (verb, file, parameters),
             (Err(error), ..) | (_, Err(error), _) | (.., Err(error)) => return failed(error),
         };
@@ -415,7 +416,12 @@ mod platform {
 
     #[cfg(test)]
     mod tests {
-        use super::quote;
+        use super::{Service, probe_named, quote};
+
+        #[test]
+        fn a_service_that_is_not_there_is_not_installed() {
+            assert_eq!(probe_named("i3t-desktop-test-no-such-service"), Service::NotInstalled);
+        }
 
         #[test]
         fn arguments_survive_the_command_line() {
