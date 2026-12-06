@@ -393,7 +393,7 @@ impl Panel {
             _ => None,
         };
         let version = (t.version)(env!("CARGO_PKG_VERSION"), core);
-        let leave = matches!(link, Link::Connected(node) if node.joined() && node.managed() && node.can_operate());
+        let leave = matches!(link, Link::Connected(node) if node.can_leave());
         // 服务装着（连得上，或者服务管理器说它在）时才谈得上卸载。
         let installed =
             system && matches!(link, Link::Connected(_) | Link::Unauthorized(_) | Link::Absent(Service::Stopped | Service::Running));
@@ -672,6 +672,20 @@ mod tests {
         window_has_leave(cx, Link::Connected(Box::new(running.clone())), true);
         running.identity.controller = None;
         window_has_leave(cx, Link::Connected(Box::new(running)), false);
+    }
+
+    #[gpui_kit::test]
+    fn leave_is_offered_only_where_the_core_takes_it(cx: &mut TestAppContext) {
+        let backoff = CoreState::Backoff { message: "port taken".into(), retry_at: String::new() };
+        for state in [CoreState::Running, CoreState::Down, backoff, CoreState::Revoked, CoreState::Rejected] {
+            window_has_leave(cx, connected(state, Role::Operator), true);
+        }
+        // 已经加入过的节点在这些阶段也还有网络和 controller，Core 却一定拒绝 `leave`。
+        let broken = CoreState::ConfigError { message: "bad port".into(), path: "/etc/i3t/config.toml".into() };
+        let restarting = CoreState::Restarting { reason: i3t_model::local::RestartReason::Settings };
+        for state in [broken, CoreState::Starting, restarting, CoreState::Joining, CoreState::Stopping, CoreState::Unknown] {
+            window_has_leave(cx, connected(state, Role::Operator), false);
+        }
     }
 
     fn window_has_leave(cx: &mut TestAppContext, link: Link, expected: bool) {

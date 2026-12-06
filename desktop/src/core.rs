@@ -71,6 +71,16 @@ impl Node {
     pub fn managed(&self) -> bool {
         self.identity.controller.is_some()
     }
+
+    /// 能离开网络：加入过、由 controller 管着、这个账户能改，而且 Core 在收得下 `leave` 的阶段。配置有误、正在起来、
+    /// 重启、注册、停止时 Core 一定拒绝它（`crates/i3t-agent/src/daemon.rs` 的 `gate`），也就不给这个按钮。
+    pub fn can_leave(&self) -> bool {
+        let settled = matches!(
+            self.state,
+            CoreState::Running | CoreState::Down | CoreState::Backoff { .. } | CoreState::Revoked | CoreState::Rejected
+        );
+        settled && self.joined() && self.managed() && self.can_operate()
+    }
 }
 
 /// 网络里的一台设备。
@@ -163,7 +173,7 @@ impl Target {
 /// 建不了 tokio 运行时、开不了线程。
 pub fn spawn(target: Target, updates: smol::channel::Sender<Update>) -> mpsc::UnboundedSender<Request> {
     let (requests, received) = mpsc::unbounded_channel();
-    let worker = Worker { target, requests: received, again: requests.clone(), updates, last: None };
+    let worker = Worker { target, requests: received, again: requests.downgrade(), updates, last: None };
     std::thread::Builder::new()
         .name("i3t-rpc".into())
         .spawn(move || {
@@ -177,8 +187,10 @@ pub fn spawn(target: Target, updates: smol::channel::Sender<Update>) -> mpsc::Un
 struct Worker {
     target: Target,
     requests: mpsc::UnboundedReceiver<Request>,
-    /// 给自己发 [`Request::Refresh`]：提权的命令在别的线程上做完时用。
-    again: mpsc::UnboundedSender<Request>,
+    /// 给自己发 [`Request::Refresh`]：提权的命令在别的线程上做完时用。只是弱的一头：界面丢掉它那头之后通道就关了，
+    /// [`Worker::requests`] 收到 `None`，线程结束。Core 的样子一直不变时 [`Worker::publish`] 什么也不发，靠发送失败是
+    /// 发现不了界面没了的。
+    again: mpsc::WeakUnboundedSender<Request>,
     updates: smol::channel::Sender<Update>,
     /// 上次交给界面的，一样的不再交。
     last: Option<Link>,
@@ -259,7 +271,9 @@ impl Worker {
                 Outcome::Failed(said) => Err(said),
             };
             let _ = updates.send_blocking(Update::Done(Kind::Elevated(elevated), done));
-            let _ = again.send(Request::Refresh);
+            if let Some(again) = again.upgrade() {
+                let _ = again.send(Request::Refresh);
+            }
         });
     }
 
@@ -397,6 +411,25 @@ mod tests {
         assert_eq!(failed(ErrorCode::InvalidToken), "core says");
         assert!(failed(ErrorCode::Internal).contains("internal"));
         assert_eq!(explain(CallError::Timeout), texts().error.timeout);
+    }
+
+    /// 界面丢掉发请求的那一头，后台线程就结束、交更新的通道跟着关上，哪怕 Core 的样子一直没变、没有什么要交的。
+    #[test]
+    fn the_worker_stops_once_the_window_side_lets_go() {
+        fn within<T>(future: impl std::future::Future<Output = Option<T>>) -> Option<T> {
+            smol::block_on(smol::future::or(future, async {
+                smol::Timer::after(Duration::from_secs(10)).await;
+                None
+            }))
+        }
+        // 那里没有节点：后台每 2 秒再试一次，每次都一样，不再交给界面。
+        let dir = std::env::temp_dir().join(format!("i3t-desktop-nobody-{}", std::process::id()));
+        let (updates, received) = smol::channel::unbounded();
+        let requests = spawn(Target::new(Endpoint::of(&dir)), updates);
+        within(async { received.recv().await.ok() }).expect("后台交来了第一份");
+        drop(requests);
+        let closed = within(async { received.recv().await.err() });
+        assert!(closed.is_some(), "界面没了，后台线程还在问");
     }
 
     /// 对一个真的、在运行的节点（`I3T_DESKTOP_TEST_STATE_DIR` 指的状态目录，比如
