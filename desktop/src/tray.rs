@@ -92,7 +92,7 @@ fn copy_id(address: &str) -> String {
     format!("copy:{address}")
 }
 
-/// 图标：🧊，连上了是原色的，没连上是灰的（[`icon::rgba`]）。macOS 上按每点两个像素画。
+/// 图标：三块冰叠成的标志，连上了是原色的，没连上是灰的（[`icon::rgba`]）。macOS 上按每点两个像素画。
 fn icon(connected: bool) -> Option<Icon> {
     let rgba = icon::rgba(connected)?;
     if cfg!(target_os = "macos") {

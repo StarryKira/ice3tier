@@ -1,10 +1,10 @@
-//! 菜单栏图标：🧊，Noto Emoji 的那块冰（`assets/ice-cube.svg`，Apache-2.0，出处见 `assets/README.md`）。
-//! 节点连上了是原来的颜色；没连上是灰的、淡一些。
+//! 菜单栏图标：ice3tier 的标志，三块冰叠成"品"字（`assets/logo.svg`）。冰块是 Noto Emoji 的 🧊（Apache-2.0，出处见
+//! `assets/README.md`）。节点连上了是原来的颜色；没连上是灰的、淡一些。
 
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{Options, Tree};
 
-const SVG: &[u8] = include_bytes!("../assets/ice-cube.svg");
+const SVG: &[u8] = include_bytes!("../assets/logo.svg");
 
 /// 边长的像素数。macOS 上按两倍像素画成 18 点（菜单栏的图标一般这么高），Windows 上系统自己缩放通知区域的图标。
 pub const SIZE: u32 = if cfg!(target_os = "macos") { 36 } else { 32 };
@@ -44,16 +44,20 @@ mod tests {
     }
 
     #[test]
-    fn the_cube_is_blue_when_connected_and_grey_and_fainter_when_not() {
+    fn three_cubes_blue_when_connected_and_grey_and_fainter_when_not() {
         let connected = rgba(true).expect("编进程序的图片画得出来");
         let not = rgba(false).expect("编进程序的图片画得出来");
         assert_eq!(connected.len(), (SIZE * SIZE * 4) as usize);
-        // 冰块中间偏左下，那里不透明，是蓝色的。
-        let [red, green, blue, alpha] = pixel(&connected, SIZE * 2 / 5, SIZE * 3 / 5);
-        assert!(alpha > 200 && blue > red, "{red} {green} {blue} {alpha}");
-        let [r, g, b, a] = pixel(&not, SIZE * 2 / 5, SIZE * 3 / 5);
-        assert!(r == g && g == b && a < alpha, "{r} {g} {b} {a}");
-        // 角上是透明的。
-        assert_eq!(pixel(&connected, SIZE - 1, 0)[3], 0);
+        // 三块冰各自右边那一面的中间：上面一块，下面左右两块。那里不透明，是蓝色的。
+        for (x, y) in [(SIZE * 3 / 5, SIZE * 3 / 10), (SIZE * 2 / 5, SIZE * 7 / 10), (SIZE * 5 / 6, SIZE * 7 / 10)] {
+            let [red, green, blue, alpha] = pixel(&connected, x, y);
+            assert!(alpha > 200 && blue > red, "({x}, {y}): {red} {green} {blue} {alpha}");
+            let [r, g, b, a] = pixel(&not, x, y);
+            assert!(r == g && g == b && a < alpha, "({x}, {y}): {r} {g} {b} {a}");
+        }
+        // 上面那一块的左右两边是空的：一块冰的话这里是它的左右两面。
+        for (x, y) in [(SIZE / 6, SIZE / 3), (SIZE * 5 / 6, SIZE / 3), (0, 0), (SIZE - 1, 0)] {
+            assert_eq!(pixel(&connected, x, y)[3], 0, "({x}, {y})");
+        }
     }
 }

@@ -465,8 +465,9 @@
   - 窗口：顶上是状态和连接开关（`up` / `down`）；节点在运行时是本机和网络里的设备（直连 / 中继 / 不通、延迟，点一行复制
     地址）；不在运行时是下一步该做的那一件事：安装服务、启动服务、把我加进来、加入网络、重新读取配置、立即重试。
     底下是版本，和不常用的"离开网络…"、"卸载服务…"，都先弹系统的确认框。
-  - 图标是 🧊：Noto Emoji 的那块冰（`desktop/assets/ice-cube.svg`，Apache-2.0），用 resvg 画成位图。连上了是原色的，
-    没连上是灰的、淡一些。macOS 上画成 18 点、两倍像素，不是模板图（系统自带的 Apple 表情不能随程序分发）。
+  - 菜单栏图标是 ice3tier 的标志，三块冰叠成"品"字（`desktop/assets/logo.svg`），冰块是 Noto Emoji 的 🧊（Apache-2.0），
+    用 resvg 画成位图。连上了是原色的，没连上是灰的、淡一些。macOS 上画成 18 点、两倍像素，不是模板图（系统自带的
+    Apple 表情不能随程序分发）。
 - **轮询，不订阅**：连上之后每 1.5 秒问一次 `state`、`identity`，节点在运行时再问 `status`（取 `routes`）。一样的结果不交给
   界面。连不上时每 2 秒再试；Core 重启、换了程序，下一轮重新连上就是。界面放掉发请求的一头，后台线程就结束：它给自己
   发"马上再问"用的是弱的一头。结果一直一样时什么也不交，靠交的时候失败是发现不了界面没了的。结束时不等还在做的提权。
@@ -505,7 +506,9 @@
   - 程序在哪里问 cargo 自己（`--message-format=json` 里程序那一行的 `executable`）：设了 `CARGO_TARGET_DIR`、
     `CARGO_BUILD_TARGET` 时都不在 `target/release`。配置了几个 `build.target` 时同一个程序有几份，停下，要用
     `CARGO_BUILD_TARGET` 选一个。
-  - 许可证放在 `Contents/Resources`：ice3tier 自己的两份，和图标的 `LICENSE-noto-emoji`（Apache-2.0 要求随分发附上）。
+  - 应用图标是 `desktop/assets/app-icon.svg`（深蓝圆角方块上的同一个标志），打包时用系统自带的 `sips` 画成各种大小、
+    `iconutil` 合成 `Contents/Resources/ice3tier.icns`，`Info.plist` 的 `CFBundleIconFile` 指着它。仓库里不放画好的图片。
+  - 许可证放在 `Contents/Resources`：ice3tier 自己的两份，和图标里冰块的 `LICENSE-noto-emoji`（Apache-2.0 要求随分发附上）。
   - 发布流程里的桌面包（dmg、msi、deb）、Developer ID 签名和公证还没有做。
 - **验收**：
   - `cargo test -p i3t-desktop`：界面的测试在 GPUI 的无头窗口里点按钮，看发给后台的是不是对的那件事：
