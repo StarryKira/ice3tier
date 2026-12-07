@@ -98,6 +98,8 @@ fn a_request_for_a_token_says_which_field_is_wrong() {
 #[test]
 fn a_token_stops_counting_the_moment_it_is_revoked_or_expires() {
     let lab = Lab::new();
+    // 下面试到"还差一秒"：时间不定住的话，机器慢、中途跨过一个整秒，令牌就提前一秒过期了。
+    lab.controller.freeze_clock();
     let kept = lab.controller.create_mcp_token(&request("kept", &[McpScope::Read], None)).unwrap();
     let revoked = lab.controller.create_mcp_token(&request("revoked", &[McpScope::Read], None)).unwrap();
 
