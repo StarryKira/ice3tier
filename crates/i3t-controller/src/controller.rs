@@ -616,6 +616,13 @@ impl Controller {
     pub(crate) fn advance_clock(&self, secs: u64) {
         self.lock().clock.advance(secs);
     }
+
+    /// 测试用：墙上时钟停在现在，之后只随 [`Controller::advance_clock`] 往前走。要试到差一秒的测试用它：真实时间
+    /// 跨过一个整秒，时钟就多走了一秒。
+    #[cfg(test)]
+    pub(crate) fn freeze_clock(&self) {
+        self.lock().clock.freeze();
+    }
 }
 
 impl Inner {
@@ -869,11 +876,14 @@ pub(crate) fn count(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
-/// 墙上时钟。测试里可以往前拨，用来试过期和冷却期。
+/// 墙上时钟。测试里可以往前拨，用来试过期和冷却期；也可以定住，只在往前拨时才走。
 #[derive(Debug, Default)]
 pub(crate) struct Clock {
     #[cfg(test)]
     skew: std::sync::atomic::AtomicU64,
+    /// 定住时的系统时间；0 是没有定住。
+    #[cfg(test)]
+    frozen: std::sync::atomic::AtomicU64,
 }
 
 impl Clock {
@@ -881,13 +891,22 @@ impl Clock {
         // 系统时钟被拨到 1970 年之前时当作 0：时间戳只用来比较先后和展示，不值得为此让操作失败。
         let system = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
         #[cfg(test)]
-        let system = system + self.skew.load(std::sync::atomic::Ordering::Relaxed);
+        let system = match self.frozen.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => system,
+            frozen => frozen,
+        } + self.skew.load(std::sync::atomic::Ordering::Relaxed);
         system
     }
 
     #[cfg(test)]
     fn advance(&self, secs: u64) {
         self.skew.fetch_add(secs, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn freeze(&self) {
+        let system = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+        self.frozen.store(system.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 }
 
