@@ -566,30 +566,33 @@ async fn a_second_core_on_the_same_state_directory_refuses_to_start() {
 async fn changing_settings_while_the_token_file_waits_to_retry_does_not_join_again_at_once() {
     let controller = FakeController::start().await;
     let token = EnrollToken { controller: controller.info.address.clone(), key: controller.info.key, secret: "from-file".into() };
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // 每次加入时 controller 接到连接的时刻。
+    let attempts = Arc::new(Mutex::new(Vec::<Instant>::new()));
     let counted = Arc::clone(&attempts);
     // controller 一接上就断开：加入不成，Core 隔一会儿再试。
     let serving = tokio::spawn(async move {
         loop {
             let (tcp, _) = controller.listener.accept().await.unwrap();
-            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            lock(&counted).push(Instant::now());
             drop(tcp);
         }
     });
     let core = Running::managed(Some(&token.to_string()));
     let mut client = core.client().await;
     let deadline = Instant::now() + WAIT;
-    while attempts.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+    while lock(&attempts).is_empty() {
         assert!(Instant::now() < deadline, "Core 没有拿令牌去加入");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     wait_for(&mut client, |state| *state == CoreState::Unjoined).await;
-    let before = attempts.load(std::sync::atomic::Ordering::SeqCst);
     for mtu in ["1400", "1380", "1360"] {
         ok(&mut client, method::SET, set("mtu", mtu)).await;
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), before, "改设置不该让 Core 马上再去加入");
+    // 不数次数，看间隔：机器慢时，到这里可能已经过了 FIRST_RETRY，到点的那次重试是该有的。Core 在连接断开之后才定下次
+    // 的时间，所以两次加入之间至少隔 FIRST_RETRY（之后还翻倍）；改设置让它马上再去加入的话会挨得很近。
+    let gaps: Vec<Duration> = lock(&attempts).windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(gaps.iter().all(|gap| *gap >= FIRST_RETRY), "改设置不该让 Core 马上再去加入，两次加入隔了 {gaps:?}");
     serving.abort();
     drop(client);
     assert_eq!(core.shut_down().await, Outcome::Stopped);
