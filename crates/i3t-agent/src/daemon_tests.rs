@@ -589,10 +589,16 @@ async fn changing_settings_while_the_token_file_waits_to_retry_does_not_join_aga
         ok(&mut client, method::SET, set("mtu", mtu)).await;
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
-    // 不数次数，看间隔：机器慢时，到这里可能已经过了 FIRST_RETRY，到点的那次重试是该有的。Core 在连接断开之后才定下次
-    // 的时间，所以两次加入之间至少隔 FIRST_RETRY（之后还翻倍）；改设置让它马上再去加入的话会挨得很近。
+    // 不数次数，看间隔：机器慢时，到这里可能已经过了 FIRST_RETRY，到点的重试是该有的。Core 在连接断开之后才定下次的
+    // 时间，等的时间从 FIRST_RETRY 起每次翻倍，所以第几次间隔至少就是第几个等待时间，机器慢只会隔得更久。改设置让它
+    // 提前去加入（不管是不等了，还是退避从头算），总有一次隔得不够。
     let gaps: Vec<Duration> = lock(&attempts).windows(2).map(|pair| pair[1] - pair[0]).collect();
-    assert!(gaps.iter().all(|gap| *gap >= FIRST_RETRY), "改设置不该让 Core 马上再去加入，两次加入隔了 {gaps:?}");
+    let waits: Vec<Duration> =
+        std::iter::successors(Some(FIRST_RETRY), |wait| Some((*wait * 2).min(LONGEST_RETRY))).take(gaps.len()).collect();
+    assert!(
+        gaps.iter().zip(&waits).all(|(gap, wait)| gap >= wait),
+        "改设置不该让 Core 提前再去加入：两次加入隔了 {gaps:?}，至少该隔 {waits:?}"
+    );
     serving.abort();
     drop(client);
     assert_eq!(core.shut_down().await, Outcome::Stopped);
