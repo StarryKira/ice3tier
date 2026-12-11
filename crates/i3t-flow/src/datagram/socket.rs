@@ -7,10 +7,10 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, OnceCell};
 
-/// 一个出站用的 UDP 端口：IPv4 和 IPv6 各绑在系统挑的端口上，同族的所有目标都从同一个端口发。
+/// 一个出站用的 UDP 端口：IPv4 绑在系统挑的端口上，IPv6 绑在同一个端口号上（这个号在 IPv6 上被别人占了时才另挑）。
 ///
 /// 一个数据报上下文（或者一个就地出站的 UDP 关联）只用一个这样的端口，发往不同目标的报文都从它出去，
-/// 所以每个目标看到的来源端口是同一个（与目的地址无关的映射）。
+/// 所以每个目标看到的来源端口是同一个（与目的地址无关的映射），IPv4 和 IPv6 的目标也一样。
 ///
 /// 不做成双栈的 IPv6 socket（`[::]:0` 加 `IPV6_V6ONLY = false`）：macOS 的内核在给这种 socket 挑临时端口时，
 /// 不查已经绑在 IPv4 地址上的端口，会分到和本机已有 IPv4 UDP socket（比如本机客户端或中继端口）相同的端口号；
@@ -37,12 +37,25 @@ impl OutboundSocket {
         Ok(Self { v4: UdpSocket::from_std(socket)?, v6: OnceCell::new(), v6_ready: Notify::new() })
     }
 
-    fn bind_v6_only() -> io::Result<UdpSocket> {
-        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-        // 只收发 IPv6，不碰 IPv4 端口表。
-        socket.set_only_v6(true)?;
-        socket.set_nonblocking(true)?;
-        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
+    /// 绑仅 IPv6 的 socket，先试 IPv4 那边的端口号 `port`：两族的目标看到的还是同一个来源端口，和原来一个双栈 socket
+    /// 时一样。仅 IPv6 的 socket 不进 IPv4 的端口表，所以不会和 IPv4 那一个冲突。这个号在 IPv6 上被别人占了
+    /// （或者系统不让用）时，退回让系统挑：IPv6 的目标看到的来源端口就和 IPv4 的不同，但照样收发。
+    fn bind_v6_only(port: u16) -> io::Result<UdpSocket> {
+        let bind = |port: u16| -> io::Result<Socket> {
+            let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+            // 只收发 IPv6，不碰 IPv4 端口表。
+            socket.set_only_v6(true)?;
+            socket.set_nonblocking(true)?;
+            socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+            Ok(socket)
+        };
+        let socket = match bind(port) {
+            Ok(socket) => socket,
+            Err(error) => {
+                tracing::debug!(%error, port, "IPv6 绑不上和 IPv4 相同的端口号，改由系统挑一个");
+                bind(0)?
+            }
+        };
         UdpSocket::from_std(socket.into())
     }
 
@@ -51,7 +64,7 @@ impl OutboundSocket {
         let socket = self
             .v6
             .get_or_try_init(|| async {
-                let socket = Self::bind_v6_only()?;
+                let socket = Self::bind_v6_only(self.port()?)?;
                 created = true;
                 Ok::<_, io::Error>(socket)
             })
@@ -62,7 +75,7 @@ impl OutboundSocket {
         Ok(socket)
     }
 
-    /// 系统为 IPv4 挑的端口号。
+    /// 系统为 IPv4 挑的端口号。IPv6 一般也用它（见 [`bind_v6_only`](Self::bind_v6_only)）。
     ///
     /// # Errors
     ///
@@ -168,12 +181,45 @@ mod tests {
             return;
         };
         let socket = OutboundSocket::bind().unwrap();
+        let v4_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut seen_ports = Vec::new();
+        // 先发 IPv4 再发 IPv6：IPv6 的 socket 这时才绑，要用和 IPv4 相同的端口号。
+        for server in [&v4_server, &server] {
+            let target = server.local_addr().unwrap();
+            socket.send_to(b"ping", target).await.unwrap();
+            let mut buf = [0; 64];
+            let (len, from) = server.recv_from(&mut buf).await.unwrap();
+            seen_ports.push(from.port());
+            server.send_to(&buf[..len], from).await.unwrap();
+
+            let (len, from) = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf)).await.unwrap().unwrap();
+            assert_eq!((&buf[..len], from), (&b"ping"[..], target));
+        }
+        assert_eq!(seen_ports, [socket.port().unwrap(); 2], "IPv4 和 IPv6 的目标看到的是同一个来源端口");
+    }
+
+    #[tokio::test]
+    async fn ipv6_takes_another_port_when_the_ipv4_port_number_is_taken_on_ipv6() {
+        let Ok(server) = UdpSocket::bind("[::1]:0").await else {
+            eprintln!("跳过：这台机器没有 IPv6 的回环地址");
+            return;
+        };
+        let socket = OutboundSocket::bind().unwrap();
+        let port = socket.port().unwrap();
+        // 别人先在 IPv6 上占了这个端口号。
+        let taken = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        taken.set_only_v6(true).unwrap();
+        taken.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into()).unwrap();
+
         let target = server.local_addr().unwrap();
         socket.send_to(b"ping", target).await.unwrap();
-        echo_once(&server).await;
         let mut buf = [0; 64];
+        let (len, from) = server.recv_from(&mut buf).await.unwrap();
+        assert_ne!(from.port(), port, "IPv6 换了一个端口");
+        server.send_to(&buf[..len], from).await.unwrap();
         let (len, from) = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf)).await.unwrap().unwrap();
         assert_eq!((&buf[..len], from), (&b"ping"[..], target));
+        drop(taken);
     }
 
     #[tokio::test]
