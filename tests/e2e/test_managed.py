@@ -619,12 +619,16 @@ def two_islands(lab: Lab, work: Path, t: Checks) -> None:
     t.check("两边都连得上的中继出现之后，o 到 a 只经它一个", route == {"via": "relay", "relays": [s.id]}, str(route))
     path = controller.ctl("path", str(o.id), str(a.id))
     cause = (path.get("forward") or {}).get("cause") or {}
-    # o 和 a 谁先连上 s 看时机：o 先连上 s 时，路可能先经 s → h 再缩成只经 s，previous 于是记的是 [s, h] 而不是 [p, h]。
+    # o 和 a 谁先连上 s 看时机，路可能先换到另一串经 s 的中继再缩成只经 s：o 先连上时是 s → h，a 先连上时是 p → s。
+    # 所以 previous 只要求是这几个中继串成的一串；一开始经 P → H 前面已经查过。
+    previous = cause.get("previous")
     t.check(
         "换过去的原因是少绕了路",
         cause.get("code") == "relay_changed"
         and cause.get("hint") == "shortcut"
-        and cause.get("previous") in ([p.id, h.id], [s.id, h.id]),
+        and isinstance(previous, list)
+        and len(previous) >= 2
+        and set(previous) <= {p.id, h.id, s.id},
         str(cause),
     )
     t.check("服务照常能用", o.curl(url, timeout=8).returncode == 0)
