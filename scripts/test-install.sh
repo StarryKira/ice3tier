@@ -679,11 +679,15 @@ if [ "$os" = "Linux" ]; then
     eval "$(awk '/^write_controller_database_url\(\) \{$/,/^}$/' "$repo/deploy/install.sh")"
     # Nor do they run in the admin's terminal session: from a process there, whoever runs as the service user could push
     # commands into the admin's shell. Run under a terminal of its own (script), a process as that user has none.
+    # Redirect stdout to a file opened by the admin's shell rather than reading the PTY transcript: a PTY with ECHOCTL
+    # occasionally echoes a NUL as ^@ ahead of the output. `ps -o tty=` reads the controlling terminal, not stdout.
     printf '%s\n' 'SUDO=sudo' "$(awk '/^sh_as_user\(\) \{$/,/^}$/' "$repo/deploy/install.sh")" \
-        "sh_as_user i3t-controller 'ps -o tty= -p \$\$'" > "$work/tty-check.sh"
-    own_tty=$(script -qec 'sh -c "ps -o tty= -p \$\$"' /dev/null | tr -d '\r ')
+        "sh_as_user i3t-controller 'ps -o tty= -p \$\$' > '$work/tty-seen'" > "$work/tty-check.sh"
+    script -qec "sh -c 'ps -o tty= -p \$\$' > '$work/own-tty'" /dev/null >/dev/null
+    own_tty=$(tr -d '\r\n ' < "$work/own-tty")
     [ -n "$own_tty" ] && [ "$own_tty" != "?" ] || fail "script gave no terminal: this check proves nothing"
-    tty_seen=$(script -qec "sh $work/tty-check.sh" /dev/null | tr -d '\r ')
+    script -qec "sh '$work/tty-check.sh'" /dev/null >/dev/null
+    tty_seen=$(tr -d '\r\n ' < "$work/tty-seen")
     [ "$tty_seen" = "?" ] || fail "a process run as the service user has the admin's terminal: $tty_seen"
     printf '%s\n' "$ctl_database" | write_controller_database_url || fail "database.url could not be written in the place of a link"
     [ -z "$(sudo ls -A "$link_target")" ] || fail "database.url was written where the link led: $(sudo ls -lA "$link_target")"

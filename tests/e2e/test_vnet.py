@@ -62,9 +62,9 @@ from typing import Iterator
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lab as lablib  # noqa: E402
 from harness import (  # noqa: E402
-    TICKER_DIRECT, Checks, Controller, Node, add_node_config, binary, current_route, dial, firewall_rules, private_hosts_file,
-    send_checked, settled_snapshot, snapshot_difference, start_digest_server, start_ticker, start_udp_echo, start_whoami,
-    system_snapshot, tail, udp_dial, use_nameserver, vnet_dropped, vnet_ready, without_empty_filter,
+    TICKER_DIRECT, Checks, Controller, Node, add_node_config, binary, current_route, dial, eventually_value, firewall_rules,
+    private_hosts_file, send_checked, settled_snapshot, snapshot_difference, start_digest_server, start_ticker, start_udp_echo,
+    start_whoami, system_snapshot, tail, udp_dial, use_nameserver, vnet_dropped, vnet_ready, without_empty_filter,
 )
 from lab import Lab, NatKind, Shape, isolate, private_link, wait_until  # noqa: E402
 
@@ -75,6 +75,11 @@ MB = 1_000_000
 
 def i3t(node: Node, *args: str) -> subprocess.CompletedProcess:
     return node.i3t(*args)
+
+
+def wait_status(node: Node, needle: str, timeout: float = 10) -> str:
+    """等 `i3t status` 输出里出现 `needle`，返回最后一次的输出。日志先写、Core 的状态稍后才从 Starting 变成 Running。"""
+    return eventually_value(lambda: i3t(node, "status").stdout, lambda out: needle in out, timeout=timeout, interval=0.2)
 
 
 def ping(node: Node, address: str, *args: str, count: int = 3) -> subprocess.CompletedProcess:
@@ -592,7 +597,8 @@ def privilege(lab: Lab, work: Path, t: Checks) -> None:
     a.proc = a.host.spawn("setpriv", "--bounding-set=-net_admin", "--inh-caps=-net_admin", binary("i3t"), "--state-dir", str(a.state),
                           "run", "--static", str(path), log=a.log)
     t.check("没有 CAP_NET_ADMIN：不装", vnet_ready(a) == "failed", tail(a.read_log()))
-    t.check("状态说缺 CAP_NET_ADMIN", "缺少 CAP_NET_ADMIN" in i3t(a, "status").stdout, i3t(a, "status").stdout[-500:])
+    status = wait_status(a, "缺少 CAP_NET_ADMIN")
+    t.check("状态说缺 CAP_NET_ADMIN", "缺少 CAP_NET_ADMIN" in status, status[-500:])
     proxied = a.curl(f"http://{b.virtual_ip}:8080/")
     t.check("经本机入口访问 b 照常", proxied.stdout == b.host.ip, f"{proxied.stdout!r} {proxied.stderr.strip()}")
     t.check("系统里什么都没动", comparable(system_snapshot(a.host)) == comparable(before), snapshot_difference(before, system_snapshot(a.host)))
@@ -602,7 +608,7 @@ def privilege(lab: Lab, work: Path, t: Checks) -> None:
     a.proc = a.host.spawn("unshare", "-m", "sh", "-c", f"mount -t tmpfs tmpfs /dev/net && exec {binary('i3t')} --state-dir {a.state} "
                           f"run --static {path}", log=a.log)
     t.check("没有 /dev/net/tun：不装", vnet_ready(a) == "failed", tail(a.read_log()))
-    status = i3t(a, "status").stdout
+    status = wait_status(a, "无法打开虚拟网卡设备")
     t.check("状态说打不开建网卡用的设备", "无法打开虚拟网卡设备" in status, status[-500:])
     proxied = a.curl(f"http://{b.virtual_ip}:8080/")
     t.check("经本机入口访问 b 照常", proxied.stdout == b.host.ip, f"{proxied.stdout!r} {proxied.stderr.strip()}")
@@ -621,8 +627,9 @@ def overlap(lab: Lab, work: Path, t: Checks) -> None:
     t.check("地址段和本机的一个真实网络重叠：不装", vnet_ready(a) == "failed", tail(a.read_log()))
     after = system_snapshot(a.host)
     t.check("网卡、路由和规则一样也没动", comparable(after) == comparable(before), snapshot_difference(before, after))
-    status = i3t(a, "status").stdout
-    t.check("i3t status 说出和谁重叠", "网络的地址段和本机的 10.66.200.1/24 dev p-lan 重叠" in status, status[-500:])
+    expected = "网络的地址段和本机的 10.66.200.1/24 dev p-lan 重叠"
+    status = wait_status(a, expected)
+    t.check("i3t status 说出和谁重叠", expected in status, status[-500:])
     real = a.host.run("curl", "-sS", "--max-time", "10", "http://10.66.200.2:8080/", check=False)
     t.check("发往那个真实网络的流量照常", real.stdout == "10.66.200.1", f"{real.stdout!r} {real.stderr.strip()}")
     proxied = a.curl(f"http://{b.virtual_ip}:8080/")

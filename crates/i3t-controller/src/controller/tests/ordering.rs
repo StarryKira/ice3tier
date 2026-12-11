@@ -174,7 +174,7 @@ fn reconnecting_without_acknowledging_does_not_keep_a_revocation_pending() {
     assert!(source.netmap().peers.is_empty());
     // 发起端收下 netmap 但从不确认，每隔不到一个超时就换一条新连接：每条新连接上都会重发一份 netmap。
     let mut reconnects = 0;
-    while revoked.elapsed() < timeout * 3 {
+    while revoked.elapsed() < timeout * 3 || reconnects < 4 {
         std::thread::sleep(timeout / 4);
         source = lab.connect(source.key, Declared::default()).unwrap();
         reconnects += 1;
@@ -205,7 +205,7 @@ fn a_netmap_that_keeps_changing_does_not_keep_a_revocation_pending() {
     let before = source.snapshots.len();
     // 发起端一直在线、从不确认；它的另一个对端不停地报新的端点，发起端的 netmap 跟着一直在变、一直在重发。
     let mut port = 0;
-    while revoked.elapsed() < timeout * 3 {
+    while revoked.elapsed() < timeout * 3 || port < 4 {
         port += 1;
         report_endpoints(&lab, &pal, &format!("203.0.113.7:{port}"));
         std::thread::sleep(timeout / 4);
