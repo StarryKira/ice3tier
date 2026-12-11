@@ -25,8 +25,8 @@ i3t-proto = { path = "../crates/i3t-proto" }
 i3t-relay = { path = "../crates/i3t-relay" }
 i3t-underlay = { path = "../crates/i3t-underlay" }
 libfuzzer-sys = "0.4.13"
-serde = "1.0.229"
-serde_json = "1.0.154"
+serde = "1.0.230"
+serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["full"] }
 
 [lints.clippy]
