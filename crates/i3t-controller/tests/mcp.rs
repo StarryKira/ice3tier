@@ -1130,6 +1130,8 @@ async fn a_jwt_is_never_written_to_the_log_whether_it_is_accepted_or_refused() {
 
     let file = tempfile::NamedTempFile::new().unwrap();
     let writer = std::sync::Mutex::new(file.reopen().unwrap());
+    // 同一个测试程序里并行跑着不装订阅者的测试：多登记一个静默订阅者，避免 tracing-core 走单订阅者快路径把调用点缓存成没人要。
+    let _silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
     let subscriber =
         tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG).without_time().with_ansi(false).with_writer(writer).finish();
     let guard = tracing::subscriber::set_default(subscriber);
