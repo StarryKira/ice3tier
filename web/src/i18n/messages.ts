@@ -482,6 +482,8 @@ export interface Messages {
       configPendingOnline: string
       mappingVaries: string
       mappingVariesNoRelay: string
+      divertedAddresses: string
+      divertedDefaultRoute: string
       groups: string
       groupsDesc: string
       advanced: string
@@ -2011,6 +2013,8 @@ export interface Messages {
     udpBlocked: string
     udpUnknown: string
     natVaries: string
+    divertedAddresses: string
+    divertedDefaultRoute: string
     candidates: (args: { n: Arg }) => string
     qualityTitle: string
     qualityDirect: string
@@ -2201,6 +2205,9 @@ export interface Messages {
       udp: string
       udpOk: string
       udpNo: string
+      proxy: string
+      divertedAddresses: string
+      divertedDefaultRoute: string
       attached: string
       none: string
     }
@@ -2270,6 +2277,8 @@ export interface Messages {
       natOk: string
       udpBlocked: (args: { name: Arg }) => string
       symmetric: (args: { name: Arg }) => string
+      diverted: (args: { name: Arg }) => string
+      defaultRoute: (args: { name: Arg }) => string
       side: (args: { name: Arg; value: Arg }) => string
       sent: (args: { loss: Arg; name: Arg }) => string
       memory: (args: { free: Arg; name: Arg; total: Arg }) => string
@@ -2289,6 +2298,7 @@ export interface Messages {
       connection: string
       version: string
       stale: string
+      defaultRoute: (args: { name: Arg }) => string
     }
     groups: {
       link: string
@@ -2316,6 +2326,7 @@ export interface Messages {
       tcp: (args: { name: Arg }) => string
       nat: (args: { name: Arg }) => string
       udp: (args: { name: Arg }) => string
+      diverted: (args: { name: Arg }) => string
       cpu: (args: { name: Arg }) => string
       memory: (args: { name: Arg }) => string
       connection: (args: { direction: Arg; loss: Arg }) => string
@@ -3007,17 +3018,21 @@ export const PARAMETERIZED: ReadonlySet<string> = new Set([
   'diagnosis-value-tcp',
   'diagnosis-value-udpBlocked',
   'diagnosis-value-symmetric',
+  'diagnosis-value-diverted',
+  'diagnosis-value-defaultRoute',
   'diagnosis-value-side',
   'diagnosis-value-sent',
   'diagnosis-value-memory',
   'diagnosis-value-versionSame',
   'diagnosis-value-versionDiffer',
   'diagnosis-value-reported',
+  'diagnosis-note-defaultRoute',
   'diagnosis-groupCount',
   'diagnosis-advice-offline',
   'diagnosis-advice-tcp',
   'diagnosis-advice-nat',
   'diagnosis-advice-udp',
+  'diagnosis-advice-diverted',
   'diagnosis-advice-cpu',
   'diagnosis-advice-memory',
   'diagnosis-advice-connection',
