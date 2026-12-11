@@ -474,16 +474,11 @@ def chain_through_relay_without_udp(lab: Lab, work: Path, t: Checks) -> None:
     for relay in (r1, r2, r3):
         controller.ctl("relay", "enable", str(relay.id))
 
-    def linked() -> bool:
-        rows = backbone_rows(controller)
+    def all_linked(rows: dict[int, dict[int, int | None]]) -> bool:
         return all(rows.get(x.id, {}).get(y.id) is not None for x, y in ((r1, r2), (r2, r1), (r2, r3), (r3, r2)))
 
-    try:
-        wait_until(linked, timeout=60, interval=1, what="r2 和 r1、r3 之间的骨干")
-    except TimeoutError:
-        pass
-    rows = backbone_rows(controller)
-    t.check("没有 UDP 的 r2 和 r1、r3 之间的骨干通了，延迟有数", linked(), str(rows))
+    rows = eventually_value(lambda: backbone_rows(controller), all_linked, timeout=60, interval=1)
+    t.check("没有 UDP 的 r2 和 r1、r3 之间的骨干通了，延迟有数", all_linked(rows), str(rows))
     t.check("r1 和 r3 之间照实是连不上", rows.get(r1.id, {}).get(r3.id) is None, str(rows))
     r2_log = r2.read_log().splitlines()
     over_tcp = [peer.name for peer in (r1, r3)
@@ -624,7 +619,14 @@ def two_islands(lab: Lab, work: Path, t: Checks) -> None:
     t.check("两边都连得上的中继出现之后，o 到 a 只经它一个", route == {"via": "relay", "relays": [s.id]}, str(route))
     path = controller.ctl("path", str(o.id), str(a.id))
     cause = (path.get("forward") or {}).get("cause") or {}
-    t.check("换过去的原因是少绕了路", cause == {"code": "relay_changed", "hint": "shortcut", "previous": [p.id, h.id]}, str(cause))
+    # o 和 a 谁先连上 s 看时机：o 先连上 s 时，路可能先经 s → h 再缩成只经 s，previous 于是记的是 [s, h] 而不是 [p, h]。
+    t.check(
+        "换过去的原因是少绕了路",
+        cause.get("code") == "relay_changed"
+        and cause.get("hint") == "shortcut"
+        and cause.get("previous") in ([p.id, h.id], [s.id, h.id]),
+        str(cause),
+    )
     t.check("服务照常能用", o.curl(url, timeout=8).returncode == 0)
     if t.failures:
         print(tail(o.read_log(), 30), tail(a.read_log(), 20), tail(h.read_log(), 20), tail(p.read_log(), 20), sep="\n  ---\n")
