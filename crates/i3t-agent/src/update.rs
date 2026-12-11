@@ -271,6 +271,8 @@ mod tests {
     async fn an_update_task_that_panics_after_the_controller_is_gone_is_logged() {
         let logs = Logs::default();
         let writer = logs.clone();
+        // 同一个测试程序里并行跑着不装订阅者的测试：多登记一个静默订阅者，避免 tracing-core 走单订阅者快路径把调用点缓存成没人要。
+        let _silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
         let _logging = tracing::subscriber::set_default(subscriber);
         let dir = tempfile::tempdir().unwrap();

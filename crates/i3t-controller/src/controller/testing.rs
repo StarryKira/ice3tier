@@ -312,6 +312,8 @@ pub(crate) fn proxy(node: NodeId, bind: &str, exit: NodeId) -> CreateProxy {
 pub(crate) fn logged(run: impl FnOnce()) -> Vec<String> {
     let file = tempfile::NamedTempFile::new().unwrap();
     let writer = std::sync::Mutex::new(file.reopen().unwrap());
+    // 同一个测试程序里并行跑着不装订阅者的测试：多登记一个静默订阅者，避免 tracing-core 走单订阅者快路径把调用点缓存成没人要。
+    let _silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
     let subscriber =
         tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).without_time().with_ansi(false).with_writer(writer).finish();
     tracing::subscriber::with_default(subscriber, run);

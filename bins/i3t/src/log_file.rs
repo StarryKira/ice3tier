@@ -344,6 +344,8 @@ mod tests {
         let path = dir.path().join("i3t.log");
         let archive = dir.path().join("i3t.log.old");
         let log = Arc::new(LogFile::open(path.clone(), LIMIT));
+        // 同一个测试程序里并行跑着不装订阅者的测试：多登记一个静默订阅者，避免 tracing-core 走单订阅者快路径把调用点缓存成没人要。
+        let _silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(Arc::clone(&log)).finish();
 
         // 同一个写入器连着写约 30 个文件的量，中间不重启。
@@ -371,6 +373,8 @@ mod tests {
         let path = dir.path().join("i3t.log");
         let archive = dir.path().join("i3t.log.old");
         let log = Arc::new(LogFile::open(path.clone(), LIMIT));
+        // 同一个测试程序里并行跑着不装订阅者的测试：多登记一个静默订阅者，避免 tracing-core 走单订阅者快路径把调用点缓存成没人要。
+        let _silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().with_ansi(false).with_writer(Arc::clone(&log)).finish());
 
         std::thread::scope(|scope| {

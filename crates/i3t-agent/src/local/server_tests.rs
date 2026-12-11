@@ -518,6 +518,8 @@ async fn logs_go_to_operators_with_a_backlog_and_a_count_of_what_a_slow_reader_m
     let (_state, states) = watch::channel(CoreState::Running);
     let access = Access::of(&["u:1001"], &["u:1002"]);
     let server = Arc::new(Server::new(Fake::default(), access, "0.1.99".into(), None, states).with_logs(Some(Arc::clone(&hub))));
+    // 同一个测试程序里并行跑着不装订阅者的测试：多登记一个静默订阅者，避免 tracing-core 走单订阅者快路径把调用点缓存成没人要。
+    let _silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
     let log = |level: &str, message: String| {
         tracing::subscriber::with_default(
             tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), hub.layer()),

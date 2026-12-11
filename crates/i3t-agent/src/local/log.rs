@@ -132,6 +132,8 @@ mod tests {
     #[test]
     fn lines_are_kept_for_latecomers_and_sent_to_subscribers_without_gaps_or_repeats() {
         let hub = LogHub::new();
+        // 同一个测试程序里并行跑着不装订阅者的测试：多登记一个静默订阅者，避免 tracing-core 走单订阅者快路径把调用点缓存成没人要。
+        let _silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let subscriber = tracing_subscriber::registry().with(hub.layer());
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(peer = "nas", count = 2, "连上了");
