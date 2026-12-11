@@ -620,7 +620,8 @@ def two_islands(lab: Lab, work: Path, t: Checks) -> None:
     path = controller.ctl("path", str(o.id), str(a.id))
     cause = (path.get("forward") or {}).get("cause") or {}
     # o 和 a 谁先连上 s 看时机，路可能先换到另一串经 s 的中继再缩成只经 s：o 先连上时是 s → h，a 先连上时是 p → s。
-    # 所以 previous 只要求是这几个中继串成的一串；一开始经 P → H 前面已经查过。
+    # 所以 previous 只要求是这几个中继串成的一串，不重复，头一个 o 连得上（p、s），最后一个 a 连得上（h、s）；
+    # 一开始经 P → H 前面已经查过。
     previous = cause.get("previous")
     t.check(
         "换过去的原因是少绕了路",
@@ -628,7 +629,10 @@ def two_islands(lab: Lab, work: Path, t: Checks) -> None:
         and cause.get("hint") == "shortcut"
         and isinstance(previous, list)
         and len(previous) >= 2
-        and set(previous) <= {p.id, h.id, s.id},
+        and len(set(previous)) == len(previous)
+        and set(previous) <= {p.id, h.id, s.id}
+        and previous[0] in (p.id, s.id)
+        and previous[-1] in (h.id, s.id),
         str(cause),
     )
     t.check("服务照常能用", o.curl(url, timeout=8).returncode == 0)
