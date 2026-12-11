@@ -70,6 +70,17 @@ async fn send(socket: &UdpSocket, message: &Message, to: SocketAddr) -> std::io:
     socket.send_to(&message.encode(), to).await.map(|_sent| ())
 }
 
+/// 收一个 UDP 报文，跳过 Windows 上因上一次发送引来的 ICMP 端口不可达（`WSAECONNRESET`）。
+async fn recv_from(socket: &UdpSocket, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+    loop {
+        match socket.recv_from(buf).await {
+            Ok(received) => return Ok(received),
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// 汇合点。`alt` 是第二个端口，节点用它看自己的映射端口是否随目的地变化。
 pub async fn run_rendezvous(listen: SocketAddr, alt: Option<SocketAddr>) -> anyhow::Result<()> {
     let main = UdpSocket::bind(listen).await.with_context(|| format!("绑定 UDP {listen}"))?;
@@ -94,7 +105,7 @@ async fn serve_rendezvous(main: UdpSocket, alt: Option<UdpSocket>) -> anyhow::Re
     let mut sessions: HashMap<String, Vec<Member>> = HashMap::new();
     let mut buf = [0; 2048];
     loop {
-        let (len, from) = main.recv_from(&mut buf).await?;
+        let (len, from) = recv_from(&main, &mut buf).await?;
         match Message::decode(&buf[..len]) {
             Some(Message::Register { session, nonce }) => {
                 let members = sessions.entry(session).or_default();
@@ -125,7 +136,7 @@ async fn serve_rendezvous(main: UdpSocket, alt: Option<UdpSocket>) -> anyhow::Re
 
 async fn answer_who_am_i(socket: UdpSocket) {
     let mut buf = [0; 256];
-    while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+    while let Ok((len, from)) = recv_from(&socket, &mut buf).await {
         if matches!(Message::decode(&buf[..len]), Some(Message::WhoAmI)) {
             // 回不出去就算了，节点会重问。
             send(&socket, &Message::YouAre { you: from }, from).await.ok();
@@ -239,7 +250,7 @@ async fn wait_for_peer(
     let deadline = Instant::now() + Duration::from_secs(u64::from(opts.wait_secs));
     while Instant::now() < deadline {
         send(socket, &register, opts.rendezvous).await?;
-        let Ok(received) = timeout(REGISTER_INTERVAL, socket.recv_from(buf)).await else { continue };
+        let Ok(received) = timeout(REGISTER_INTERVAL, recv_from(socket, buf)).await else { continue };
         let (len, _from) = received?;
         if let Some(Message::Registered { you, peer }) = Message::decode(&buf[..len]) {
             attempt.mapped = Some(you);
@@ -256,7 +267,7 @@ async fn ask_who_am_i(socket: &UdpSocket, alt: SocketAddr, buf: &mut [u8]) -> Op
     for _ in 0..5 {
         send(socket, &Message::WhoAmI, alt).await.ok()?;
         let deadline = Instant::now() + REGISTER_INTERVAL;
-        while let Ok(Ok((len, from))) = timeout(deadline.saturating_duration_since(Instant::now()), socket.recv_from(buf)).await {
+        while let Ok(Ok((len, from))) = timeout(deadline.saturating_duration_since(Instant::now()), recv_from(socket, buf)).await {
             if from == alt
                 && let Some(Message::YouAre { you }) = Message::decode(&buf[..len])
             {
@@ -283,7 +294,7 @@ async fn punch(
     while started.elapsed() < limit {
         tokio::select! {
             _ = ticker.tick() => send(socket, &Message::Probe { nonce }, peer).await?,
-            received = socket.recv_from(buf) => {
+            received = recv_from(socket, buf) => {
                 let (len, from) = received?;
                 match Message::decode(&buf[..len]) {
                     Some(Message::Probe { nonce: theirs }) => {
@@ -307,7 +318,7 @@ async fn punch(
 async fn linger(socket: &UdpSocket, nonce: u64, peer: SocketAddr, buf: &mut [u8]) -> anyhow::Result<()> {
     let until = Instant::now() + Duration::from_millis(500);
     send(socket, &Message::Probe { nonce }, peer).await?;
-    while let Ok(received) = timeout(until.saturating_duration_since(Instant::now()), socket.recv_from(buf)).await {
+    while let Ok(received) = timeout(until.saturating_duration_since(Instant::now()), recv_from(socket, buf)).await {
         let (len, from) = received?;
         if let Some(Message::Probe { nonce: theirs }) = Message::decode(&buf[..len]) {
             send(socket, &Message::ProbeAck { nonce: theirs }, from).await?;
@@ -330,7 +341,7 @@ async fn ping(socket: &UdpSocket, peer: SocketAddr, count: u32, buf: &mut [u8]) 
                 sent += 1;
                 last_send = Instant::now();
             }
-            received = timeout(REPLY_TIMEOUT, socket.recv_from(buf)) => {
+            received = timeout(REPLY_TIMEOUT, recv_from(socket, buf)) => {
                 let Ok(received) = received else { break };
                 let (len, from) = received?;
                 match Message::decode(&buf[..len]) {
@@ -387,7 +398,7 @@ mod tests {
             assert_eq!(report.succeeded, 1, "本机两个节点应该能互相打通：{report:?}");
             let attempt = &report.tries[0];
             assert_eq!(attempt.mapping_varies, Some(false));
-            losses.push(attempt.ping_loss_pct.expect("打通了就量过丢包"));
+            losses.push(attempt.ping_loss_pct.unwrap_or_else(|| panic!("打通了就量过丢包：{attempt:?}")));
         }
         // 回环上不丢包，但两边进出 ping 的阶段不在同一刻：先开始的一方头几个 ping 到的时候，另一方还在打洞的收尾里，
         // 不回答 ping；机器忙的时候这个错开有几十到几百毫秒。先开始的一方因此等满回答的时限，这期间照样回答对方，
