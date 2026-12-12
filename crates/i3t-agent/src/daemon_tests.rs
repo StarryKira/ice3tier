@@ -25,9 +25,12 @@ fn free_port() -> u16 {
     std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port()
 }
 
-/// 不要虚拟网卡、不开指标接口的配置，节点绑 `port`。
+/// 不要虚拟网卡、不碰防火墙、不开指标接口的配置，节点绑 `port`。
+///
+/// 防火墙也要关：只关虚拟网卡时节点每次起来都在后台拆残留的防火墙规则，停下时等它拆完。Windows 上拆一次要起
+/// PowerShell，CI 的机器忙的时候要十几秒，几个测试一起跑时就超过 [`WAIT`]。
 fn config(port: u16) -> String {
-    format!("port = {port}\n\n[network]\nenabled = false\n\n[metrics]\nlisten = \"off\"\n")
+    format!("port = {port}\n\n[network]\nenabled = false\nfirewall = false\n\n[metrics]\nlisten = \"off\"\n")
 }
 
 /// 一个在测试里运行的 Core。
